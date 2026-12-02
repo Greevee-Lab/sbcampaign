@@ -102,6 +102,27 @@ async fn award_row(pool: &PgPool, client: &Client, round: i16, turn: i16) -> Opt
         .unwrap()
 }
 
+/// A round without leaderboard or award rows (the test database is shared by
+/// runs and tests; on Windows the clock ticks in 100 ns, so the nanoseconds
+/// alone repeat quickly). Each test uses its own range from `base`.
+async fn unused_round(pool: &PgPool, base: i16) -> i16 {
+    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+    for i in 0..1000u128 {
+        let round = base + ((micros + i * 7919) % 10000) as i16;
+        let used: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM leaderboard WHERE round = $1) OR EXISTS (SELECT 1 FROM awards WHERE round = $1)",
+        )
+        .bind(round)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if !used {
+            return round;
+        }
+    }
+    panic!("no unused round");
+}
+
 async fn garage_types(pool: &PgPool, client: &Client) -> Vec<i16> {
     sqlx::query_scalar("SELECT \"type\" FROM garage WHERE xuid = $1 ORDER BY \"type\"")
         .bind(client.xuid)
@@ -120,8 +141,7 @@ async fn turn_awards_reach_the_game_and_can_be_claimed() {
     let core = test_core(&pool).await;
 
     // A round of its own, so other tests' leaderboard rows do not take places.
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
-    let round = 20000 + (nanos % 10000) as i16;
+    let round = unused_round(&pool, 10000).await;
 
     let mut a = pilot(&core, 21, "AwardHsd", Faction::Hsd).await;
     let mut b = pilot(&core, 22, "AwardPrf", Faction::Prf).await;
@@ -154,6 +174,20 @@ async fn turn_awards_reach_the_game_and_can_be_claimed() {
         TxCommand::FixedMessage { status: 0, ref messages, .. } => assert!(messages.contains(&10), "{messages:?}"),
         other => panic!("unexpected {other}"),
     }
+
+    // Claims for VTs the award does not offer hand out nothing and keep the award:
+    // another VT, the VT twice, a VT for the points-only award of turn 2.
+    for (turn, vts) in [(6u16, vec![29]), (6, vec![24, 24]), (2, vec![24])] {
+        match core.claim_award(&mut a, r, turn, vts, synthetic_pilot("AwardHsd")).await.unwrap() {
+            TxCommand::AwardClaim { status, vt_list } => {
+                assert_eq!(status, 1);
+                assert!(vt_list.is_empty());
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert!(garage_types(&pool, &a).await.is_empty());
+    assert_eq!(available(core.award_available(&mut a).await.unwrap()), vec![(r, 2, 35, 1), (r, 6, 24, 1)]);
 
     // Claim turn 6: the VT lands in the garage of the pilot's side, the award is gone.
     match core.claim_award(&mut a, r, 6, vec![24], synthetic_pilot("AwardHsd")).await.unwrap() {
@@ -200,8 +234,7 @@ fn db_round_award_uses_the_best_set_place() {
 async fn round_award_uses_the_best_set_place() {
     let Some(pool) = global_pool().await else { return };
     let core = test_core(&pool).await;
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
-    let round = 10000 + (nanos % 10000) as i16;
+    let round = unused_round(&pool, 20000).await;
 
     // Only kill points: no accuracy (fewer than 200 shots), no win rate, no captures.
     let mut a = pilot(&core, 23, "RoundRb", Faction::Rb).await;

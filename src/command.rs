@@ -2,6 +2,7 @@ pub mod rx;
 pub mod tx;
 
 use crate::{
+    CampaignConfig,
     client::{Client, ClientError, Faction, Language},
     get_config, get_pool,
 };
@@ -1235,6 +1236,40 @@ pub(crate) fn best_award_rank(ranks: [Option<i32>; 4]) -> Option<i32> {
     ranks.into_iter().flatten().filter(|&rank| rank >= 1).min()
 }
 
+/// VT id that means "no VT, supply points only".
+const AWARD_NO_VT: VTID = 35;
+
+/// VT of an award for its best place: turn awards from turn 6 on and round
+/// awards (turn 0) per side from the configuration, otherwise none.
+fn award_vt(cfg: &CampaignConfig, faction: Faction, turn: i16, rank: i32) -> VTID {
+    let vt_ids: &[VTID] = if turn >= 6 {
+        // End of Turn Award
+        match faction {
+            Faction::None => &[],
+            Faction::Hsd => &cfg.hsd_turn_awards,
+            Faction::Prf => &cfg.prf_turn_awards,
+            Faction::Rb => &cfg.rb_turn_awards,
+            Faction::Jar => &cfg.jar_turn_awards,
+        }
+    } else if turn == 0 {
+        // End of Round Award
+        match faction {
+            Faction::None => &[],
+            Faction::Hsd => &cfg.hsd_round_awards,
+            Faction::Prf => &cfg.prf_round_awards,
+            Faction::Rb => &cfg.rb_round_awards,
+            Faction::Jar => &cfg.jar_round_awards,
+        }
+    } else {
+        &[]
+    };
+    usize::try_from(rank - 1)
+        .ok()
+        .and_then(|i| vt_ids.get(i))
+        .copied()
+        .unwrap_or(AWARD_NO_VT)
+}
+
 pub async fn award_available(client: &mut Client) -> CommandResult {
     let pg = get_pool();
     let cfg = get_config();
@@ -1251,37 +1286,13 @@ pub async fn award_available(client: &mut Client) -> CommandResult {
 
     let award_rows: Vec<AwardRow> = sqlx::query_as("SELECT round, turn, rank1, rank2, rank3, rank4 FROM awards WHERE xuid = $1 ORDER BY round ASC, turn ASC LIMIT 128").bind(client.xuid).fetch_all(pg).await?;
 
-    const AWARD_NO_VT: VTID = 35;
-
     let mut award_list = Vec::new();
     for award in award_rows {
         if let Some(rank_val) = best_award_rank([award.rank1, award.rank2, award.rank3, award.rank4]) {
-            let vt_ids: &[VTID] = if award.turn >= 6 {
-                // End of Turn Award
-                match client.faction {
-                    Faction::None => &[],
-                    Faction::Hsd => &cfg.hsd_turn_awards,
-                    Faction::Prf => &cfg.prf_turn_awards,
-                    Faction::Rb => &cfg.rb_turn_awards,
-                    Faction::Jar => &cfg.jar_turn_awards,
-                }
-            } else if award.turn == 0 {
-                // End of Round Award
-                match client.faction {
-                    Faction::None => &[],
-                    Faction::Hsd => &cfg.hsd_round_awards,
-                    Faction::Prf => &cfg.prf_round_awards,
-                    Faction::Rb => &cfg.rb_round_awards,
-                    Faction::Jar => &cfg.jar_round_awards,
-                }
-            } else {
-                &[]
-            };
-
             award_list.push(AwardEntry {
                 round: award.round as u16,
                 turn: award.turn as u16,
-                id: *vt_ids.get(rank_val as usize - 1).unwrap_or(&AWARD_NO_VT),
+                id: award_vt(cfg, client.faction, award.turn, rank_val),
                 faction: client.faction,
             })
         }
@@ -1374,17 +1385,29 @@ pub async fn award_claim(
 
     let mut transaction = pg.begin().await?;
 
-    // Claim the award. Without an award row (claimed already, or never
-    // awarded) nothing is handed out: status 1 like the original C server's
-    // refusal, instead of VTs for a claim that does not exist.
-    let claimed = sqlx::query("DELETE FROM awards WHERE xuid = $1 AND round = $2 AND turn = $3")
-        .bind(client.xuid)
-        .bind(round as i16)
-        .bind(turn as i16)
-        .execute(&mut *transaction)
-        .await?
-        .rows_affected();
-    if claimed == 0 {
+    // Claim the award. Nothing is handed out (status 1, like the original C
+    // server's refusal) without an open award row (claimed already, or never
+    // awarded) or for VTs the award does not offer. The game claims either
+    // with an empty list (supply points only) or with exactly the VT of
+    // AwardAvailable (checked in game, W695).
+    let ranks: Option<(Option<i32>, Option<i32>, Option<i32>, Option<i32>)> = sqlx::query_as(
+        "DELETE FROM awards WHERE xuid = $1 AND round = $2 AND turn = $3 RETURNING rank1, rank2, rank3, rank4",
+    )
+    .bind(client.xuid)
+    .bind(round as i16)
+    .bind(turn as i16)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let offered = ranks
+        .and_then(|(r1, r2, r3, r4)| best_award_rank([r1, r2, r3, r4]))
+        .map(|rank| award_vt(get_config(), client.faction, turn as i16, rank));
+    let valid = match (offered, vt_list_in.as_slice()) {
+        (None, _) => false,
+        (Some(_), []) => true,
+        (Some(vt), [id]) => vt != AWARD_NO_VT && *id == vt,
+        (Some(_), _) => false,
+    };
+    if !valid {
         transaction.rollback().await?;
         return Ok(TxCommand::AwardClaim {
             status: 1,
