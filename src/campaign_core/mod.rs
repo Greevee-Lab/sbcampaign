@@ -31,6 +31,8 @@ mod reset_tests;
 mod faction_swap_tests;
 #[cfg(test)]
 mod public_tests;
+#[cfg(test)]
+mod award_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},
