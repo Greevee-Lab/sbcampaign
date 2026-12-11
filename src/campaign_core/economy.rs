@@ -24,9 +24,8 @@
 //!   [`jar_underdog_bonus`], [`farm_divisor`].
 //!
 //! "Rated battles" (`gewertete Gefechte`) come from the result pairing of W820
-//! (K01). Until it exists, [`rated_battles`] and [`rated_battles_by_side`]
-//! count the pilot's non-annulled `user_points` results; the pairing replaces
-//! the body of these two functions and nothing else.
+//! (K01): [`rated_battles`], [`rated_battles_by_side`] and
+//! [`farm_battle_number`] read the view `battle_scored_pilot` (W829).
 
 use crate::client::Faction;
 use sqlx::PgConnection;
@@ -124,12 +123,19 @@ pub fn side_first_turn(faction: Faction) -> Option<i16> {
     }
 }
 
+/// First turn in which a VT of `class` (catalog turn `catalog_turn`, side
+/// `faction`) is for sale; `None` = never (round prizes, no side). W829: also
+/// the release of the bot plan's catalog (`bot_plan::load_catalog`).
+pub fn release_turn(class: VtClass, faction: Faction, catalog_turn: i16) -> Option<i16> {
+    match (class.first_turn(), side_first_turn(faction)) {
+        (Some(c), Some(s)) => Some(c.max(s).max(catalog_turn)),
+        _ => None,
+    }
+}
+
 /// Is a VT of `class` (catalog turn `catalog_turn`, side `faction`) for sale in `turn`?
 pub fn released(class: VtClass, faction: Faction, catalog_turn: i16, turn: i16) -> bool {
-    match (class.first_turn(), side_first_turn(faction)) {
-        (Some(c), Some(s)) => turn >= c.max(s).max(catalog_turn),
-        _ => false,
-    }
+    release_turn(class, faction, catalog_turn).is_some_and(|first| turn >= first)
 }
 
 /// ShopList cost field: the game charges `cost x 100` supply points.
@@ -268,6 +274,30 @@ pub async fn authorize_purchase(
     faction: Faction,
     vt_types: &[u16],
 ) -> Result<PurchaseCheck, sqlx::Error> {
+    decide_purchase(tx, player, faction, vt_types, true).await
+}
+
+/// [`authorize_purchase`] without booking and without locks: the same
+/// decision for the server check before the purchase (W829,
+/// `checks::purchase_rules`). Writes nothing; the purchase itself decides
+/// again with [`authorize_purchase`] in its own transaction.
+pub async fn preview_purchase(
+    c: &mut PgConnection,
+    player: Uuid,
+    faction: Faction,
+    vt_types: &[u16],
+) -> Result<PurchaseCheck, sqlx::Error> {
+    decide_purchase(c, player, faction, vt_types, false).await
+}
+
+/// The decision of [`authorize_purchase`]; `book` = lock and book the counters.
+async fn decide_purchase(
+    tx: &mut PgConnection,
+    player: Uuid,
+    faction: Faction,
+    vt_types: &[u16],
+    book_it: bool,
+) -> Result<PurchaseCheck, sqlx::Error> {
     let (round, turn) = current_turn(tx).await?;
     let mut check = PurchaseCheck { round, turn, ..Default::default() };
     if vt_types.is_empty() {
@@ -275,25 +305,27 @@ pub async fn authorize_purchase(
     }
 
     let ids: Vec<i16> = vt_types.iter().filter_map(|&t| i16::try_from(t).ok()).collect();
-    let rows: Vec<CatalogRow> = sqlx::query_as(
+    let sql = if book_it {
         "SELECT \"type\", faction, class, capcom_cost, turn, vtstock FROM shop
          WHERE \"type\" = ANY($1) AND class IS NOT NULL AND capcom_cost IS NOT NULL
-         ORDER BY \"type\" FOR UPDATE",
-    )
-    .bind(&ids)
-    .fetch_all(&mut *tx)
-    .await?;
+         ORDER BY \"type\" FOR UPDATE"
+    } else {
+        "SELECT \"type\", faction, class, capcom_cost, turn, vtstock FROM shop
+         WHERE \"type\" = ANY($1) AND class IS NOT NULL AND capcom_cost IS NOT NULL
+         ORDER BY \"type\""
+    };
+    let rows: Vec<CatalogRow> = sqlx::query_as(sql).bind(&ids).fetch_all(&mut *tx).await?;
 
     // Limits of the requested limited classes (counter rows locked for this pilot).
     let wants = |c: VtClass| rows.iter().any(|r| VtClass::from_db(&r.class) == Some(c) && same_side(r.faction, faction));
     let mut left_weak = None;
     if wants(VtClass::Gen2Weak) {
-        let s = limit_state(tx, player, faction, round, turn, VtClass::Gen2Weak, true).await?;
+        let s = limit_state(tx, player, faction, round, turn, VtClass::Gen2Weak, book_it).await?;
         left_weak = remaining(VtClass::Gen2Weak, s);
     }
     let mut left_jar_n = None;
     if wants(VtClass::JarN) {
-        let s = limit_state(tx, player, faction, round, turn, VtClass::JarN, true).await?;
+        let s = limit_state(tx, player, faction, round, turn, VtClass::JarN, book_it).await?;
         left_jar_n = remaining(VtClass::JarN, s);
     }
     let mut stock: std::collections::HashMap<i16, Option<i16>> =
@@ -349,9 +381,26 @@ pub async fn authorize_purchase(
         check.granted.push(t);
     }
 
-    book(tx, player, faction, round, turn, VtClass::Gen2Weak, booked_weak).await?;
-    book(tx, player, faction, round, turn, VtClass::JarN, booked_jar_n).await?;
+    if book_it {
+        book(tx, player, faction, round, turn, VtClass::Gen2Weak, booked_weak).await?;
+        book(tx, player, faction, round, turn, VtClass::JarN, booked_jar_n).await?;
+    }
     Ok(check)
+}
+
+/// Price of VTs under the campaign rules: Capcom price per type (types
+/// without a catalog row cost nothing; they are refused anyway).
+pub async fn capcom_price(c: &mut PgConnection, vt_types: &[u16]) -> Result<i64, sqlx::Error> {
+    let ids: Vec<i16> = vt_types.iter().filter_map(|&t| i16::try_from(t).ok()).collect();
+    let rows: Vec<(i16, i32)> =
+        sqlx::query_as("SELECT \"type\", capcom_cost FROM shop WHERE \"type\" = ANY($1) AND capcom_cost IS NOT NULL")
+            .bind(&ids)
+            .fetch_all(&mut *c)
+            .await?;
+    Ok(ids
+        .iter()
+        .filter_map(|t| rows.iter().find(|(r, _)| r == t).map(|&(_, cost)| i64::from(cost)))
+        .sum())
 }
 
 /// ShopList of a pilot under the campaign rules: `(type, limit, cost)` per VT
@@ -536,10 +585,10 @@ async fn book(
 
 /// Rated battles of a pilot on a side in (round, turn).
 ///
-/// **Interface for the result pairing (W820/K01).** Until the pairing exists
-/// this counts the pilot's non-annulled `user_points` results (one per battle
-/// and pilot) of that side; the pairing replaces this body with its view of
-/// paired battles.
+/// W829: the scored battles of the result pairing (W820/K01, view
+/// `battle_scored_pilot`): settled, paired, not annulled; one row per battle
+/// and pilot. Counted on the side the pilot played (`faction`; a JAR pilot's
+/// battles count for JAR, whichever side he fought for).
 pub async fn rated_battles(
     c: &mut PgConnection,
     player: Uuid,
@@ -548,9 +597,8 @@ pub async fn rated_battles(
     turn: i16,
 ) -> Result<u32, sqlx::Error> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM gateway_result
-         WHERE player_id = $1 AND faction = $2 AND round = $3 AND turn = $4
-           AND kind = 'user_points' AND annulled_at IS NULL",
+        "SELECT count(*) FROM battle_scored_pilot
+         WHERE player_id = $1 AND faction = $2 AND round = $3 AND turn = $4",
     )
     .bind(player)
     .bind(faction)
@@ -562,15 +610,17 @@ pub async fn rated_battles(
 }
 
 /// Rated battles per side in (round, turn) (pilot battles, the activity of
-/// the underdog factor). Same interface note as [`rated_battles`].
+/// the underdog factor), from the scored battles like [`rated_battles`]:
+/// grouped by the side the pilots played, so JAR mercenaries never add to the
+/// activity of HSD, PRF or RB (as before W829).
 pub async fn rated_battles_by_side(
     c: &mut PgConnection,
     round: i16,
     turn: i16,
 ) -> Result<Vec<(Faction, u32)>, sqlx::Error> {
     let rows: Vec<(Faction, i64)> = sqlx::query_as(
-        "SELECT faction, count(*) FROM gateway_result
-         WHERE round = $1 AND turn = $2 AND kind = 'user_points' AND annulled_at IS NULL
+        "SELECT faction, count(*) FROM battle_scored_pilot
+         WHERE round = $1 AND turn = $2
          GROUP BY faction",
     )
     .bind(round)
@@ -698,16 +748,17 @@ pub fn farm_points(points: i64, n: u32) -> i64 {
 }
 
 /// Position of a result among the pilot's rated battles in its sector and turn
-/// (1-based, by arrival), the `n` of [`farm_divisor`]. Same interface note as
-/// [`rated_battles`].
+/// (1-based, by arrival), the `n` of [`farm_divisor`]. Rated battles as in
+/// [`rated_battles`]; `None` when the result is not part of a scored battle.
 pub async fn farm_battle_number(c: &mut PgConnection, result_id: i64) -> Result<Option<u32>, sqlx::Error> {
     let n: Option<i64> = sqlx::query_scalar(
-        "SELECT count(*) FROM gateway_result g
-         JOIN gateway_result r ON r.result_id = $1
-         WHERE g.player_id = r.player_id AND g.round = r.round AND g.turn = r.turn AND g.\"map\" = r.\"map\"
-           AND g.kind = 'user_points' AND g.annulled_at IS NULL
+        "SELECT count(*) FROM battle_scored_pilot s
+         JOIN gateway_result g ON g.result_id = s.result_id
+         JOIN battle_scored_pilot rs ON rs.result_id = $1
+         JOIN gateway_result r ON r.result_id = rs.result_id
+         WHERE s.player_id = rs.player_id AND s.round = rs.round AND s.turn = rs.turn AND s.\"map\" = rs.\"map\"
            AND (g.at, g.result_id) <= (r.at, r.result_id)
-         GROUP BY r.result_id",
+         GROUP BY rs.result_id",
     )
     .bind(result_id)
     .fetch_optional(c)

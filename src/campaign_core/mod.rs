@@ -238,16 +238,9 @@ impl CampaignCore for SbCampaignCore {
         command::vt_owned(client).await
     }
     async fn add_vts(&self, client: &mut Client, vt_list: VTIDList) -> CommandResult {
-        // W820 K02: catalog, campaign rules (W821), price.
-        let check = checks::check_purchase(&self.pool, checks::config(), client.xuid, client.faction, &vt_list, chrono::Utc::now()).await?;
-        if let checks::PurchaseCheck::Refused { refuse: true, reason } = check {
-            return Err(ClientError::Runtime(format!("vt_add refused: {reason}")));
-        }
-        let tx = command::vt_add(client, vt_list).await?;
-        if let checks::PurchaseCheck::Ok { price } = check {
-            checks::purchase_done(&self.pool, checks::config(), client.xuid, price).await?;
-        }
-        Ok(tx)
+        // W820 K02 + W821 K06/K07 (W829): catalog, campaign rules, price;
+        // a refusal is status 2, never a sign-out.
+        checks::add_vts(&self.pool, checks::config(), client, vt_list, chrono::Utc::now()).await
     }
     async fn remove_vts(&self, client: &mut Client, vt_list: VTEntryList) -> CommandResult {
         command::vt_del(client, vt_list).await

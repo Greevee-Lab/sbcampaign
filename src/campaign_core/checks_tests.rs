@@ -210,7 +210,8 @@ async fn db_purchase_checks() {
     let now = Utc::now();
     assert_eq!(save(&pool, &c, me, 5_000, now).await, SaveCheck::Baseline);
     let turn: i16 = sqlx::query_scalar("SELECT turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(&pool).await.unwrap();
-    let (ty, cost): (i16, i32) = sqlx::query_as("SELECT \"type\", cost FROM shop WHERE faction = 'hsd' AND turn <= $1 AND cost <= 5000 ORDER BY cost DESC LIMIT 1")
+    // W829: shop.cost is in hundreds of supply points (the game charges cost x 100).
+    let (ty, cost): (i16, i32) = sqlx::query_as("SELECT \"type\", cost FROM shop WHERE faction = 'hsd' AND turn <= $1 AND cost * 100 <= 5000 ORDER BY cost DESC LIMIT 1")
         .bind(turn)
         .fetch_one(&pool)
         .await
@@ -221,7 +222,8 @@ async fn db_purchase_checks() {
         async move { checks::check_purchase(&pool, &c, me, Faction::Hsd, &types, now).await.unwrap() }
     };
 
-    // In the catalog and covered.
+    // In the catalog and covered (W829: shop.cost is in hundreds of supply points).
+    let cost = cost * 100;
     assert_eq!(buy(vec![ty as u16]).await, PurchaseCheck::Ok { price: i64::from(cost) });
     // Not covered by the account.
     let n = (5_000 / cost + 1) as usize;

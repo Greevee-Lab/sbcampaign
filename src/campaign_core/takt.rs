@@ -407,8 +407,22 @@ async fn close_round(c: &mut PgConnection, r: RoundRow, ended: DateTime<Utc>) ->
     Ok(())
 }
 
-/// Service entry: the change with the server's hooks on a pool connection.
+/// W829: the change runs this long after the end of the turn. A battle is
+/// settled [`super::public::MATCH_WINDOW_SECS`] plus
+/// [`super::battle::SETTLE_GRACE_SECS`] after its first report, so every
+/// battle that began before the end of the turn is scored (or not) before the
+/// underdog step and the round-end hooks (meta map) read the scored battles.
+/// Reports that arrive later with the old turn (`limits.turn_grace`) form
+/// battles of that turn that still count for the war tide and the Elo, but
+/// not for the underdog factor of the next turn.
+pub const CHANGE_DELAY_SECS: i64 = super::public::MATCH_WINDOW_SECS + super::battle::SETTLE_GRACE_SECS;
+
+/// Service entry: settle the due battles (W820 pairing), then the change with
+/// the server's hooks on a pool connection, [`CHANGE_DELAY_SECS`] after the
+/// end of the turn.
 pub async fn run_change_now(pg: &PgPool, turn_minutes: Option<u32>) -> Result<ChangeOutcome, sqlx::Error> {
+    let now = Utc::now();
+    super::battle::settle_due(pg, super::checks::config(), now).await?;
     let mut c = pg.acquire().await?;
-    run_change(&mut c, &ServerHooks, turn_minutes, Utc::now()).await
+    run_change(&mut c, &ServerHooks, turn_minutes, now - ChronoDuration::seconds(CHANGE_DELAY_SECS)).await
 }

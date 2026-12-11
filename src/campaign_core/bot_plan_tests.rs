@@ -459,7 +459,7 @@ async fn db_bot_plan_is_stored_and_recomputed() {
     sqlx::query("DELETE FROM battle_vt WHERE sortied_at > $1").bind(since).execute(&pool).await.unwrap();
 
     // The catalog of the campaign is the shop: no Jaralaccs side, prizes are filtered by the plan.
-    let cat = load_catalog(&pool).await.unwrap();
+    let cat = load_catalog(&pool, Default::default()).await.unwrap();
     assert!(cat.len() >= 25 && cat.iter().all(|c| c.vt_type != 16 && c.vt_type != 18));
 }
 

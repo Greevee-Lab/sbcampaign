@@ -234,14 +234,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Launch the service task
     let service_handle = tokio::spawn(service::main(cancel_token.clone()));
-    // Fork (W820): settle the battles of the gateway.
-    let battle_handle = tokio::spawn(campaign_core::battle::settle_loop(get_pool().clone(), cancel_token.clone()));
-
-    // Launch the listener task to accept new clients
-    let client_listener_handle = tokio::spawn(client::listener(listener, cancel_token.clone()));
 
     // Fork: the core (players, identities, display names) in its own schema.
     let core_pool = campaign_core::connect_core(get_pool()).await?;
+
+    // Fork (W820, W829): settle the battles of the gateway, then the Elo of the scored ones.
+    let battle_handle =
+        tokio::spawn(campaign_core::battle::settle_loop(get_pool().clone(), core_pool.clone(), cancel_token.clone()));
+
+    // Launch the listener task to accept new clients
+    let client_listener_handle = tokio::spawn(client::listener(listener, cancel_token.clone()));
 
     // Fork: network Core API (steelcore.v1), only if [core_api] is configured.
     let core_api_handle = core_api::net::server::start(

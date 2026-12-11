@@ -607,20 +607,30 @@ pub fn plan_to_json(plan: &BotPlan) -> Value {
 }
 
 /// Catalog of the campaign: the shop (type, side, turn of release), sides
-/// HSD/PRF/RB. Merge point for the release rules of K06 (W821): if those move
-/// out of `shop.turn`, only this query changes.
-pub async fn load_catalog(campaign: &PgPool) -> Result<Vec<CatalogEntry>, sqlx::Error> {
-    let rows: Vec<(i16, String, i16)> =
-        sqlx::query_as("SELECT \"type\", faction::text, turn FROM shop WHERE faction IN ('hsd', 'prf', 'rb') ORDER BY \"type\"")
-            .fetch_all(campaign)
-            .await?;
+/// HSD/PRF/RB. W829: under the campaign rules the turn of release is the one
+/// of K06 (`economy::release_turn`: class, side and catalog turn; round
+/// prizes never), the same release the shop sells by; without them the
+/// upstream `shop.turn`.
+pub async fn load_catalog(campaign: &PgPool, rules: super::economy::SteelboundRules) -> Result<Vec<CatalogEntry>, sqlx::Error> {
+    use super::economy::{VtClass, release_turn};
+    use crate::client::Faction;
+    let rows: Vec<(i16, Faction, i16, Option<String>)> = sqlx::query_as(
+        "SELECT \"type\", faction, turn, class FROM shop WHERE faction IN ('hsd', 'prf', 'rb') ORDER BY \"type\"",
+    )
+    .fetch_all(campaign)
+    .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(t, f, r)| {
+        .filter_map(|(t, f, catalog_turn, class)| {
+            let release = if rules.enabled {
+                release_turn(VtClass::from_db(class.as_deref()?)?, f, catalog_turn)?
+            } else {
+                catalog_turn
+            };
             Some(CatalogEntry {
                 vt_type: u16::try_from(t).ok()?,
-                side: PlanSide::parse(&f)?,
-                release_turn: u16::try_from(r).ok()?,
+                side: PlanSide::parse(super::checks::faction_text(f))?,
+                release_turn: u16::try_from(release).ok()?,
             })
         })
         .collect())
@@ -682,7 +692,7 @@ pub async fn bot_plan(
     }
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(campaign).await?;
     let since = weight_since(now, turn_start);
-    let catalog = load_catalog(campaign).await?;
+    let catalog = load_catalog(campaign, super::checks::config().rules).await?;
     let mut sorties = [HashMap::new(), HashMap::new()];
     for (i, s) in req.sides.iter().enumerate() {
         sorties[i] = load_sorties(campaign, s.side, since).await?;

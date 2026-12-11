@@ -275,8 +275,10 @@ pub async fn settle_due_in(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>, 
     Ok(settled)
 }
 
-/// Settle the battles of the gateway every few seconds until cancelled.
-pub async fn settle_loop(pool: PgPool, cancel: tokio_util::sync::CancellationToken) {
+/// Settle the battles of the gateway every few seconds until cancelled, then
+/// apply the Elo of the scored ones (W829, only marked under the campaign
+/// rules) on the core pool.
+pub async fn settle_loop(pool: PgPool, core: PgPool, cancel: tokio_util::sync::CancellationToken) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
     loop {
         tokio::select! {
@@ -285,9 +287,113 @@ pub async fn settle_loop(pool: PgPool, cancel: tokio_util::sync::CancellationTok
                 if let Err(e) = settle_due(&pool, checks::config(), Utc::now()).await {
                     let _ = systemd_log!(3, "battle settlement: {}", e);
                 }
+                if let Err(e) = rate_due(&pool, &core, super::bot_strength::table()).await {
+                    let _ = systemd_log!(3, "battle Elo: {}", e);
+                }
             }
         }
     }
+}
+
+// ---- Elo of scored battles (W829: W820 -> W823 K15) --------------------------
+
+/// One pilot of a scored battle as the Elo sees him: player, the side he
+/// fought for (None: JAR whose side the pairing could not tell), his VT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoredPilot {
+    pub player_id: Uuid,
+    pub side: Option<String>,
+    pub vt_type: Option<i16>,
+}
+
+/// The rated battle (`rating::RatedBattle`) of a scored battle: side 0 and 1
+/// are the two sides with players, in the order HSD, PRF, RB; a pilot counts
+/// once, on the side he fought for; a JAR pilot without a known side is left
+/// out. Bots are not known to the pairing (no bot plan id in the results
+/// yet), so both sides have none. `fought_at` = the battle's first report.
+/// Err: why the battle cannot be rated.
+pub fn rated_battle(
+    battle_id: i64,
+    fought_at: DateTime<Utc>,
+    winner: Option<&str>,
+    draw: bool,
+    pilots: &[ScoredPilot],
+) -> Result<super::rating::RatedBattle, &'static str> {
+    use super::rating::{Outcome as EloOutcome, RatedBattle, RatedSide};
+    let present: Vec<&'static str> =
+        WAR_SIDES.iter().copied().filter(|s| pilots.iter().any(|p| p.side.as_deref() == Some(*s))).collect();
+    if present.len() != 2 {
+        return Err("not_two_sides");
+    }
+    let mut sides: [RatedSide; 2] = std::array::from_fn(|_| RatedSide { humans: Vec::new(), bots: 0, bot_strength: None, vt_sum: 0 });
+    let mut seen = std::collections::HashSet::new();
+    for p in pilots {
+        let Some(i) = present.iter().position(|s| p.side.as_deref() == Some(*s)) else { continue };
+        if !seen.insert(p.player_id) {
+            continue;
+        }
+        sides[i].humans.push(p.player_id);
+        let value = p.vt_type.and_then(|t| u16::try_from(t).ok()).and_then(super::bot_plan::vt_data).map_or(0, |v| v.value);
+        sides[i].vt_sum += value;
+    }
+    let outcome = match (draw, winner) {
+        (true, _) => EloOutcome::Draw,
+        (false, Some(w)) => EloOutcome::Won(present.iter().position(|s| *s == w).ok_or("winner_not_a_side")?),
+        (false, None) => return Err("no_winner"),
+    };
+    Ok(RatedBattle { battle_id, fought_at, plan_id: None, sides, outcome })
+}
+
+/// Apply the Elo of every battle marked 'due' (see `w829_battle_elo.sql`), in
+/// time order, each once. A battle that cannot be rated is marked 'skipped'
+/// with an audit row; a database error stops the run (retried next time, the
+/// order of the updates matters). Returns the number of battles rated.
+pub async fn rate_due(
+    campaign: &PgPool,
+    core: &PgPool,
+    table: &super::bot_strength::StrengthTable,
+) -> Result<usize, super::rating::RatingError> {
+    use super::rating::{self, RatingError};
+    let due: Vec<(i64, DateTime<Utc>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT battle_id, opened_at, winner::text, draw FROM battle WHERE elo = 'due' ORDER BY opened_at, battle_id",
+    )
+    .fetch_all(campaign)
+    .await?;
+    let mut rated = 0;
+    for (battle_id, fought_at, winner, draw) in due {
+        let rows: Vec<(Uuid, Option<String>, Option<i16>)> = sqlx::query_as(
+            "SELECT player_id, side::text, vt_type FROM battle_scored_pilot WHERE battle_id = $1 ORDER BY result_id",
+        )
+        .bind(battle_id)
+        .fetch_all(campaign)
+        .await?;
+        let pilots: Vec<ScoredPilot> =
+            rows.into_iter().map(|(player_id, side, vt_type)| ScoredPilot { player_id, side, vt_type }).collect();
+        let skip = match rated_battle(battle_id, fought_at, winner.as_deref(), draw, &pilots) {
+            Err(why) => Some(why),
+            Ok(b) => match rating::apply_rated_battle(core, table, &b).await {
+                Ok(_) => None,
+                Err(RatingError::Invalid(_, why)) => Some(why),
+                // A player the core does not know (foreign key): never ratable.
+                Err(RatingError::Db(e)) if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23503") => {
+                    Some("unknown_player")
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        let mut conn = campaign.acquire().await?;
+        if let Some(why) = skip {
+            audit(&mut conn, "elo_skipped", None, None, format!("battle {battle_id} {why}")).await?;
+        } else {
+            rated += 1;
+        }
+        sqlx::query("UPDATE battle SET elo = $2 WHERE battle_id = $1")
+            .bind(battle_id)
+            .bind(if skip.is_some() { "skipped" } else { "done" })
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(rated)
 }
 
 /// One ledger row of a battle.
@@ -390,6 +496,11 @@ async fn settle_one(pool: &PgPool, c: &ServerChecks, battle_id: i64, now: DateTi
         .bind(d.note)
         .execute(&mut *tx)
         .await?;
+    // W829: a scored battle feeds the internal Elo (K15) under the campaign
+    // rules; rate_due applies it on the core pool after this commit.
+    if c.rules.enabled && d.outcome == Outcome::Scored {
+        sqlx::query("UPDATE battle SET elo = 'due' WHERE battle_id = $1").bind(battle_id).execute(&mut *tx).await?;
+    }
     for (u, side) in users.iter().zip(&d.sides) {
         sqlx::query("UPDATE gateway_result SET side = $2::faction WHERE result_id = $1")
             .bind(u.result_id)

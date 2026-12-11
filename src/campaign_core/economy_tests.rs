@@ -179,11 +179,22 @@ async fn begin_turn(c: &mut PgConnection, round: i16, turn: i16) {
     set_turn(c, round, turn, utc(2099, 1, 5, 6, 0) + Duration::weeks(turn as i64)).await;
 }
 
-/// One rated battle (non-annulled user_points result) of a pilot.
+/// One rated battle of a pilot (W829): a scored battle of the result pairing
+/// (W820, view `battle_scored_pilot`) with the pilot's user_points result.
 async fn battle(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16, turn: i16, map: i16) -> i64 {
+    let battle_id: i64 = sqlx::query_scalar(
+        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, draw, note)
+         VALUES ($1, $2, $3, now(), now(), 'scored', true, 'draw') RETURNING battle_id",
+    )
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .fetch_one(&mut *c)
+    .await
+    .unwrap();
     sqlx::query_scalar(
-        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points)
-         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}') RETURNING result_id",
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side)
+         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}', $7, now(), $6) RETURNING result_id",
     )
     .bind(uid())
     .bind(player)
@@ -191,6 +202,36 @@ async fn battle(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16
     .bind(turn)
     .bind(map)
     .bind(faction)
+    .bind(battle_id)
+    .fetch_one(c)
+    .await
+    .unwrap()
+}
+
+/// A result that is not part of a scored battle (W829): not paired, so it
+/// is not a rated battle.
+async fn unpaired(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16, turn: i16, map: i16) -> i64 {
+    let battle_id: i64 = sqlx::query_scalar(
+        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, note)
+         VALUES ($1, $2, $3, now(), now(), 'unpaired', 'one_side') RETURNING battle_id",
+    )
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .fetch_one(&mut *c)
+    .await
+    .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side)
+         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}', $7, now(), $6) RETURNING result_id",
+    )
+    .bind(uid())
+    .bind(player)
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(faction)
+    .bind(battle_id)
     .fetch_one(c)
     .await
     .unwrap()
@@ -385,7 +426,8 @@ async fn db_underdog_and_farm_numbers_from_results() {
     let c: &mut PgConnection = &mut tx;
     isolate(c).await;
 
-    // Turn 3: HSD 100, PRF 81, RB 25 pilot battles, JAR 30; one annulled HSD result.
+    // Turn 3: HSD 100, PRF 81, RB 25 pilot battles, JAR 30; one annulled HSD
+    // result and (W829) unpaired PRF results that do not count.
     let (h, p, r, j) = (uid(), uid(), uid(), uid());
     for (who, side, n) in [(h, Faction::Hsd, 101), (p, Faction::Prf, 81), (r, Faction::Rb, 25), (j, Faction::Jar, 30)] {
         for i in 0..n {
@@ -400,6 +442,10 @@ async fn db_underdog_and_farm_numbers_from_results() {
     .execute(&mut *c)
     .await
     .unwrap();
+    for i in 0..5 {
+        unpaired(c, p, Faction::Prf, 9231, 3, (i % 3) as i16 + 1).await;
+    }
+    assert_eq!(rated_battles(c, p, Faction::Prf, 9231, 3).await.unwrap(), 81);
     let stored = store_underdog(c, (9231, 3), (9231, 4)).await.unwrap();
     assert_eq!(stored.iter().map(|x| x.1).collect::<Vec<_>>(), [100, 81, 25]);
     assert_eq!(underdog_factor(c, 9231, 4, Faction::Hsd).await.unwrap(), 1.0);
@@ -413,11 +459,17 @@ async fn db_underdog_and_farm_numbers_from_results() {
     assert_eq!(rows, 3);
 
     // Farm brake numbers: 14 battles of one pilot in sector 2, 2 in sector 3.
+    // W829: an unpaired battle in between is no rated battle and has no number.
     let f = uid();
     let mut ids = Vec::new();
-    for _ in 0..14 {
+    let mut lone = 0;
+    for i in 0..14 {
+        if i == 3 {
+            lone = unpaired(c, f, Faction::Prf, 9231, 3, 2).await;
+        }
         ids.push(battle(c, f, Faction::Prf, 9231, 3, 2).await);
     }
+    assert_eq!(farm_battle_number(c, lone).await.unwrap(), None);
     let other_sector = battle(c, f, Faction::Prf, 9231, 3, 3).await;
     let next_turn = battle(c, f, Faction::Prf, 9231, 4, 2).await;
     for (id, want) in [(ids[0], 1), (ids[5], 6), (ids[6], 7), (ids[12], 13), (other_sector, 1), (next_turn, 1)] {

@@ -36,8 +36,10 @@
 //! `battle_vt`), lost there, and not captured yet.
 
 use super::battle::SettledPilot;
-use crate::client::Faction;
-use crate::command::VTEntryList;
+use super::economy::{self, SteelboundRules};
+use crate::client::{Client, Faction};
+use crate::command::{VTEntry, VTEntryList, VTIDList, tx::TxCommand};
+use crate::core_api::CommandResult;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
@@ -70,11 +72,19 @@ pub struct ServerChecks {
     pub pay_margin_abs: i64,
     /// VT type -> (value, generation).
     pub vt: HashMap<i16, (i64, i64)>,
+    /// W829: copy of `[campaign] steelbound_rules`. With it the purchase check
+    /// asks the campaign rules ([`purchase_rules`], Capcom prices), a scored
+    /// battle is marked for the Elo update (battle.rs) and VtAdd buys through
+    /// `economy::buy`.
+    pub rules: SteelboundRules,
 }
 
 impl ServerChecks {
     pub fn from_toml(root: &toml::Table) -> Result<Self, String> {
         let mut c = ServerChecks::default();
+        if let Some(campaign) = root.get("campaign").and_then(|v| v.as_table()) {
+            c.rules = super::economy::parse_rules(campaign);
+        }
         let Some(t) = root.get("server_checks") else { return Ok(c) };
         let t = t.as_table().ok_or("server_checks: not a table")?;
         let flag = |name: &str| -> Result<bool, String> {
@@ -189,28 +199,55 @@ pub fn set_sp(pilot: &mut [u8], sp: i64) {
     }
 }
 
-// ---- W821 hook -----------------------------------------------------------------
+// ---- Campaign rules (W821) ---------------------------------------------------
 
-/// A purchase refused by the campaign rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PurchaseRefusal {
-    /// Short reason code for the audit, e.g. "not_released", "limit".
-    pub reason: &'static str,
-}
-
-/// W821: release (Freigabe) and purchase limits (Kaufgrenzen) of the
-/// campaign rules (Konzept §3.2, §4). Called for every purchase before the
-/// stock is taken, after the catalog check, in the purchase's transaction.
-/// `vts` = (type, count). Today: everything is allowed; W821 fills this in.
+/// Release (Freigabe) and purchase limits (Kaufgrenzen) of the campaign
+/// rules (Konzept §1, §3.2, §4), W829: the decision of
+/// `economy::authorize_purchase` without booking (`economy::preview_purchase`).
+/// The purchase itself (`economy::buy`) decides again and books in the
+/// transaction of the garage rows, so a refused VT is never handed out, also
+/// in `observe`; this check only audits the refusals and prices what will be
+/// handed out.
 pub async fn purchase_rules(
-    _conn: &mut PgConnection,
-    _player: Uuid,
-    _faction: &str,
-    _period: (i16, i16),
-    _vts: &[(i16, i64)],
-) -> Result<(), PurchaseRefusal> {
-    Ok(())
+    conn: &mut PgConnection,
+    player: Uuid,
+    faction: Faction,
+    vts: &[u16],
+) -> Result<economy::PurchaseCheck, sqlx::Error> {
+    economy::preview_purchase(conn, player, faction, vts).await
 }
+
+/// Audit code of a refusal by the campaign rules.
+pub fn refusal_code(r: economy::Refusal) -> &'static str {
+    match r {
+        economy::Refusal::NotInCatalog => "not_in_catalog",
+        economy::Refusal::Prize => "round_prize",
+        economy::Refusal::NotReleased => "not_released",
+        economy::Refusal::Limit => "limit",
+        economy::Refusal::NoStock => "no_stock",
+    }
+}
+
+/// Price of VTs in supply points: Capcom prices under the campaign rules,
+/// otherwise the shop's cost (the game charges ShopList cost x 100).
+pub async fn price_of(conn: &mut PgConnection, rules: SteelboundRules, faction: Faction, vts: &[u16]) -> Result<i64, sqlx::Error> {
+    if rules.enabled {
+        return economy::capcom_price(conn, vts).await;
+    }
+    let mut price = 0;
+    for &t in vts {
+        let cost: Option<i32> = sqlx::query_scalar("SELECT cost FROM shop WHERE \"type\" = $1 AND faction::text = $2")
+            .bind(t as i16)
+            .bind(faction_text(faction))
+            .fetch_optional(&mut *conn)
+            .await?;
+        price += i64::from(cost.unwrap_or(0)) * SHOP_COST_UNIT;
+    }
+    Ok(price)
+}
+
+/// The game charges ShopList cost x 100 supply points (`shop.cost`).
+pub const SHOP_COST_UNIT: i64 = 100;
 
 // ---- Database ------------------------------------------------------------------
 
@@ -469,6 +506,7 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
     if c.mode == Mode::Off || types.is_empty() {
         return Ok(PurchaseCheck::Off);
     }
+    let faction_enum = faction;
     let faction = faction_text(faction);
     let mut counts: Vec<(i16, i64)> = Vec::new();
     for &t in types {
@@ -485,22 +523,29 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
     let refuse = c.mode == Mode::Enforce;
     let mut price = 0i64;
     let mut reason = None;
-    for &(t, n) in &counts {
-        let cost: Option<i32> = sqlx::query_scalar("SELECT cost FROM shop WHERE \"type\" = $1 AND faction::text = $2 AND turn <= $3")
-            .bind(t)
-            .bind(faction)
-            .bind(period.1)
-            .fetch_optional(&mut *tx)
-            .await?;
-        match cost {
-            Some(cost) => price += i64::from(cost) * n,
-            None => reason = reason.or(Some("not_in_catalog")),
+    if c.rules.enabled {
+        // W829: catalog, release and limits of the campaign rules. A refused
+        // VT is audited here and not handed out by the purchase (status 2,
+        // economy::buy); the account is checked for the rest.
+        let rules = purchase_rules(&mut tx, player, faction_enum, types).await?;
+        for &(t, r) in &rules.refused {
+            audit(&mut tx, c, "purchase_refused", player, format!("{} type {t}", refusal_code(r))).await?;
         }
-    }
-    if reason.is_none()
-        && let Err(r) = purchase_rules(&mut tx, player, faction, period, &counts).await
-    {
-        reason = Some(r.reason);
+        price = economy::capcom_price(&mut tx, &rules.granted).await?;
+    } else {
+        for &(t, n) in &counts {
+            let cost: Option<i32> = sqlx::query_scalar("SELECT cost FROM shop WHERE \"type\" = $1 AND faction::text = $2 AND turn <= $3")
+                .bind(t)
+                .bind(faction)
+                .bind(period.1)
+                .fetch_optional(&mut *tx)
+                .await?;
+            match cost {
+                // W829: shop.cost is in hundreds of supply points.
+                Some(cost) => price += i64::from(cost) * SHOP_COST_UNIT * n,
+                None => reason = reason.or(Some("not_in_catalog")),
+            }
+        }
     }
     if reason.is_none() {
         let available = match account(&mut tx, player).await? {
@@ -525,6 +570,38 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
     };
     tx.commit().await?;
     Ok(r)
+}
+
+/// VtAdd with the server checks (W829, the adapter's `add_vts`):
+/// [`check_purchase`]; a purchase refused in `enforce` is answered with status
+/// 2 and an empty list (the game takes back the supply points and stays in
+/// the campaign, see `economy::VT_ADD_REFUSED`), never with an error (an
+/// error signs the player out). Then the purchase: `economy::buy` under the
+/// campaign rules (refused VTs are left out, status 2), otherwise upstream
+/// `vt_add`. What was handed out is taken off the account.
+pub async fn add_vts(pool: &PgPool, c: &ServerChecks, client: &mut Client, vt_list: VTIDList, now: DateTime<Utc>) -> CommandResult {
+    let check = check_purchase(pool, c, client.xuid, client.faction, &vt_list, now).await?;
+    if let PurchaseCheck::Refused { refuse: true, .. } = check {
+        return Ok(TxCommand::VtAdd { status: economy::VT_ADD_REFUSED, vt_list: Vec::new() });
+    }
+    let tx = if c.rules.enabled {
+        let mut conn = pool.acquire().await?;
+        let (status, bought) = economy::buy(&mut conn, client.xuid, client.faction, &vt_list).await?;
+        TxCommand::VtAdd { status, vt_list: bought.into_iter().map(|(id, serial)| VTEntry::new(id, serial)).collect() }
+    } else {
+        crate::command::vt_add(client, vt_list).await?
+    };
+    if check != PurchaseCheck::Off
+        && let TxCommand::VtAdd { vt_list: bought, .. } = &tx
+        && !bought.is_empty()
+    {
+        let types: Vec<u16> = bought.iter().map(|v| v.id()).collect();
+        let mut conn = pool.acquire().await?;
+        let price = price_of(&mut conn, c.rules, client.faction, &types).await?;
+        drop(conn);
+        purchase_done(pool, c, client.xuid, price).await?;
+    }
+    Ok(tx)
 }
 
 /// Book a purchase that went through.
