@@ -12,7 +12,7 @@ use super::meta_export::*;
 use super::meta_map::*;
 use super::meta_store::{self, DecidedRound, LiveRound, MetaError, SeasonRow};
 use super::public::{Placeholders, PublicConfig};
-use super::public_tests::{KEYS, assert_no_ids, cfg, fresh, player, result};
+use super::public_tests::{KEYS, assert_no_ids, cfg, fresh, player, result, snapshot};
 use super::tests::test_pool;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
@@ -156,6 +156,53 @@ fn meta_export_example_matches_testdata() {
     }
     let want: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("testdata/schema2/season.json")).unwrap();
     assert_eq!(doc, want, "testdata/schema2/season.json is out of date (W822_WRITE_EXAMPLE=1)");
+}
+
+/// Round 1 of the example season as an archive, from the synthetic schema 1
+/// snapshot of `public_tests.rs` (`testdata/schema2/round-1.json`).
+fn example_round_doc() -> Value {
+    let map = MetaMap::hai_shi_dao();
+    let start = Utc.with_ymd_and_hms(2027, 1, 4, 6, 0, 0).unwrap();
+    let mut snap = snapshot();
+    snap.period.turn = 9;
+    let mut n = names();
+    let (doc1, _) = super::public::build_all(&cfg(), &snap, &mut n);
+    // The round's quotas from the same sectors (strict leaders), as the hook counts them.
+    let won = |side: &str| doc1["sectors"].as_array().unwrap().iter().filter(|s| s["leader"] == side).count() as i16;
+    let rounds = decide(map, start, 21, &[full(won("hsd"), won("prf"), won("rb"))]);
+    let vts: Vec<(String, String, i64)> = snap
+        .side_vts
+        .iter()
+        .map(|(f, t, k)| (f.clone(), super::public::vt_display_name(&snap.vt_names, *t), *k))
+        .collect();
+    let after = owners_after_rounds(map, &rounds);
+    let (c, nm, s, now) = header(rounds[0].decided_at + Duration::minutes(5));
+    let h = Header { campaign: &c, name: &nm, side_names: &s, now };
+    let mut doc = build_round(&h, map, 1, &rounds[0], &map.start_owners(), &after[0], &doc1, &vts);
+    render_round(&mut doc).unwrap();
+    doc
+}
+
+#[test]
+fn meta_export_round_example_matches_testdata() {
+    let doc = example_round_doc();
+    assert_keys(&doc);
+    let path = testdata("round-1.json");
+    if std::env::var("W822_WRITE_EXAMPLE").is_ok_and(|v| v == "1") {
+        let mut text = serde_json::to_string_pretty(&doc).unwrap();
+        text.push('\n');
+        std::fs::write(&path, text).unwrap();
+    }
+    let want: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("testdata/schema2/round-1.json")).unwrap();
+    assert_eq!(doc, want, "testdata/schema2/round-1.json is out of date (W822_WRITE_EXAMPLE=1)");
+    let turns = doc["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 8);
+    for side in SIDES {
+        let sum: i64 = turns.iter().map(|t| t["sector_wins"][side].as_i64().unwrap()).sum();
+        assert_eq!(doc["quotas"][side]["won"].as_i64(), Some(sum), "{side}");
+        let poss: i64 = turns.iter().map(|t| t["possible"][side].as_i64().unwrap()).sum();
+        assert_eq!(doc["quotas"][side]["possible"].as_i64(), Some(poss), "{side}");
+    }
 }
 
 #[test]

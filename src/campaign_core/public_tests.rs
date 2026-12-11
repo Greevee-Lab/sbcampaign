@@ -87,7 +87,7 @@ pub(super) fn assert_no_ids(text: &str, players: &[Uuid]) {
     }
 }
 
-fn snapshot() -> Snapshot {
+pub(super) fn snapshot() -> Snapshot {
     let s = |n: u128, name: Option<&str>, f: &str, kp: i64, kills: i64| Standing {
         player: uid(n),
         name: name.map(str::to_owned),

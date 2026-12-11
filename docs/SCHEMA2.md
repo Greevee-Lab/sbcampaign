@@ -158,7 +158,9 @@ One entry per decided round, plus the end of the season:
 ## `seasons/<n>/round-<k>.json` (archive)
 
 Written once when round `k` is decided. Everything about the round, so that
-the page never needs the live database for an old round.
+the page never needs the live database for an old round. Example:
+[`testdata/schema2/round-1.json`](../testdata/schema2/round-1.json) (built from
+the synthetic schema 1 snapshot of the tests; the quotas follow its sectors).
 
 | Field | Meaning |
 |---|---|

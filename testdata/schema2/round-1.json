@@ -1,0 +1,836 @@
+{
+  "campaign": {
+    "id": "steelcore",
+    "name": "Steelcore Campaign"
+  },
+  "campaign_round": 21,
+  "change": {
+    "from": "prf",
+    "hq": false,
+    "region": "ji-feng-basin",
+    "to": "rb"
+  },
+  "decided_at": "2027-03-01T06:00:00Z",
+  "final": false,
+  "generated_at": "2027-03-01T06:05:00Z",
+  "kind": "round",
+  "leaderboards": {
+    "hsd": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 9,
+        "pilot": "Ace One",
+        "points": 900,
+        "rank": 1,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 3,
+        "pilot": "Dee",
+        "points": 900,
+        "rank": 2,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 1,
+        "pilot": "Eve",
+        "points": 10,
+        "rank": 3,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ],
+    "overall": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 9,
+        "pilot": "Ace One",
+        "points": 900,
+        "rank": 1,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 3,
+        "pilot": "Dee",
+        "points": 900,
+        "rank": 2,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 8,
+        "pilot": "Pilot #2997",
+        "points": 800,
+        "rank": 3,
+        "shots": 20,
+        "side": "prf",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ],
+    "prf": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 8,
+        "pilot": "Pilot #2997",
+        "points": 800,
+        "rank": 1,
+        "shots": 20,
+        "side": "prf",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ],
+    "rb": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 7,
+        "pilot": "Pilot #4431",
+        "points": 700,
+        "rank": 1,
+        "shots": 20,
+        "side": "rb",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ]
+  },
+  "matches": [],
+  "owners_after": {
+    "com-dang": "rb",
+    "er-ting-highlands": "rb",
+    "hong-shan": null,
+    "ji-feng-basin": "rb",
+    "jian-da": "hsd",
+    "lo-gui": "prf",
+    "sha-wan-hills": "prf",
+    "tisho-rin": "rb",
+    "wei-gu-pass": "hsd",
+    "xin-feng-tian": "hsd",
+    "zhong-huan-plains": null
+  },
+  "owners_before": {
+    "com-dang": "rb",
+    "er-ting-highlands": "rb",
+    "hong-shan": null,
+    "ji-feng-basin": "prf",
+    "jian-da": "hsd",
+    "lo-gui": "prf",
+    "sha-wan-hills": "prf",
+    "tisho-rin": "rb",
+    "wei-gu-pass": "hsd",
+    "xin-feng-tian": "hsd",
+    "zhong-huan-plains": null
+  },
+  "placement": [
+    "rb",
+    "hsd",
+    "prf"
+  ],
+  "quotas": {
+    "hsd": {
+      "possible": 24,
+      "ratio": 0.0417,
+      "won": 1
+    },
+    "prf": {
+      "possible": 24,
+      "ratio": 0.0417,
+      "won": 1
+    },
+    "rb": {
+      "possible": 18,
+      "ratio": 0.0556,
+      "won": 1
+    }
+  },
+  "round": 1,
+  "schema": 2,
+  "season": 1,
+  "sectors": [
+    {
+      "battles": 0,
+      "index": 0,
+      "leader": "hsd",
+      "name": "Sector 1-A",
+      "played": true,
+      "points": {
+        "hsd": 500,
+        "prf": 100,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 67,
+        "prf": 33,
+        "rb": 0
+      },
+      "slot": 1,
+      "turn": 1
+    },
+    {
+      "battles": 0,
+      "index": 1,
+      "leader": "prf",
+      "name": "Sector 1-B",
+      "played": true,
+      "points": {
+        "hsd": 100,
+        "prf": 400,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 37,
+        "prf": 63,
+        "rb": 0
+      },
+      "slot": 2,
+      "turn": 1
+    },
+    {
+      "battles": 0,
+      "index": 2,
+      "leader": null,
+      "name": "Sector 1-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 3,
+      "turn": 1
+    },
+    {
+      "battles": 0,
+      "index": 3,
+      "leader": null,
+      "name": "Sector 2-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 1,
+      "turn": 2
+    },
+    {
+      "battles": 0,
+      "index": 4,
+      "leader": null,
+      "name": "Sector 2-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 2,
+      "turn": 2
+    },
+    {
+      "battles": 0,
+      "index": 5,
+      "leader": null,
+      "name": "Sector 2-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 3,
+      "turn": 2
+    },
+    {
+      "battles": 0,
+      "index": 6,
+      "leader": null,
+      "name": "Sector 3-A",
+      "played": true,
+      "points": {
+        "hsd": 10,
+        "prf": 10,
+        "rb": 10
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 3
+    },
+    {
+      "battles": 0,
+      "index": 7,
+      "leader": "rb",
+      "name": "Sector 3-B",
+      "played": true,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 90
+      },
+      "share": {
+        "hsd": 31,
+        "prf": 30,
+        "rb": 39
+      },
+      "slot": 2,
+      "turn": 3
+    },
+    {
+      "battles": 0,
+      "index": 8,
+      "leader": null,
+      "name": "Sector 3-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 3
+    },
+    {
+      "battles": 0,
+      "index": 9,
+      "leader": null,
+      "name": "Sector 4-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 4
+    },
+    {
+      "battles": 0,
+      "index": 10,
+      "leader": null,
+      "name": "Sector 4-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 4
+    },
+    {
+      "battles": 0,
+      "index": 11,
+      "leader": null,
+      "name": "Sector 4-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 4
+    },
+    {
+      "battles": 0,
+      "index": 12,
+      "leader": null,
+      "name": "Sector 5-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 5
+    },
+    {
+      "battles": 0,
+      "index": 13,
+      "leader": null,
+      "name": "Sector 5-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 5
+    },
+    {
+      "battles": 0,
+      "index": 14,
+      "leader": null,
+      "name": "Sector 5-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 5
+    },
+    {
+      "battles": 0,
+      "index": 15,
+      "leader": null,
+      "name": "Sector 6-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 6
+    },
+    {
+      "battles": 0,
+      "index": 16,
+      "leader": null,
+      "name": "Sector 6-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 6
+    },
+    {
+      "battles": 0,
+      "index": 17,
+      "leader": null,
+      "name": "Sector 6-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 6
+    },
+    {
+      "battles": 0,
+      "index": 18,
+      "leader": null,
+      "name": "Sector 7-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 7
+    },
+    {
+      "battles": 0,
+      "index": 19,
+      "leader": null,
+      "name": "Sector 7-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 7
+    },
+    {
+      "battles": 0,
+      "index": 20,
+      "leader": null,
+      "name": "Sector 7-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 7
+    },
+    {
+      "battles": 0,
+      "index": 21,
+      "leader": null,
+      "name": "Sector 8-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 8
+    },
+    {
+      "battles": 0,
+      "index": 22,
+      "leader": null,
+      "name": "Sector 8-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 8
+    },
+    {
+      "battles": 0,
+      "index": 23,
+      "leader": null,
+      "name": "Sector 8-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 8
+    }
+  ],
+  "totals": {
+    "battles": 17,
+    "pilots": 6
+  },
+  "turns": [
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 0
+      },
+      "sector_wins": {
+        "hsd": 1,
+        "prf": 1,
+        "rb": 0
+      },
+      "turn": 1,
+      "war_points": {
+        "hsd": 600,
+        "prf": 500,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 0
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "turn": 2,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 3
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 1
+      },
+      "turn": 3,
+      "war_points": {
+        "hsd": 10,
+        "prf": 10,
+        "rb": 100
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 3
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "turn": 4,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 3
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "turn": 5,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 3
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "turn": 6,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 3
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "turn": 7,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "pilot": null,
+      "possible": {
+        "hsd": 3,
+        "prf": 3,
+        "rb": 3
+      },
+      "sector_wins": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "turn": 8,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    }
+  ],
+  "vt_mix": {
+    "hsd": [],
+    "prf": [],
+    "rb": []
+  }
+}
