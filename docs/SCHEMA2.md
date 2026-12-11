@@ -1,30 +1,46 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# Public export, schema 2: the season war map (W822, K21)
+# Public export, schema 2: the war map, open war (W822, K21)
 
-Schema 2 adds the meta campaign "Feldzug um Regionen" (concept section 11.4)
-to the public export. It does **not** replace schema 1: `<campaign>.json`
-(current round, sectors, rankings, matches) and the pilot files stay as they
-are. `sbcampaign <config> --public-export` writes the schema 2 files next to
-them:
+Schema 2 adds the meta campaign "Feldzug um Regionen" as an **open war**
+(concept sections 11.4 and 11.5) to the public export. It does **not**
+replace schema 1: `<campaign>.json` (current round, sectors, rankings,
+matches) and the pilot files stay as they are. `sbcampaign <config>
+--public-export` writes the schema 2 files next to them:
 
 ```
-<out_dir>/<campaign>.json                       schema 1, current round (unchanged)
-<out_dir>/<campaign>/pilots/<slug>.json         schema 1, pilot files (unchanged)
-<out_dir>/<campaign>/seasons/index.json         schema 2, list of the seasons
-<out_dir>/<campaign>/seasons/<n>/season.json    schema 2, one season, rewritten on every export
-<out_dir>/<campaign>/seasons/<n>/round-<k>.json schema 2, one finished round, written once
+<out_dir>/<campaign>.json                                   schema 1, current round (unchanged)
+<out_dir>/<campaign>/pilots/<slug>.json                     schema 1, pilot files (unchanged)
+<out_dir>/<campaign>/war/index.json                         schema 2, list of the wars
+<out_dir>/<campaign>/war/<n>/war.json                       schema 2, war n, rewritten on every export while it runs
+<out_dir>/<campaign>/war/rounds/season-<s>-round-<r>.json   schema 2, one finished round, written once
 ```
 
-- `<n>` is the season number (1, 2, ...), `<k>` the round of the season (1..5).
-- `round-<k>.json` is written once, after the round is decided, and never
-  changed afterwards (immutable archive; an existing file is never rewritten).
+- `<n>` is the war number (1, 2, ... - "War I", "War II"). A war runs until
+  one side holds all 11 regions, often for months; the next war starts with
+  the next turn on the start map.
+- Wars do not depend on the campaign season (the economy wipe). `<s>` counts
+  the campaign seasons as the meta map sees them: 1 at the start, +1 whenever
+  the round counter starts over (season reset). `<r>` is the campaign round
+  (`settings.round`, the round of schema 1).
+- A round archive is written once, after its turn 8 is decided (or a later
+  round has begun), and never changed afterwards (an existing file is never
+  rewritten). An ended war's `war.json` is written one last time and then
+  stays as it is.
 - Every file is at most **256 KiB** (262 144 bytes); a larger result is an
-  error and the previous file stays. Compact JSON, UTF-8, one trailing newline.
+  error and the previous file stays. Compact JSON, UTF-8, one trailing
+  newline. A war of 15 years (780 turns) with full leaderboards stays below
+  the limit (test `meta_export_long_war_stays_under_the_limit`).
 - Privacy as in schema 1: pilots appear with their display name only, or the
   neutral placeholder `Pilot #NNNN`. Never XUIDs, player or identity ids,
   account names, Elo, hardware binding, audit details. Banned accounts,
   suspended identities and annulled results are left out.
 - Fields may be added later; a change of meaning needs schema 3.
+
+Examples, built by the export functions from a scripted campaign through the
+real rules (test `meta_export_example_*`, regenerate with
+`W822_WRITE_EXAMPLE=1 cargo test meta_export_example`):
+`testdata/schema2/index.json`, `war-1.json` (an ended war), `war.json` (a
+running war with its live turn), `season-1-round-1.json` (a round archive).
 
 Common values:
 
@@ -32,154 +48,114 @@ Common values:
 |---|---|
 | side | `"hsd"`, `"prf"`, `"rb"` (order of the game) |
 | owner | a side or `null` (neutral) |
+| trio | per side as an array in the order of the sides: `[hsd, prf, rb]` |
 | time | ISO 8601 UTC, `"2026-12-14T06:00:00Z"` |
-| quota | `{"won": 9, "possible": 24, "ratio": 0.375}`; `ratio` = won / possible rounded to 4 places, 0 when `possible` is 0 |
+| week | the turn of a war, 1, 2, ... (a turn is one week) |
+| change | `{"region": "jian-da", "from": "hsd", "to": "prf", "hq": false}` or `null`; `from` is `null` for a neutral region; `hq: true` = the HQ of `from` fell and that side is out of the war |
 
-## Rules in short (concept 11.4)
+## Rules in short (concept 11.4 no. 1-4 and 6, 11.5)
 
-- 11 regions, start 3/3/3 plus 2 neutral. Fighting stays in the 24 sectors of a round.
-- Placement after a round by **quota** = won / possible sectors (HSD/PRF 24, RB 18).
-  Equal quotas: order HSD, PRF, RB.
-- Place 1 takes one region from place 3 on the common border; without a border
-  an adjacent neutral region, otherwise one of place 2. Of the candidates the
-  region with the most neighbours of the winner, on a tie the first in the map
-  order (`map.regions`). A round without any won sector changes nothing.
-- An HQ is never a target, except in the final (round 5): when place 3 holds
-  nothing but its HQ and the winner borders it, the HQ falls.
-- Season winner after round 5: most regions, then the highest sum of the
-  round quotas, then the order HSD, PRF, RB.
-- Glory only: nothing changes money, VTs or prices.
+- 11 regions of Hai Shi Dao, start 3/3/3 plus 2 neutral (`map`). Fighting
+  does not change: the sectors of the turn (3 per turn).
+- After **every turn** the sides are placed by their quota of this turn (won
+  of the possible sectors, `won` / `possible`). RB is not in the war in turns
+  1 and 2 of a round (`possible` 0) and is not compared there. Equal quotas:
+  more war points in the turn's sectors first, then the order of the sides.
+- Place 1 takes one region from the last place: on the common border; else an
+  adjacent neutral region; else one of place 2. Of the candidates the one with
+  the most neighbours of the winner, on a tie the first in the map order.
+- A turn in which no compared side won a sector changes nothing.
+- An HQ falls when its side holds nothing else, is last and the winner
+  borders it: the side is out of the war (`in_war: false`), its pilots play
+  on. With two sides left the winner takes from the loser, with one side left
+  it takes adjacent neutral regions.
+- The war ends when one side holds all 11 regions (`event: "war_won"`).
+- Glory only: no money, VTs or prices.
 
-## `seasons/index.json`
+## `war/index.json`
 
 ```json
-{
-  "schema": 2,
-  "kind": "season_index",
-  "generated_at": "2026-12-14T06:05:00Z",
-  "campaign": {"id": "steelcore", "name": "Steelcore Campaign"},
-  "current": 1,
-  "seasons": [
-    {"season": 1, "status": "running", "round": 3, "winner": null, "hq_fallen": false, "path": "seasons/1/season.json"}
-  ]
-}
+{"schema": 2, "kind": "war_index", "generated_at": "...", "campaign": {"id": "...", "name": "..."},
+ "current": 2,
+ "wars": [{"war": 1, "status": "ended", "started_at": "...", "ended_at": "...", "weeks": 15, "winner": "hsd", "path": "1/war.json"},
+          {"war": 2, "status": "running", "started_at": "...", "ended_at": null, "weeks": 13, "winner": null, "path": "2/war.json"}]}
 ```
 
-`current` is the running season (or the last one when none runs). `path` is
-relative to `<out_dir>/<campaign>/`. The list is the season chronicle across
-seasons (winner, fallen HQ).
+`current` is the running war (the newest one if none runs). `path` is
+relative to `war/`. `started_at` is the end of the turn before the war's
+first turn (for war 1 the start of the campaign).
 
-## `seasons/<n>/season.json`
+## `war/<n>/war.json`
 
-Example from the simulation: [`testdata/schema2/season.json`](../testdata/schema2/season.json)
-(the data of `season_meta_mockup.html`: four rounds decided, the final live after turn 5).
-
-| Field | Meaning |
+| Field | Content |
 |---|---|
-| `schema`, `kind` | `2`, `"season"` |
-| `generated_at` | time of the export |
-| `campaign` | `{"id", "name"}` |
-| `season` | `{"number", "rounds": 5, "status": "running" \| "ended", "current_round": 1..5 \| null, "first_campaign_round", "started_at", "ended_at"}`; `first_campaign_round` is the campaign round number of round 1 (the game counts rounds through all seasons) |
-| `sides` | `[{"id", "name"}]` in side order |
-| `map` | `{"id": "hai-shi-dao", "name", "regions": [...]}`; region: `{"id", "name", "hq": side \| null, "start": owner, "neighbours": [region ids], "missions": [LoC mission numbers], "lore": "..."}`. The order of `regions` is the tie order of the rule. |
-| `owners` | `{region id: owner}` now (after the last decided round; the live projection is in `live`) |
-| `rounds` | one entry per **decided** round, see below |
-| `live` | the running round as it stands, or `null` (season ended, or no round running) |
-| `standing` | the season as it stands now (live round included), see below |
-| `result` | `null` while the season runs; at the end `{"winner": side, "decided_by": "regions" \| "quota_sum" \| "order", "regions": {side: n}, "quota_sum": {side: x}, "hq_fallen": {"region", "side", "by"} \| null, "ended_round"}` |
-| `chronicle` | events in order, see below |
-| `leaderboards` | the season's pilots: `{"overall": [row], "hsd": [row], "prf": [row], "rb": [row]}`, row = `{"rank", "pilot", "side", "points", "kills", "deaths", "wins", "sorties"}`, sums over the season's rounds, ranked by points, then kills, then name |
-| `vt_mix` | VTs driven in the season per side: `{side: [{"vt": name, "battles": n}]}`, most driven first (at most 12 per side) |
-| `totals` | `{"battles", "pilots"}` of the season |
+| `schema`, `kind` (`"war"`), `generated_at`, `campaign` | header |
+| `war` | `number`, `status` (`"running"`/`"ended"`), `started_at`, `ended_at`, `winner` (side or `null`), `weeks` (decided turns), `first` (`{season, round, turn}` of week 1 or `null`), `current` (`{week, round, turn}` of the live turn or `null`) |
+| `sides[]` | per side: `id`, `name`, `regions` (held now), `hq` (holds its own HQ), `in_war`, `out_week` (week its HQ fell or `null`), `turn_wins` (turns in which it took a region) |
+| `order` | the sides by regions, then `turn_wins`, then the order of the sides |
+| `map` | `id`, `name`, `regions[]`: `id`, `name`, `hq` (side or `null`), `start` (owner), `neighbours` (region ids), `missions` (LoC missions of the lore), `lore` |
+| `owners` | `{region id: owner}` now |
+| `live` | the running turn as it stands, see below; `null` when the war has ended or no turn runs |
+| `rounds[]` | rounds as sections of the chronicle: `season`, `round`, `first_week`, `last_week`, `archive` (path relative to `war/`; exists once the round is finished) |
+| `chronicle[]` | one entry per decided turn, oldest first, see below |
+| `leaderboards` | `overall`, `hsd`, `prf`, `rb`: `rank`, `pilot`, `side`, `points`, `kills`, `deaths`, `wins`, `sorties`; sums over the war's decided turns (side = the pilot's latest side) |
+| `vt_mix` | per side `[{"vt": "Vitzh", "battles": 140}]`, most driven first, at most 12 |
+| `totals` | `battles` (counted battles of the war's decided turns), `pilots` |
 
-### `rounds[]` (decided rounds)
+### `chronicle[]` (compact, one per week)
 
 ```json
-{
-  "round": 1, "campaign_round": 21, "decided_at": "2026-11-02T06:00:00Z",
-  "placement": ["prf", "hsd", "rb"],
-  "quotas": {"hsd": {"won": 9, "possible": 24, "ratio": 0.375}, "prf": {...}, "rb": {...}},
-  "change": {"region": "tisho-rin", "from": "rb", "to": "prf", "hq": false},
-  "owners": {"xin-feng-tian": "hsd", ...},
-  "archive": "round-1.json"
-}
+{"week": 1, "round": 2, "turn": 8, "placement": ["rb", "hsd", "prf"], "won": [1, 0, 2], "possible": [3, 3, 3],
+ "event": "region_taken", "change": {"region": "ji-feng-basin", "from": "prf", "to": "rb", "hq": false}}
 ```
 
-- `placement`: places 1 to 3. `change`: the region that changed hands, or
-  `null` (nothing qualified, or no sector won). `from` is `null` for a neutral
-  region. `hq: true` only when an HQ fell (final).
-- `owners`: ownership **after** this round (`map.regions[].start` before round 1).
-- `archive`: file name of the round archive in the same directory.
+- `placement`: the compared sides, first to last (2 sides in turns 1-2 or
+  after a side is out, 1 side at the end, empty if nobody was compared).
+- `won` / `possible`: trio of sector wins and possible sectors of the turn.
+- `event`: `region_taken`, `neutral_taken`, `hq_fallen`, `war_won`, `no_change`.
+- The ownership after week k is the start ownership (`map.regions[].start`)
+  with the changes of weeks 1..k applied; the slider of the web page replays it
+  (week 0 = start).
 
 ### `live`
 
 ```json
-{
-  "round": 5, "campaign_round": 25, "final": true,
-  "turn": 6, "after_turn": 5,
-  "placement": ["rb", "hsd", "prf"],
-  "quotas": {"hsd": {"won": 7, "possible": 15, "ratio": 0.4667}, ...},
-  "change": {"region": "sha-wan-hills", "from": "prf", "to": "rb", "hq": false},
-  "owners": {...},
-  "options": [{"placement": ["hsd", "prf", "rb"], "change": {...} | null, "winner": "hsd", "regions": {"hsd": 5, "prf": 2, "rb": 4}}, ...]
-}
+{"week": 14, "round": 4, "turn": 5, "ends_at": "2027-07-26T06:00:00Z",
+ "placement": ["hsd", "prf"], "won": [1, 0, 0], "possible": [3, 3, 3], "points": [158, 0, 74],
+ "change": {"region": "lo-gui", "from": "prf", "to": "hsd", "hq": true}, "war_won": null,
+ "owners": {"xin-feng-tian": "hsd", "...": "..."},
+ "options": [{"placement": ["hsd", "prf"], "change": {"...": "..."}, "war_won": null},
+             {"placement": ["prf", "hsd"], "change": {"...": "..."}, "war_won": null}]}
 ```
 
-- Counts only the **finished turns** of the running round (`after_turn`,
-  0..8; `turn` is the running turn). Possible sectors grow with the turns
-  (HSD/PRF 3 per turn, RB 3 per turn from turn 3). It changes once per turn.
-- `change` and `owners`: what would happen if the round ended with this placement.
-- `options` only in the final (`final: true`): all six placements with their
-  change and the season winner; otherwise `[]`.
+"If the turn ended now": `won`/`points` as `wartide` stands, the placement,
+the change and the ownership after it, and `war_won` (the side that would
+then hold everything). `options` lists every placement of the compared sides
+(1, 2 or 6) with its change: who can take what in this turn.
 
-### `standing`
+## `war/rounds/season-<s>-round-<r>.json` (archive)
 
-```json
-{"order": ["rb", "hsd", "prf"], "decided_by": "regions",
- "sides": {"hsd": {"regions": 4, "quota_sum": 2.0917, "round_wins": 1, "hq": true}, ...}}
-```
-
-`regions` after the live projection, `quota_sum` over the decided rounds plus
-the live quota, `round_wins` = rounds won so far (place 1 of decided rounds),
-`hq` = the side still holds its HQ.
-
-### `chronicle[]`
-
-One entry per decided round, plus the end of the season:
-
-| `event` | Fields |
+| Field | Content |
 |---|---|
-| `region_taken` | `round`, `side` (the winner), `region`, `from` (side) |
-| `neutral_taken` | `round`, `side`, `region` |
-| `hq_fallen` | `round`, `side` (the winner), `region`, `from` |
-| `no_change` | `round`, `side` (place 1) |
-| `season_won` | `round`, `side`, `decided_by` |
+| `schema`, `kind` (`"round"`), `generated_at`, `campaign` | header |
+| `season`, `round` | see above |
+| `wars` | the wars the round's turns belong to (two when a war ended in the round) |
+| `turns[]` | 8 entries: `turn`, `sector_wins` (trio, from the sectors), `battles`, `war_points`, `pilot` (best pilot of the turn: `pilot`, `side`, `points`, `kills`), `meta` (the decided turn or `null`): `war`, `week`, `decided_at`, `placement`, `won`, `possible`, `points`, `event`, `change`, `owners_before`, `owners_after` |
+| `sectors[]` | the 24 sectors as in schema 1: `index`, `turn`, `slot`, `name`, `played`, `points`, `share`, `leader`, `battles` |
+| `leaderboards` | the round's leaderboards from schema 1 |
+| `vt_mix` | VTs of the round per side |
+| `matches` | grouped battles of the round as in schema 1; the oldest give way if the file would exceed the limit |
+| `totals` | `battles`, `pilots` |
 
-## `seasons/<n>/round-<k>.json` (archive)
-
-Written once when round `k` is decided. Everything about the round, so that
-the page never needs the live database for an old round. Example:
-[`testdata/schema2/round-1.json`](../testdata/schema2/round-1.json) (built from
-the synthetic schema 1 snapshot of the tests; the quotas follow its sectors).
-
-| Field | Meaning |
-|---|---|
-| `schema`, `kind` | `2`, `"round"` |
-| `generated_at` | time the archive was written |
-| `campaign`, `season`, `round`, `campaign_round`, `final` | identification; `final` = round 5 |
-| `decided_at`, `placement`, `quotas`, `change` | as in `season.json` `rounds[]` |
-| `owners_before`, `owners_after` | ownership before and after the round |
-| `turns` | per turn: `{"turn", "sector_wins": {side: n}, "possible": {side: n}, "battles", "war_points": {side: n}, "pilot": {"pilot", "side", "points", "kills"} \| null}` (`pilot` = best pilot of the turn by points) |
-| `sectors` | the 24 sectors as in schema 1 `sectors` (`index`, `turn`, `slot`, `name`, `played`, `points`, `share`, `leader`, `battles`) |
-| `leaderboards` | as in schema 1 (`overall`, `hsd`, `prf`, `rb`), for this round |
-| `vt_mix` | `{side: [{"vt", "battles"}]}` for this round, most driven first (at most 12 per side) |
-| `matches` | as in schema 1 `matches` (newest first; the oldest give way when the file would exceed the limit) |
-| `totals` | `{"battles", "pilots"}` of the round |
+The campaign part (`sectors`, `leaderboards`, `matches`, `pilot`, ...) can
+only be read while the round's season runs. An archive written after a
+season reset (export not run in time) keeps the meta part and has empty
+campaign fields.
 
 ## Serving
 
 steelnet (`--public-api`) serves `GET /v1/campaigns/<id>.json` and the pilot
-files today. The season files need a route of their own
-(`/v1/campaigns/<id>/seasons/index.json`, `/v1/campaigns/<id>/seasons/<n>/season.json`,
-`/v1/campaigns/<id>/seasons/<n>/round-<k>.json`) with the same rules (names
-from the server's own listing, no path from the request).
+files today. The war files need a route of their own
+(`/v1/campaigns/<id>/war/index.json`, `/v1/campaigns/<id>/war/<n>/war.json`,
+`/v1/campaigns/<id>/war/rounds/season-<s>-round-<r>.json`) with the same rules
+(names from the server's own listing, no path from the request).
