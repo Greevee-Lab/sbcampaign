@@ -328,8 +328,11 @@ with pin, ticket, identity known), never mixed into the original protocol:
 | `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused |
 
 Rules per lobby: 1..3 factions, different per side, humans + bots ≤ 5 per
-side, bots ≤ 9, at least one human, accounts unique and not 0, VT types
-below 32. The gateway also refuses (error 5, audit `implausible`) a plan or
+side, bots ≤ 9, at least one human, playable VT types (0..31 without 4),
+known accounts
+unique (account 0 = a human without a known identity, e.g. a System Link
+player without steelnet account; the host itself must be listed with its
+account). The gateway also refuses (error 5, audit `implausible`) a plan or
 result whose side 0 is not the host's faction (JAR may fight for either
 side), a plan whose side 0 does not list the host's account, a turn outside
 the current turn and `turn_grace`, or a map above `max_map`. Malformed

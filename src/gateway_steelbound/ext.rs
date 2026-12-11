@@ -37,7 +37,7 @@
 
 use crate::core_api::ext::{
     BotOutcome, BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, MAX_BOTS, MAX_POWER, PlanHuman, PlanSide,
-    PlanSideRequest, SIDE_CAP, SideActivity, SideCounts, SideFaction, VT_TYPES, Winner,
+    PlanSideRequest, SIDE_CAP, SideActivity, SideCounts, SideFaction, Winner, vt_playable,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -229,7 +229,9 @@ fn faction_byte(f: SideFaction) -> u8 {
 /// `u16 turn, u8 map, u8 reserved = 0`, then two sides, each
 /// `u8 faction (1..3), u8 bot_slots, u8 n_humans, n_humans x (u32 account, u16 vt_type)`.
 /// Rules: different factions, humans + bots <= 5 per side, at least one
-/// human in the lobby, accounts not 0 and unique, VT types below 32.
+/// human in the lobby, playable VT types (0..31 without 4), known accounts unique. Account 0 =
+/// a human without a known identity (System Link player without a steelnet
+/// account); the plan treats them as a new pilot (Veteran).
 pub fn parse_bot_plan_req(p: &[u8]) -> Option<BotPlanRequest> {
     let mut c = Cursor { b: p };
     let turn = c.u16()?;
@@ -248,7 +250,7 @@ pub fn parse_bot_plan_req(p: &[u8]) -> Option<BotPlanRequest> {
         for _ in 0..n {
             let account = c.u32()?;
             let vt_type = c.u16()?;
-            if account == 0 || vt_type >= VT_TYPES {
+            if !vt_playable(vt_type) {
                 return None;
             }
             humans.push(PlanHuman { account, vt_type });
@@ -261,7 +263,8 @@ pub fn parse_bot_plan_req(p: &[u8]) -> Option<BotPlanRequest> {
     if a.faction == b.faction || a.humans.len() + b.humans.len() == 0 {
         return None;
     }
-    let mut accounts: Vec<u32> = a.humans.iter().chain(&b.humans).map(|h| h.account).collect();
+    let mut accounts: Vec<u32> =
+        a.humans.iter().chain(&b.humans).map(|h| h.account).filter(|&a| a != 0).collect();
     accounts.sort_unstable();
     if accounts.windows(2).any(|w| w[0] == w[1]) {
         return None;
@@ -293,7 +296,7 @@ pub fn encode_bot_plan_req(r: &BotPlanRequest) -> Vec<u8> {
 pub fn plan_matches(plan: &BotPlan, req: &BotPlanRequest) -> bool {
     plan.plan_id != 0
         && plan.sides.iter().zip(&req.sides).all(|(s, r)| {
-            s.power <= MAX_POWER && s.bot_vts.len() == r.bot_slots as usize && s.bot_vts.iter().all(|&v| v < VT_TYPES)
+            s.power <= MAX_POWER && s.bot_vts.len() == r.bot_slots as usize && s.bot_vts.iter().all(|&v| vt_playable(v))
         })
 }
 
@@ -326,7 +329,7 @@ pub fn parse_bot_plan_resp(p: &[u8]) -> Option<BotPlan> {
         let mut bot_vts = Vec::with_capacity(n);
         for _ in 0..n {
             let v = c.u16()?;
-            if v >= VT_TYPES {
+            if !vt_playable(v) {
                 return None;
             }
             bot_vts.push(v);
@@ -378,7 +381,7 @@ pub fn parse_bot_result(p: &[u8]) -> Option<BotResultReport> {
         let kills = c.u16()?;
         let losses = c.u16()?;
         let bases = c.u8()?;
-        if side > 1 || vt_type >= VT_TYPES || kills > MAX_BOT_KILLS || losses > MAX_BOT_LOSSES || bases > MAX_BOT_BASES {
+        if side > 1 || !vt_playable(vt_type) || kills > MAX_BOT_KILLS || losses > MAX_BOT_LOSSES || bases > MAX_BOT_BASES {
             return None;
         }
         bots.push(BotOutcome { side, vt_type, kills, losses, bases });

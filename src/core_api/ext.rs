@@ -20,8 +20,13 @@ pub const SIDE_CAP: usize = 5;
 pub const MAX_BOTS: usize = 9;
 /// Highest bot strength (Godlike), concept §12.2.
 pub const MAX_POWER: u16 = 300;
-/// VT types a bot may fly (the game's playable types 0..31).
+/// VT types of the game: 0..31; type 4 ("Dammy") is never playable.
 pub const VT_TYPES: u16 = 32;
+
+/// A VT type a human or bot can fly (0..31 except 4).
+pub fn vt_playable(v: u16) -> bool {
+    v < VT_TYPES && v != 4
+}
 
 /// A side of a battle: one of the three factions (a JAR mercenary fights for
 /// one of them). Own type because [`Faction`] (upstream) has no equality.

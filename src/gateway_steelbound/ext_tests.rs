@@ -123,7 +123,16 @@ fn bot_plan_request_round_trip_and_rules() {
     assert_eq!(bad(&|x| x.sides[1].faction = SideFaction::Prf), None, "same faction twice");
     assert_eq!(bad(&|x| x.sides[0].bot_slots = 5), None, "1 human + 5 bots > 5");
     assert_eq!(bad(&|x| x.sides[0].humans[0].vt_type = 32), None, "VT type");
-    assert_eq!(bad(&|x| x.sides[0].humans[0].account = 0), None, "account 0");
+    assert_eq!(bad(&|x| x.sides[0].humans[0].vt_type = 4), None, "VT type 4 is not playable");
+    assert!(bad(&|x| x.sides[0].humans[0].account = 0).is_some(), "account 0 = unknown human");
+    assert!(
+        bad(&|x| {
+            x.sides[0].humans.push(PlanHuman { account: 0, vt_type: 2 });
+            x.sides[1].humans.push(PlanHuman { account: 0, vt_type: 3 });
+        })
+        .is_some(),
+        "several unknown humans"
+    );
     assert_eq!(
         bad(&|x| x.sides[1].humans.push(PlanHuman { account: 13_500_001, vt_type: 1 })),
         None,
@@ -204,6 +213,16 @@ fn bot_result_round_trip_and_rules() {
     let mut b = p.clone();
     b[15] = 10;
     assert_eq!(parse_bot_result(&b), None, "10 bots");
+}
+
+/// The same bytes as the client's self test (`w824_campext_tests.h`).
+#[test]
+fn vectors_shared_with_the_client() {
+    assert_eq!(encode_bot_plan_req(&lobby()), [0, 6, 2, 0, 2, 2, 1, 0x00, 0xCD, 0xFE, 0x61, 0, 18, 1, 3, 0]);
+    assert_eq!(
+        encode_bot_result(&result()),
+        [1, 2, 3, 4, 5, 6, 7, 8, 0, 2, 0, 6, 2, 2, 1, 2, 0, 0, 7, 0, 2, 0, 1, 1, 1, 0, 0, 0, 0, 0, 3, 0]
+    );
 }
 
 #[test]
