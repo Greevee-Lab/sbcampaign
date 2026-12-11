@@ -3,14 +3,18 @@
 //!
 //! Tables: `sql/fork/w822_meta_map.sql`. Rules: `meta_map.rs`.
 //!
-//! **Hooks for the turn-change job (W821):**
-//! - [`open_season`] when a season starts (round 1 begins): creates the season
-//!   with the start ownership. Idempotent.
-//! - [`round_end`] at the end of every round (after turn 8, before the next
-//!   round starts): decides the round once. Idempotent: a second call (a
-//!   restart in the middle of the change) returns the stored result and
-//!   changes nothing. Opens the season itself when round 1 ends and nobody
-//!   opened it.
+//! **Hooks for the turn-change job (W821, `takt.rs`):**
+//! - [`meta_map_hook`] is the body of `TaktHooks::meta_map(c, season_id, round,
+//!   season_round)`: it runs inside the transaction of the job's `meta_map`
+//!   step and decides the round ([`round_end`]).
+//! - [`open_season`] when a season starts (its round 1 begins): creates the
+//!   season with the start ownership, so the live state shows from turn 1 on.
+//!   Idempotent. [`round_end`] opens the season itself when round 1 ends and
+//!   nobody opened it.
+//! - Both take a connection and work in a nested transaction (a savepoint in
+//!   the caller's transaction, otherwise a transaction of their own).
+//! - [`round_end`] is idempotent: a second call (a restart in the middle of the
+//!   change) returns the stored result and changes nothing.
 //!
 //! **Input** ([`sector_quotas`]): sector wins of the round from `wartide`, the
 //! strict leader of each sector like the game (`public::leader`), turns 1..=n.
@@ -126,8 +130,8 @@ const SEASON_COLS: &str = "season, first_round, started_at, ended_at";
 
 /// Create the season with the start ownership; nothing happens when it exists
 /// with the same first round. Another first round is an error.
-pub async fn open_season(pool: &PgPool, season: i32, first_round: i16) -> Result<SeasonRow, MetaError> {
-    let mut tx = pool.begin().await?;
+pub async fn open_season(c: &mut PgConnection, season: i32, first_round: i16) -> Result<SeasonRow, MetaError> {
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let row = open_season_tx(&mut tx, season, first_round).await?;
     tx.commit().await?;
     Ok(row)
@@ -240,10 +244,28 @@ async fn rounds_of(c: &mut PgConnection, season: i32) -> Result<Vec<DecidedRound
     rows.into_iter().map(decode_round).collect()
 }
 
+/// Body of W821's `TaktHooks::meta_map(c, season_id, round, season_round)`:
+/// decide round `season_round` of season `season_id` (campaign round `round`).
+/// Rule violations (wrong order, unknown season) come back as
+/// `sqlx::Error::InvalidArgument`, so the job's step fails and is retried.
+pub async fn meta_map_hook(
+    c: &mut PgConnection,
+    season_id: i32,
+    round: i16,
+    season_round: i16,
+    map_base: i16,
+) -> Result<(), sqlx::Error> {
+    match round_end(c, season_id, season_round, round, map_base).await {
+        Ok(_) => Ok(()),
+        Err(MetaError::Db(e)) => Err(e),
+        Err(MetaError::Rule(m)) => Err(sqlx::Error::InvalidArgument(m)),
+    }
+}
+
 /// The round-end hook: decide round `round` of `season` (campaign round
 /// `campaign_round`) from the sector wins of all 8 turns. Idempotent.
 pub async fn round_end(
-    pool: &PgPool,
+    c: &mut PgConnection,
     season: i32,
     round: i16,
     campaign_round: i16,
@@ -253,7 +275,7 @@ pub async fn round_end(
         return rule(format!("round {round} is not 1..={ROUNDS_PER_SEASON}"));
     }
     let map = MetaMap::hai_shi_dao();
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let s = match season_row(&mut tx, season, true).await? {
         Some(s) => s,
         None if round == 1 => open_season_tx(&mut tx, season, campaign_round).await?,

@@ -347,13 +347,13 @@ async fn db_meta_round_end_rules() {
     let Some(pool) = test_pool().await else { return };
     let (season, base) = fresh_season();
     // Round 2 before the season exists / before round 1: refused.
-    assert!(matches!(meta_store::round_end(&pool, season, 2, base + 1, 0).await, Err(MetaError::Rule(_))));
-    meta_store::open_season(&pool, season, base).await.unwrap();
-    meta_store::open_season(&pool, season, base).await.unwrap();
-    assert!(meta_store::open_season(&pool, season, base + 3).await.is_err(), "another first round");
-    assert!(matches!(meta_store::round_end(&pool, season, 2, base + 1, 0).await, Err(MetaError::Rule(_))));
-    assert!(matches!(meta_store::round_end(&pool, season, 1, base + 7, 0).await, Err(MetaError::Rule(_))));
-    assert!(matches!(meta_store::round_end(&pool, season, 6, base + 5, 0).await, Err(MetaError::Rule(_))));
+    assert!(matches!(meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 2, base + 1, 0).await, Err(MetaError::Rule(_))));
+    meta_store::open_season(&mut *pool.acquire().await.unwrap(), season, base).await.unwrap();
+    meta_store::open_season(&mut *pool.acquire().await.unwrap(), season, base).await.unwrap();
+    assert!(meta_store::open_season(&mut *pool.acquire().await.unwrap(), season, base + 3).await.is_err(), "another first round");
+    assert!(matches!(meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 2, base + 1, 0).await, Err(MetaError::Rule(_))));
+    assert!(matches!(meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 1, base + 7, 0).await, Err(MetaError::Rule(_))));
+    assert!(matches!(meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 6, base + 5, 0).await, Err(MetaError::Rule(_))));
     // RB 8/18 ahead of HSD 9/24 (concept example): RB takes Ji Feng? No: RB
     // first, PRF third -> a PRF region on the RB border.
     for (i, w) in script(9, 7, 8).into_iter().enumerate() {
@@ -361,7 +361,7 @@ async fn db_meta_round_end_rules() {
             tide(&pool, base, i, w).await;
         }
     }
-    let r1 = meta_store::round_end(&pool, season, 1, base, 0).await.unwrap();
+    let r1 = meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 1, base, 0).await.unwrap();
     assert_eq!(r1.quotas, full(9, 7, 8));
     assert_eq!(r1.rank, [RB, HSD, PRF]);
     let map = MetaMap::hai_shi_dao();
@@ -369,10 +369,9 @@ async fn db_meta_round_end_rules() {
     assert_eq!((map.regions[c.region].id.as_str(), c.from, c.to), ("ji-feng-basin", Some(PRF), RB));
     // Idempotent: a restart in the middle of the change returns the same and changes nothing.
     tide(&pool, base, 0, PRF).await;
-    let again = meta_store::round_end(&pool, season, 1, base, 0).await.unwrap();
+    let again = meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 1, base, 0).await.unwrap();
     assert_eq!(again, r1);
-    let mut c2 = pool.acquire().await.unwrap();
-    let owners = meta_store::owners(&mut c2, season).await.unwrap();
+    let owners = meta_store::owners(&mut *pool.acquire().await.unwrap(), season).await.unwrap();
     assert_eq!(owners[map.index("ji-feng-basin").unwrap()], Some(RB));
     let since: i16 = sqlx::query_scalar("SELECT since_round FROM meta_region WHERE season = $1 AND region = 'ji-feng-basin'")
         .bind(season)
@@ -381,16 +380,48 @@ async fn db_meta_round_end_rules() {
         .unwrap();
     assert_eq!(since, 1);
     // A round without any sector win: nothing changes.
-    let r2 = meta_store::round_end(&pool, season, 2, base + 1, 0).await.unwrap();
+    let r2 = meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 2, base + 1, 0).await.unwrap();
     assert_eq!((r2.quotas, r2.change), (full(0, 0, 0), None));
     // Concurrent hooks for the same round: one decides, both see the same.
+    let (mut c1, mut c2) = (pool.acquire().await.unwrap(), pool.acquire().await.unwrap());
     let (a, b) = tokio::join!(
-        meta_store::round_end(&pool, season, 3, base + 2, 0),
-        meta_store::round_end(&pool, season, 3, base + 2, 0)
+        meta_store::round_end(&mut c1, season, 3, base + 2, 0),
+        meta_store::round_end(&mut c2, season, 3, base + 2, 0)
     );
     assert_eq!(a.unwrap(), b.unwrap());
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM meta_round WHERE season = $1").bind(season).fetch_one(&pool).await.unwrap();
     assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn db_meta_map_hook_in_the_job_transaction() {
+    let Some(pool) = test_pool().await else { return };
+    let (season, base) = fresh_season();
+    for (i, w) in script(9, 12, 3).into_iter().enumerate() {
+        if let Some(w) = w {
+            tide(&pool, base, i, w).await;
+        }
+    }
+    let decided = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM meta_round WHERE season = $1").bind(season).fetch_one(&pool).await.unwrap()
+    };
+    // W821 runs the hook inside the step's transaction: a rollback leaves nothing behind.
+    let mut c = pool.acquire().await.unwrap();
+    let mut tx = sqlx::Connection::begin(&mut *c).await.unwrap();
+    meta_store::meta_map_hook(&mut tx, season, base, 1, 0).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(decided(pool.clone()).await, 0);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM meta_season WHERE season = $1").bind(season).fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0, "the season opened inside the rolled back step is gone too");
+    // Committed: decided once; the step again (restart) changes nothing.
+    let mut tx = sqlx::Connection::begin(&mut *c).await.unwrap();
+    meta_store::meta_map_hook(&mut tx, season, base, 1, 0).await.unwrap();
+    tx.commit().await.unwrap();
+    meta_store::meta_map_hook(&mut c, season, base, 1, 0).await.unwrap();
+    assert_eq!(decided(pool.clone()).await, 1);
+    // A rule violation is an error of the step (InvalidArgument), not a panic.
+    let e = meta_store::meta_map_hook(&mut c, season, base + 2, 3, 0).await.unwrap_err();
+    assert!(matches!(e, sqlx::Error::InvalidArgument(_)), "{e:?}");
 }
 
 #[tokio::test]
@@ -400,7 +431,7 @@ async fn db_meta_final_hq_falls() {
     let map = MetaMap::hai_shi_dao();
     // Rounds 1-4 without sector wins (nothing changes), then HSD holds only its HQ.
     for k in 1..=4 {
-        meta_store::round_end(&pool, season, k, base + k - 1, 0).await.unwrap();
+        meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, k, base + k - 1, 0).await.unwrap();
     }
     for (region, owner) in [("jian-da", "prf"), ("wei-gu-pass", "rb")] {
         sqlx::query("UPDATE meta_region SET owner = $3 WHERE season = $1 AND region = $2")
@@ -417,7 +448,7 @@ async fn db_meta_final_hq_falls() {
             tide(&pool, base + 4, i, w).await;
         }
     }
-    let r5 = meta_store::round_end(&pool, season, 5, base + 4, 0).await.unwrap();
+    let r5 = meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 5, base + 4, 0).await.unwrap();
     let c = r5.change.unwrap();
     assert_eq!((map.regions[c.region].id.as_str(), c.to, c.hq), ("xin-feng-tian", PRF, true));
     let (winner, by, ended): (String, String, i16) =
@@ -429,7 +460,7 @@ async fn db_meta_final_hq_falls() {
     // PRF 5 (Ji Feng, Sha Wan, Lo Gui, Jian Da, Xin Feng Tian), RB 4, HSD 0.
     assert_eq!((winner.as_str(), by.as_str(), ended), ("prf", "regions", 5));
     // The season is over: no further round, the hook stays idempotent.
-    assert_eq!(meta_store::round_end(&pool, season, 5, base + 4, 0).await.unwrap(), r5);
+    assert_eq!(meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, 5, base + 4, 0).await.unwrap(), r5);
     let live = meta_store::live_round(&pool, (base + 4, 3), 0, Some(season)).await.unwrap();
     assert_eq!(live, None, "an ended season has no live round");
 }
@@ -444,7 +475,7 @@ async fn db_meta_season_time_lapse() {
     let out = std::env::temp_dir().join(format!("w822-lapse-{tag}"));
     let c = PublicConfig { out_dir: out.clone(), leaderboard_size: 10, battles: 20, ..cfg() };
     let map = MetaMap::hai_shi_dao();
-    meta_store::open_season(&pool, season, base).await.unwrap();
+    meta_store::open_season(&mut *pool.acquire().await.unwrap(), season, base).await.unwrap();
 
     // Pilots: one per side with a name, one without, one banned (never shown).
     let ace = format!("Lapse Ace {tag}");
@@ -515,7 +546,7 @@ async fn db_meta_season_time_lapse() {
             }
         }
         // Sunday -> Monday: the turn-change job calls the hook, then the next export runs.
-        let r = meta_store::round_end(&pool, season, round, cr, c.map_base).await.unwrap();
+        let r = meta_store::round_end(&mut *pool.acquire().await.unwrap(), season, round, cr, c.map_base).await.unwrap();
         let ch = r.change.unwrap();
         assert_eq!((map.regions[ch.region].id.as_str(), ch.from, ch.to), want[k], "round {round}");
         let st = export(&pool, &c, &mut names, Utc::now(), (cr + 1, 1), Some(season)).await.unwrap();
