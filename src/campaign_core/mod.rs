@@ -14,6 +14,7 @@ pub mod bot_strength;
 pub mod calibration;
 pub mod checks;
 pub mod economy;
+pub mod ext;
 pub mod faction_swap;
 pub mod gateway;
 pub mod hangar;
@@ -37,6 +38,8 @@ mod tests;
 mod profile_tests;
 #[cfg(test)]
 mod gateway_tests;
+#[cfg(test)]
+mod ext_tests;
 #[cfg(test)]
 mod shop_tests;
 #[cfg(test)]

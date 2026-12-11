@@ -78,6 +78,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Steelbound supply, hangar and trade (W830, K08–K10), behind `[campaign] steelbound_rules`: circulation limit per side and tier (rate x active pilots x turn factor x underdog, fraction carried), claims per pilot/side/tier (+1 per active turn, split by battles, x underdog), vouchers to the highest claim (valid >= 72 h, moved on after 96 h, a purchase sets the claim to 0; strong Gen 2 / Gen 3 only with a voucher, the upstream stock is no longer used for them), 2–3 convoys per turn at secret, deterministic times, Time of Death (a destroyed strong Gen 2 / Gen 3 returns as a voucher 24 h later at the full hour, not when captured), hangar 600 per pilot and side (place = VT value from `[server_checks] vt`), trade VT for VT with values at most 30 % apart (offer/acceptance, and the game's TradeVT), capture only with hangar place. Turn-change step `supply`. Test fix: `isolate` locks `accounts` before `shop` (deadlock with the award claim) | `src/campaign_core/supply.rs`, `src/campaign_core/hangar.rs`, `src/campaign_core/supply_tests.rs`, `src/campaign_core/hangar_tests.rs`, `src/campaign_core/economy.rs` (`authorize_purchase`, `shop_offer`, `buy`, `rated_battles_by_pilot`), `src/campaign_core/economy_tests.rs`, `src/campaign_core/takt.rs` (step `supply`), `src/campaign_core/takt_tests.rs`, `src/campaign_core/mod.rs`, `src/command.rs` (`vt_del`, `vt_capture`, `trade_vt`), `src/service.rs` (`steelbound_inner`), `src/main.rs` (`hangar::init`), `sql/fork/k08_supply.sql`, `sql/fork/k10_hangar.sql`, `deploy/config/*.example` | no (Steelbound rules) |
 | Meta campaign "Feldzug um Regionen" as an open war (W822, K20; KONZEPT 11.4/11.5): map Hai Shi Dao as data (11 regions, neighbours, start 3/3/3 + 2 neutral); after every turn the compared sides are placed by the turn's quota (won / possible sectors, RB from turn 3; equal quotas: war points, then side order), place 1 takes a border region of the last place (else neutral, else place 2); an HQ falls when its side holds nothing else, is last and the winner borders it (side out); the war ends when one side holds all 11 regions and the next war starts on the start map. Schema `meta` (`war`, `region`, `turn`, `war_pilot`, `war_vt`), untouched by the season reset; turns keyed by their end. Turn-end hook `meta_store::turn_hook` / `turn_end` (idempotent, inside the turn-change step) and `open_war`; the tests replay `take_open` / `war_open` of `meta_karte_sim.py` exactly. Glory only, no effect on money, VTs or prices | `src/campaign_core/meta_map.rs`, `src/campaign_core/meta_hai_shi_dao.json`, `src/campaign_core/meta_store.rs`, `src/campaign_core/meta_map_tests.rs`, `src/campaign_core/meta_export_tests.rs`, `src/campaign_core/reset_tests.rs` (meta survives the reset), `deploy/server/restore.sh` (a full restore drops schema meta too; a campaign-only restore keeps it), `sql/fork/w822_meta_map.sql`, `sql/fork/migrations.list`, `src/campaign_core/mod.rs` | no |
 | Public export schema 2 (W822, K21): next to the schema 1 file `--public-export` writes `<campaign>/war/index.json`, `war/<n>/war.json` (regions, owners, sides in/out, chronicle per turn, rounds as sections, live turn with every possible placement, war leaderboards, VT mix) and an immutable `war/rounds/season-<s>-round-<r>.json` per finished round; 256 KiB limit and the privacy rules of schema 1; layout in `docs/SCHEMA2.md`, examples in `testdata/schema2/` | `src/campaign_core/meta_export.rs`, `src/campaign_core/public.rs` (`run` calls it; `HIDDEN`, `clean_name` crate-visible, `vt_display_name`), `src/campaign_core/public_tests.rs` (helpers crate-visible), `docs/SCHEMA2.md`, `testdata/schema2/` | no |
+| W824 (K04) extension channel: prelude flag bit 0 opens a separate connection with `SBXF` frames (`bot_plan_req/resp`, `bot_result`, `side_counts`) instead of the original protocol; version byte, payload limit 256 B checked on the header, strict fixed layouts, unknown types refused, rate limit per identity and frames per connection, audit row per write, switch `limits.ext_channel`; core trait `ExtCore` (side counts from the write audit; bot plan and bot result are stubs until W823/K16 and K17) | `src/gateway_steelbound/ext.rs`, `ext_session.rs`, `ext_tests.rs`, `prelude.rs`, `limits.rs`, `mod.rs`, `session.rs` (`current_period` visible), `src/core_api/ext.rs`, `src/core_api/mod.rs`, `src/campaign_core/ext.rs`, `ext_tests.rs`, `gateway_tests.rs` (helpers `pub(super)`), `src/campaign_core/mod.rs`, `deploy/README.md` | no |
 
 ## Players, identities and the core boundary
 
@@ -309,6 +310,71 @@ and with a database: pilot register/load/save and faction through the
 gateway with a foreign `qwUserID`, audit rows, results ledger, annulment and
 the suspended identity being refused. `tools/gateway_client.py` runs the same
 cases against a running server (CI does this against the release binary).
+
+## Extension channel (W824, K04)
+
+The Steelbound host needs three things the original protocol has no command
+for. They travel on **their own connection** through the same gateway (TLS
+with pin, ticket, identity known), never mixed into the original protocol:
+
+- **Prelude** as usual, but flags = `0x01`. A server without the channel (or
+  with `limits.ext_channel = false`) answers `3` unsupported; the client then
+  knows it talks to an older server and uses its fallback. Other flag bits
+  are still refused.
+- **Frames** (both directions, big-endian): `"SBXF"`, version `1`, `u8`
+  type, `u32` request id (echoed), `u16` payload length (at most 256), payload.
+  The header is checked before any payload byte is read; nothing is allocated
+  from a length above the limit. Every payload has a fixed layout, is parsed
+  completely (counts bounded, trailing bytes refused) and has exactly one
+  encoding. `SBXF` read as an original frame is a length of `0x4253`
+  (> `0x1400`) and no command, so both the server's codec and the game's
+  frame check refuse it; an original frame fails the magic.
+
+| Type | Direction | Payload |
+|---|---|---|
+| `0x01` bot_plan_req | C→S | `u16 turn, u8 map, u8 0`, 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u8 bot_slots, u8 n_humans, n x (u32 account, u16 vt_type)`; side 0 = host's side |
+| `0x81` bot_plan_resp | S→C | `u64 plan_id (≠ 0), u16 table_version`, 2 x side: `u16 power 0..300, u8 n, n x u16 vt_type` (n = bot_slots) |
+| `0x02` bot_result | C→S | `u64 plan_id, u8 flags (bit 0 fallback ⇔ plan_id 0), u8 winner (0 draw, 1 side 0, 2 side 1), u16 turn, u8 map, u8 faction side 0, u8 faction side 1, u8 n ≤ 9`, n x `u8 side, u16 vt_type, u16 kills ≤ 200, u16 losses ≤ 200, u8 bases ≤ 16` |
+| `0x82` bot_result_ack | S→C | `u8` 0 recorded, 1 not counted |
+| `0x03` side_counts_req | C→S | empty |
+| `0x83` side_counts_resp | S→C | `u16 season (0 = unknown), u16 round, u16 turn`, HSD/PRF/RB x `u16 last 15 min, u16 today (UTC), u16 this turn` |
+| `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused |
+
+Rules per lobby: 1..3 factions, different per side, humans + bots ≤ 5 per
+side, bots ≤ 9, at least one human, playable VT types (0..31 without 4),
+known accounts
+unique (account 0 = a human without a known identity, e.g. a System Link
+player without steelnet account; the host itself must be listed with its
+account). The gateway also refuses (error 5, audit `implausible`) a plan or
+result whose side 0 is not the host's faction (JAR may fight for either
+side), a plan whose side 0 does not list the host's account, a turn outside
+the current turn and `turn_grace`, or a map above `max_map`. Malformed
+payloads, unknown or server-only types end the connection after the error
+frame. Limits: `identity_ext_rate`/`identity_ext_burst` (0.2/s, 12) per
+identity, `max_ext_frames_per_connection` (16), the connection lifetime as
+for the original protocol. Audit rows `ExtBotPlan`/`ExtBotResult` with the
+usual outcomes; side counts are read only.
+
+Core boundary: trait `ExtCore` (`src/core_api/ext.rs`), implemented in
+`src/campaign_core/ext.rs`:
+
+- `side_counts()`: distinct pilots with an accepted game write (audit rows)
+  in the window, by their current faction. Counts only.
+- `bot_plan(host, request) -> Option<BotPlan>`: **stub** until the plan
+  module of W823 (K16) is wired in; answers the host's fallback (strength
+  100, Gen-1 VT of the side: HSD Vitzh 0, PRF Decider 7, RB Colt 27, table
+  version 0) and stores nothing. The gateway checks that a plan matches the
+  request before sending it.
+- `bot_result(host, report) -> BotResultOutcome`: **stub** until K17; logs
+  and answers "not counted".
+
+Tests: frame layout, header checks (refused before the payload is read),
+payload rules and truncation, distinction from the original protocol, a
+200 000-case fuzz of every decoder (whatever parses re-encodes to the same
+bytes) and a stream fuzz of `read_frame`; through the gateway: older server
+/ switched off / unknown flag → `3`, refused ticket, storage unreachable;
+with a database: plan, refusals, result, side counts, malformed and
+server-only frames, rate limits, audit rows.
 
 ## Shop catalog
 

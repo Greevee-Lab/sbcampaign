@@ -329,6 +329,9 @@ cases (no key needed).
 | `max_map` | 3 | highest map number within a turn |
 | `turn_grace` | 1 | results may name the current turn or this many before it (same round) |
 | `max_vt_list` | 64 | entries of a VT list |
+| `ext_channel` | true | W824 extension channel (bot plan, bot result, side counts); `false` answers it like an older server |
+| `identity_ext_rate`, `identity_ext_burst` | 0.2/s, 12 | extension requests per identity (answer: error `rate_limited`) |
+| `max_ext_frames_per_connection` | 16 | extension frames per connection |
 
 The result bounds are deliberately rough; tighten them once real values are
 known. Every write command leaves an audit row:
