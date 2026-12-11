@@ -26,7 +26,7 @@
 //! The scored battles are the views `battle_scored` and `battle_scored_pilot`
 //! (W822 meta map, W823 Elo).
 
-use super::{checks, public::MATCH_WINDOW_SECS};
+use super::{checks::{self, ServerChecks}, public::MATCH_WINDOW_SECS};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -252,17 +252,23 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
 
 /// Settle every battle whose window (plus grace) ended before `now`.
 /// Returns the number of battles settled.
-pub async fn settle_due(pool: &PgPool, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
+pub async fn settle_due(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
+    settle_due_in(pool, c, now, None).await
+}
+
+/// [`settle_due`] for the battles of one round only (`Some(round)`).
+pub async fn settle_due_in(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>, round: Option<i16>) -> Result<usize, sqlx::Error> {
     let due: Vec<i64> = sqlx::query_scalar(
-        "SELECT battle_id FROM battle WHERE settled_at IS NULL AND opened_at <= $1
+        "SELECT battle_id FROM battle WHERE settled_at IS NULL AND opened_at <= $1 AND ($2::smallint IS NULL OR round = $2)
          ORDER BY opened_at, battle_id",
     )
     .bind(now - Duration::seconds(MATCH_WINDOW_SECS + SETTLE_GRACE_SECS))
+    .bind(round)
     .fetch_all(pool)
     .await?;
     let mut settled = 0;
     for id in due {
-        if settle_one(pool, id, now).await? {
+        if settle_one(pool, c, id, now).await? {
             settled += 1;
         }
     }
@@ -276,7 +282,7 @@ pub async fn settle_loop(pool: PgPool, cancel: tokio_util::sync::CancellationTok
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = tick.tick() => {
-                if let Err(e) = settle_due(&pool, Utc::now()).await {
+                if let Err(e) = settle_due(&pool, checks::config(), Utc::now()).await {
                     let _ = systemd_log!(3, "battle settlement: {}", e);
                 }
             }
@@ -340,7 +346,7 @@ async fn add_war_points(conn: &mut PgConnection, round: i16, turn: i16, map: i16
     Ok(())
 }
 
-async fn settle_one(pool: &PgPool, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+async fn settle_one(pool: &PgPool, c: &ServerChecks, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let Some((round, turn, map)): Option<(i16, i16, i16)> = sqlx::query_as(
         "SELECT round, turn, \"map\" FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
@@ -449,7 +455,7 @@ async fn settle_one(pool: &PgPool, battle_id: i64, now: DateTime<Utc>) -> Result
             SettledPilot { player_id: u.player_id, won: reports[i].won, points: u.points.clone(), own_vt: u.vt_type, enemy_vts }
         })
         .collect();
-    checks::credit_battle(&mut tx, battle_id, &pilots, now).await?;
+    checks::credit_battle(&mut tx, c, battle_id, &pilots, now).await?;
 
     tx.commit().await?;
     Ok(true)

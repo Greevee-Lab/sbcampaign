@@ -73,7 +73,7 @@ impl GatewayCore for SbCampaignCore {
         // W820 K01: the battle of the result.
         super::battle::assign(&mut tx, result_id).await?;
         tx.commit().await?;
-        super::battle::settle_due(self.pool(), chrono::Utc::now()).await?;
+        super::battle::settle_due(self.pool(), super::checks::config(), chrono::Utc::now()).await?;
         Ok(())
     }
 
