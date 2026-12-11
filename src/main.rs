@@ -204,6 +204,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     campaign_core::checks::init(&root_config)?;
     // Fork (W830): hangar places = VT values of [server_checks] vt (game data, not in the repository).
     campaign_core::hangar::init(&root_config)?;
+    // Fork (W835): map base of the war step in the turn change ([public] map_base, like the export).
+    campaign_core::meta_store::init(&root_config)?;
 
     let database_config = root_config["database"]
         .as_table()

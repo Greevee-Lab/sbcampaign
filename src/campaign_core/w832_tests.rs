@@ -579,10 +579,13 @@ async fn db_time_lapse_round_with_awards_and_carry_over() {
     let Some(pool) = test_pool().await else { return };
     init_config();
     let _g = W821_DB.lock().await;
+    // W835: the server hooks run the war step (schema meta).
+    let _m = super::meta_export_tests::META_DB.lock().await;
     let mut conn = pool.acquire().await.unwrap();
     let mut tx = conn.begin().await.unwrap();
     let c: &mut PgConnection = &mut tx;
     isolate(c).await;
+    super::meta_export_tests::isolate_meta(c).await;
     let cfg = rules();
     let round: i16 = 9832;
     let minutes = Some(10);

@@ -148,6 +148,19 @@ fn count(t: &toml::Table, key: &str, default: usize, max: usize) -> Result<usize
     }
 }
 
+/// `[public] map_base` (0 or 1, default [`DEFAULT_MAP_BASE`]); shared by the
+/// export and the war step of the turn change (W835).
+pub fn parse_map_base(root: &toml::Table) -> Result<i16, String> {
+    match root.get("public").and_then(|v| v.as_table()).and_then(|p| p.get("map_base")) {
+        None => Ok(DEFAULT_MAP_BASE),
+        Some(v) => match v.as_integer() {
+            Some(0) => Ok(0),
+            Some(1) => Ok(1),
+            _ => Err("public.map_base must be 0 or 1".into()),
+        },
+    }
+}
+
 impl PublicConfig {
     pub fn from_toml(root: &toml::Table) -> Result<Self, String> {
         let empty = toml::Table::new();
@@ -186,14 +199,7 @@ impl PublicConfig {
                 }
             }
         }
-        let map_base = match p.get("map_base") {
-            None => DEFAULT_MAP_BASE,
-            Some(v) => match v.as_integer() {
-                Some(0) => 0,
-                Some(1) => 1,
-                _ => return Err("public.map_base must be 0 or 1".into()),
-            },
-        };
+        let map_base = parse_map_base(root)?;
         let turn_minutes = root.get("campaign").and_then(|c| c.as_table()).and_then(|c| {
             c.get("turn_minutes").and_then(|v| v.as_integer()).and_then(|i| u32::try_from(i).ok())
         });

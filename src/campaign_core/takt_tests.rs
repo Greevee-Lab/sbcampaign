@@ -94,12 +94,14 @@ fn short_test_turns_still_work() {
 fn steps_of_a_change() {
     let names = |turn| steps(turn).into_iter().map(Step::name).collect::<Vec<_>>();
     // End of turn 1: the automatic carry-over choice (K12, W832).
-    assert_eq!(names(1), ["restock", "turn_awards", "underdog", "supply", "carryover_auto", "next_turn"]);
+    // W835: the open war decides every turn (§11.5), right after the supply.
+    assert_eq!(names(1), ["restock", "turn_awards", "underdog", "supply", "war", "carryover_auto", "next_turn"]);
     // Turns 3 and 5 start with a new choice of side (upstream).
-    assert_eq!(names(2), ["restock", "turn_awards", "underdog", "supply", "faction_reset", "next_turn"]);
-    assert_eq!(names(4), ["restock", "turn_awards", "underdog", "supply", "faction_reset", "next_turn"]);
-    assert_eq!(names(5), ["restock", "turn_awards", "underdog", "supply", "next_turn"]);
-    // Round end: awards, then carry-over, hall of fame, meta map, new turn.
+    assert_eq!(names(2), ["restock", "turn_awards", "underdog", "supply", "war", "faction_reset", "next_turn"]);
+    assert_eq!(names(4), ["restock", "turn_awards", "underdog", "supply", "war", "faction_reset", "next_turn"]);
+    assert_eq!(names(5), ["restock", "turn_awards", "underdog", "supply", "war", "next_turn"]);
+    // Round end: awards, war, then carry-over, hall of fame, new turn; no
+    // round-end meta map any more (§11.5 replaces the 5-round season war).
     assert_eq!(
         names(8),
         [
@@ -107,10 +109,10 @@ fn steps_of_a_change() {
             "turn_awards",
             "underdog",
             "supply",
+            "war",
             "carryover",
             "hall_of_fame",
             "round_awards",
-            "meta_map",
             "round_close",
             "faction_reset",
             "next_turn"
@@ -131,7 +133,9 @@ pub(super) struct CountingHooks {
     pub carryover: AtomicU32,
     pub hall_of_fame: AtomicU32,
     pub round_awards: AtomicU32,
-    pub meta_map: AtomicU32,
+    /// W835: the war step (every turn) and the war opening (every run).
+    pub war_turn: AtomicU32,
+    pub war_open: AtomicU32,
 }
 
 impl CountingHooks {
@@ -159,13 +163,16 @@ impl TaktHooks for CountingHooks {
         ServerHooks.round_awards(c, round).await?;
         self.hit("round_awards", &self.round_awards)
     }
-    async fn meta_map(&self, c: &mut PgConnection, season_id: i32, round: i16, season_round: i16) -> Result<(), sqlx::Error> {
+    async fn war_turn(&self, c: &mut PgConnection, round: i16, turn: i16, turn_end: DateTime<Utc>) -> Result<(), sqlx::Error> {
         // Writes in the step's transaction count once: leave a trace.
-        sqlx::query("INSERT INTO audit_log (source, action, detail) VALUES ('w821-test', 'meta_map', $1)")
-            .bind(format!("{season_id}/{round}/{season_round}"))
+        sqlx::query("INSERT INTO audit_log (source, action, detail) VALUES ('w821-test', 'war', $1)")
+            .bind(format!("{round}/{turn}/{}", turn_end.timestamp()))
             .execute(c)
             .await?;
-        self.hit("meta_map", &self.meta_map)
+        self.hit("war", &self.war_turn)
+    }
+    async fn war_open(&self, _c: &mut PgConnection, _at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+        self.hit("war_open", &self.war_open)
     }
 }
 
@@ -229,7 +236,7 @@ async fn db_turn_change_on_monday_and_only_once() {
         ChangeOutcome::Changed {
             from: (9101, 1),
             to: (9101, 2),
-            ran: vec!["restock", "turn_awards", "underdog", "supply", "carryover_auto", "next_turn"]
+            ran: vec!["restock", "turn_awards", "underdog", "supply", "war", "carryover_auto", "next_turn"]
         }
     );
     assert_eq!(period_of(c, 9101, 2).await, Some(utc(2027, 1, 25, 6, 0)));
@@ -237,7 +244,9 @@ async fn db_turn_change_on_monday_and_only_once() {
     let r = run_change(c, &hooks, None, end + Duration::minutes(5)).await.unwrap();
     assert!(matches!(r, ChangeOutcome::NotDue { round: 9101, turn: 2, .. }), "{r:?}");
     assert_eq!(hooks.turn_awards.load(Ordering::SeqCst), 1);
-    assert_eq!(journal(c, 9101, 1).await.len(), 6); // with carryover_auto (W832)
+    assert_eq!(journal(c, 9101, 1).await.len(), 7); // with carryover_auto (W832) and war (W835)
+    assert_eq!(hooks.war_turn.load(Ordering::SeqCst), 1, "the war decides turn 1");
+    assert_eq!(hooks.war_open.load(Ordering::SeqCst), 3, "war opening asked on every run");
     // Same season, still one running round.
     assert_eq!(current_season_round(c).await.unwrap(), Some((season, 9101, 1)));
 
@@ -258,13 +267,13 @@ async fn db_restart_in_the_middle_of_a_round_change() {
     set_turn(c, 9111, 1, utc(2027, 1, 18, 6, 0)).await;
     set_turn(c, 9111, 8, end).await;
 
-    // First run: the meta map hook fails (server stopped, database error ...).
-    let failing = CountingHooks { fail_at: Some("meta_map"), ..Default::default() };
-    let err = run_change(c, &failing, None, end + Duration::seconds(30)).await.expect_err("meta map fails");
-    assert!(err.to_string().contains("test: meta_map fails"), "{err}");
+    // First run: the war hook fails (server stopped, database error ...).
+    let failing = CountingHooks { fail_at: Some("war"), ..Default::default() };
+    let err = run_change(c, &failing, None, end + Duration::seconds(30)).await.expect_err("war fails");
+    assert!(err.to_string().contains("test: war fails"), "{err}");
     assert_eq!(
         journal(c, 9111, 8).await,
-        ["carryover", "hall_of_fame", "restock", "round_awards", "supply", "turn_awards", "underdog"]
+        ["restock", "supply", "turn_awards", "underdog"]
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>()
@@ -284,20 +293,20 @@ async fn db_restart_in_the_middle_of_a_round_change() {
         ChangeOutcome::Changed {
             from: (9111, 8),
             to: (9112, 1),
-            ran: vec!["meta_map", "round_close", "faction_reset", "next_turn"]
+            ran: vec!["war", "carryover", "hall_of_fame", "round_awards", "round_close", "faction_reset", "next_turn"]
         }
     );
     assert_eq!(hooks.turn_awards.load(Ordering::SeqCst), 0);
-    assert_eq!(hooks.carryover.load(Ordering::SeqCst), 0);
-    assert_eq!(hooks.round_awards.load(Ordering::SeqCst), 0);
-    assert_eq!(hooks.meta_map.load(Ordering::SeqCst), 1);
-    assert_eq!(failing.turn_awards.load(Ordering::SeqCst) + failing.carryover.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.carryover.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.round_awards.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.war_turn.load(Ordering::SeqCst), 1);
+    assert_eq!(failing.turn_awards.load(Ordering::SeqCst) + failing.carryover.load(Ordering::SeqCst), 1);
     let traces: Vec<String> = sqlx::query_scalar("SELECT detail FROM audit_log WHERE source = 'w821-test'")
         .fetch_all(&mut *c)
         .await
         .unwrap();
     assert_eq!(traces.len(), 1);
-    assert!(traces[0].ends_with("/9111/1"), "{traces:?}");
+    assert_eq!(traces[0], format!("9111/8/{}", end.timestamp()), "{traces:?}");
 
     // A third run (e.g. a second server instance) changes nothing.
     let r = run_change(c, &hooks, None, end + Duration::minutes(3)).await.unwrap();
@@ -323,8 +332,10 @@ async fn db_restart_in_the_middle_of_a_round_change() {
     tx.rollback().await.unwrap();
 }
 
+/// W835: §11.5 replaces the 5-round season war; the season (economy between
+/// two wipes) ends only with `campaign_reset`, never by the clock.
 #[tokio::test]
-async fn db_season_ends_after_five_rounds() {
+async fn db_season_goes_on_after_five_rounds() {
     let Some(pool) = test_pool().await else { return };
     let _g = W821_DB.lock().await;
     let mut conn = pool.acquire().await.unwrap();
@@ -366,7 +377,7 @@ async fn db_season_ends_after_five_rounds() {
         .fetch_all(&mut *c)
         .await
         .unwrap();
-    assert_eq!(traces, [format!("{season}/9125/5")], "meta map hook sees the fifth round");
+    assert_eq!(traces, [format!("9125/8/{}", end.timestamp())], "the war decides the last turn like any other");
 
     let old: (String, Option<DateTime<Utc>>) =
         sqlx::query_as("SELECT status, ended_at FROM season WHERE season_id = $1")
@@ -374,19 +385,9 @@ async fn db_season_ends_after_five_rounds() {
             .fetch_one(&mut *c)
             .await
             .unwrap();
-    assert_eq!(old, ("done".to_owned(), Some(end)));
-    let (new_season, round, season_round) = current_season_round(c).await.unwrap().unwrap();
-    assert_ne!(new_season, season);
-    assert_eq!((round, season_round), (9126, 1));
-    let numbers: (i16, i16) = sqlx::query_as(
-        "SELECT (SELECT number FROM season WHERE season_id = $1), (SELECT number FROM season WHERE season_id = $2)",
-    )
-    .bind(season)
-    .bind(new_season)
-    .fetch_one(&mut *c)
-    .await
-    .unwrap();
-    assert_eq!(numbers.1, numbers.0 + 1);
+    assert_eq!(old, ("running".to_owned(), None), "no season end after five rounds");
+    let (same, round, season_round) = current_season_round(c).await.unwrap().unwrap();
+    assert_eq!((same, round, season_round), (season, 9126, 6));
 
     tx.rollback().await.unwrap();
 }

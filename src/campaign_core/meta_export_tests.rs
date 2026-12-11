@@ -26,8 +26,17 @@ const HSD: usize = 0;
 const PRF: usize = 1;
 const RB: usize = 2;
 
-/// The database tests share the global meta tables: one at a time.
-static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The database tests share the global meta tables: one at a time. W835:
+/// turn-change tests with the server hooks (the war step) hold it too, after
+/// `W821_DB` (always in this order), and empty schema meta in their own
+/// transaction ([`isolate_meta`]).
+pub(super) static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// W835: empty schema meta inside the caller's transaction (rolled back with
+/// it); hold [`META_DB`].
+pub(super) async fn isolate_meta(c: &mut sqlx::PgConnection) {
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
+}
 
 fn names() -> Placeholders {
     Placeholders::new(&[7u8; 32], "test")

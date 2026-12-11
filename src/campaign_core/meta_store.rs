@@ -188,6 +188,39 @@ pub async fn open_war(c: &mut PgConnection, at: DateTime<Utc>) -> Result<WarRow,
     Ok(w)
 }
 
+/// W835: open war 1 when no war exists (the campaign starts). Cheap when a war
+/// exists (one indexed read, no lock), so the turn-change job can call it on
+/// every run; the creation itself is [`open_war`] (serialized, idempotent).
+/// A war that ends opens the next one itself ([`turn_end`]).
+pub async fn ensure_war(c: &mut PgConnection, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let any: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM meta.war)").fetch_one(&mut *c).await?;
+    if any {
+        return Ok(());
+    }
+    match open_war(c, at).await {
+        Ok(_) => Ok(()),
+        Err(MetaError::Db(e)) => Err(e),
+        Err(MetaError::Rule(m)) => Err(sqlx::Error::InvalidArgument(m)),
+    }
+}
+
+/// W835: map base of the game's map numbers for the turn-change job
+/// (`[public] map_base`, the same value the export uses).
+static MAP_BASE: std::sync::OnceLock<i16> = std::sync::OnceLock::new();
+
+/// Read `[public] map_base` once at start (default
+/// [`public::DEFAULT_MAP_BASE`]).
+pub fn init(root: &toml::Table) -> Result<i16, String> {
+    let base = public::parse_map_base(root)?;
+    let _ = MAP_BASE.set(base);
+    Ok(base)
+}
+
+/// The map base for the war step ([`init`], otherwise the default).
+pub fn map_base() -> i16 {
+    MAP_BASE.get().copied().unwrap_or(public::DEFAULT_MAP_BASE)
+}
+
 /// Ownership of the war's regions in map order.
 pub async fn owners(c: &mut PgConnection, war: i32) -> Result<Vec<Owner>, MetaError> {
     let map = MetaMap::hai_shi_dao();

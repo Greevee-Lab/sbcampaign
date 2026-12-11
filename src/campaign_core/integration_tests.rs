@@ -537,7 +537,7 @@ async fn db_time_lapse_round_with_pairing_elo_and_purchases() {
     let p = takt::latest_period(c).await.unwrap().unwrap();
     assert_eq!((p.round, p.turn), (round + 1, 1));
     assert_eq!(hooks.turn_awards.load(std::sync::atomic::Ordering::SeqCst), 8);
-    assert_eq!(hooks.meta_map.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(hooks.war_turn.load(std::sync::atomic::Ordering::SeqCst), 8, "the war decides every turn (W835)");
 
     tx.rollback().await.unwrap();
 }

@@ -586,7 +586,7 @@ async fn db_time_lapse_round_with_purchases_and_underdog() {
     assert_eq!((rounds[1].1.as_str(), rounds[1].2), ("running", t0 + Duration::minutes(150)));
     assert_eq!(hooks.turn_awards.load(std::sync::atomic::Ordering::SeqCst), 8);
     assert_eq!(hooks.round_awards.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(hooks.meta_map.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(hooks.war_turn.load(std::sync::atomic::Ordering::SeqCst), 8, "the war decides every turn (W835)");
 
     // PRF (8 battles a turn against HSD's 18): underdog sqrt(18/8) = 1.5 -> 1.2
     // from turn 2; RB (3) gets 1.2 from turn 4 (measured in turn 3).

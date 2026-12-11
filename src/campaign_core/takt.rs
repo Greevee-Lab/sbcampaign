@@ -3,7 +3,14 @@
 //!
 //! Rules (`KONZEPT_KAMPAGNE.md` §1, §10): a round has 8 turns of 7 days, the
 //! turn changes on **Monday 06:00 UTC**, a round ends on Sunday (with that
-//! change) and the next round starts at once. A season is 5 rounds (§11.4).
+//! change) and the next round starts at once. W835: a season has no fixed
+//! number of rounds any more. The war on the meta map is an open war (§11.5):
+//! it is decided after **every** turn and runs until one side holds every
+//! region, across rounds and across season resets (schema `meta`). The
+//! campaign season is the economy between two wipes (`campaign_reset`), an
+//! admin decision, and ends only with that wipe. The five-round season war of
+//! §11.4 rule 5 (and its round-end meta map step) is gone: it would end the
+//! war after 5 rounds, which §11.5 replaces.
 //! UTC has no daylight saving time, so the change is at 06:00 UTC all year
 //! (07:00 CET in winter, 08:00 CEST in summer).
 //!
@@ -23,13 +30,14 @@
 //!
 //! | step | hook | who builds it |
 //! |---|---|---|
+//! | (every call) | [`TaktHooks::war_open`] | W822/W835: open war 1 when the campaign starts |
 //! | `turn_awards` | [`TaktHooks::turn_awards`] | K11 (#206, W832): [`super::awards::turn_awards`] |
 //! | `supply` | [`super::supply::turn_change`] | K08/K09: claims of the turn, convoys of the next |
+//! | `war` (every turn) | [`TaktHooks::war_turn`] | W822 (K20), W835: [`super::meta_store::turn_hook`] |
 //! | `carryover_auto` (end of turn 1) | [`super::carryover::auto_decide`] | K12 (W832): automatic choice |
 //! | `carryover` (round end) | [`TaktHooks::carryover`] | K12 (W832): [`super::carryover::round_end`] |
 //! | `hall_of_fame` (round end) | [`TaktHooks::hall_of_fame`] | K11/K12, web |
 //! | `round_awards` (round end) | [`TaktHooks::round_awards`] | none under the rules (round prizes are the carry-over, W832) |
-//! | `meta_map` (round end) | [`TaktHooks::meta_map`] | W822 (K20) |
 
 use super::economy;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc, Weekday};
@@ -38,8 +46,6 @@ use std::future::Future;
 
 /// Turns per round.
 pub const TURNS_PER_ROUND: i16 = 8;
-/// Rounds per season (KONZEPT_KAMPAGNE.md §11.4: season end after round 5).
-pub const ROUNDS_PER_SEASON: i16 = 5;
 /// Hour (UTC) of the turn change on Monday.
 pub const CHANGE_HOUR_UTC: u32 = 6;
 
@@ -104,6 +110,8 @@ pub enum Step {
     Underdog,
     /// Claims of the ending turn, convoy schedule of the next turn (K08/K09).
     Supply,
+    /// Hook: the open war decides the ending turn (W822 K20, §11.5; W835).
+    War,
     /// End of turn 1: automatic carry-over choice for the pilots who did not choose (K12).
     CarryoverAuto,
     /// Round end, hook: carry-over into the next round (K12).
@@ -112,9 +120,7 @@ pub enum Step {
     HallOfFame,
     /// Round end, hook: round awards.
     RoundAwards,
-    /// Round end, hook: meta map of the season (W822).
-    MetaMap,
-    /// Round end: close the round (and the season after its last round), open the next.
+    /// Round end: close the round (the season goes on until the wipe), open the next.
     RoundClose,
     /// Upstream: everybody chooses a side again in turns 3 and 5 and in a new round.
     FactionReset,
@@ -129,11 +135,11 @@ impl Step {
             Step::TurnAwards => "turn_awards",
             Step::Underdog => "underdog",
             Step::Supply => "supply",
+            Step::War => "war",
             Step::CarryoverAuto => "carryover_auto",
             Step::Carryover => "carryover",
             Step::HallOfFame => "hall_of_fame",
             Step::RoundAwards => "round_awards",
-            Step::MetaMap => "meta_map",
             Step::RoundClose => "round_close",
             Step::FactionReset => "faction_reset",
             Step::NextTurn => "next_turn",
@@ -147,15 +153,16 @@ pub fn next_turn(round: i16, turn: i16) -> (i16, i16) {
 }
 
 /// Steps of the change at the end of `turn` (KONZEPT §1: turn end -> awards ->
-/// at a round end carry-over, hall of fame, meta map -> new turn).
+/// war (every turn, §11.5) -> at a round end carry-over, hall of fame -> new
+/// turn).
 pub fn steps(turn: i16) -> Vec<Step> {
-    let mut v = vec![Step::Restock, Step::TurnAwards, Step::Underdog, Step::Supply];
+    let mut v = vec![Step::Restock, Step::TurnAwards, Step::Underdog, Step::Supply, Step::War];
     if turn == 1 {
         v.push(Step::CarryoverAuto);
     }
     let round_end = turn >= TURNS_PER_ROUND;
     if round_end {
-        v.extend([Step::Carryover, Step::HallOfFame, Step::RoundAwards, Step::MetaMap, Step::RoundClose]);
+        v.extend([Step::Carryover, Step::HallOfFame, Step::RoundAwards, Step::RoundClose]);
     }
     let (_, nt) = next_turn(0, turn);
     if round_end || nt == 3 || nt == 5 {
@@ -181,22 +188,25 @@ pub trait TaktHooks: Sync {
     fn hall_of_fame(&self, c: &mut PgConnection, round: i16) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     /// Round awards at the end of `round`.
     fn round_awards(&self, c: &mut PgConnection, round: i16) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
-    /// Meta map of the season after `round` (W822). `season_round` is the
-    /// number of the round in its season (1..=5); the season ends after
-    /// [`ROUNDS_PER_SEASON`].
-    fn meta_map(
+    /// The open war decides the turn (round, turn) that ended at `turn_end`
+    /// (W822 K20, §11.5): runs at the end of every turn, idempotent.
+    fn war_turn(
         &self,
         c: &mut PgConnection,
-        season_id: i32,
         round: i16,
-        season_round: i16,
+        turn: i16,
+        turn_end: DateTime<Utc>,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// The campaign runs (a settings row exists) but no war does: open war 1
+    /// at `at` (the start of the running turn). Idempotent; called on every
+    /// run of the job, so it must be cheap when a war exists.
+    fn war_open(&self, c: &mut PgConnection, at: DateTime<Utc>) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
 /// The hooks of the running server (the change job runs only under the
 /// campaign rules): turn awards from scored battles (K11) and the carry-over
-/// with the round prizes (K12, W832); hall of fame and meta map are not built
-/// yet.
+/// with the round prizes (K12, W832), the open war of the meta map (W822,
+/// W835); the hall of fame is not built yet.
 pub struct ServerHooks;
 
 impl TaktHooks for ServerHooks {
@@ -217,8 +227,11 @@ impl TaktHooks for ServerHooks {
         // turn 0, `give_round_award`) would hand out a second prize.
         Ok(())
     }
-    async fn meta_map(&self, _c: &mut PgConnection, _season_id: i32, _round: i16, _season_round: i16) -> Result<(), sqlx::Error> {
-        Ok(())
+    async fn war_turn(&self, c: &mut PgConnection, round: i16, turn: i16, turn_end: DateTime<Utc>) -> Result<(), sqlx::Error> {
+        super::meta_store::turn_hook(c, round, turn, turn_end, super::meta_store::map_base()).await
+    }
+    async fn war_open(&self, c: &mut PgConnection, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+        super::meta_store::ensure_war(c, at).await
     }
 }
 
@@ -316,8 +329,8 @@ pub async fn ensure_season(c: &mut PgConnection, starts_at: DateTime<Utc>) -> Re
     .await
 }
 
-/// Id of the running season and number of the running round in it (for the
-/// meta map, W822). `None` before the first round row exists.
+/// Id of the running season and number of the running round in it. `None`
+/// before the first round row exists.
 pub async fn current_season_round(c: &mut PgConnection) -> Result<Option<(i32, i16, i16)>, sqlx::Error> {
     sqlx::query_as("SELECT season_id, round, season_round FROM \"round\" WHERE status = 'running'")
         .fetch_optional(c)
@@ -350,6 +363,8 @@ pub async fn run_change<H: TaktHooks>(
 ) -> Result<ChangeOutcome, sqlx::Error> {
     let Some(p) = latest_period(c).await? else { return Ok(ChangeOutcome::NotStarted) };
     let round_row = ensure_round(c, p, turn_minutes).await?;
+    // W835: the open war starts with the campaign (live state from turn 1 on).
+    hooks.war_open(c, turn_start(p.period, turn_minutes)).await?;
     if p.period > now {
         return Ok(ChangeOutcome::NotDue { round: p.round, turn: p.turn, ends: p.period });
     }
@@ -379,15 +394,13 @@ pub async fn run_change<H: TaktHooks>(
             Step::Supply => {
                 super::supply::turn_change(&mut tx, (p.round, p.turn), (nr, nt), p.period, turn_minutes).await?;
             }
+            Step::War => hooks.war_turn(&mut tx, p.round, p.turn, p.period).await?,
             Step::CarryoverAuto => {
                 super::carryover::auto_decide(&mut tx, p.round, p.period).await?;
             }
             Step::Carryover => hooks.carryover(&mut tx, p.round).await?,
             Step::HallOfFame => hooks.hall_of_fame(&mut tx, p.round).await?,
             Step::RoundAwards => hooks.round_awards(&mut tx, p.round).await?,
-            Step::MetaMap => {
-                hooks.meta_map(&mut tx, round_row.season_id, p.round, round_row.season_round).await?
-            }
             Step::RoundClose => close_round(&mut tx, round_row, p.period).await?,
             Step::FactionReset => {
                 sqlx::query("UPDATE accounts SET faction = 'none'").execute(&mut *tx).await?;
@@ -411,21 +424,15 @@ pub async fn run_change<H: TaktHooks>(
     Ok(ChangeOutcome::Changed { from: (p.round, p.turn), to: (nr, nt), ran })
 }
 
-/// Close the round that ended at `ended`; after the last round of a season
-/// also the season. The next round row is created by the next turn step.
+/// Close the round that ended at `ended`. The season goes on (W835: it ends
+/// only with the wipe, `campaign_reset`); the next round row is created by
+/// the next turn step.
 async fn close_round(c: &mut PgConnection, r: RoundRow, ended: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE \"round\" SET status = 'done', ends_at = $2 WHERE round = $1")
         .bind(r.round)
         .bind(ended)
         .execute(&mut *c)
         .await?;
-    if r.season_round >= ROUNDS_PER_SEASON {
-        sqlx::query("UPDATE season SET status = 'done', ended_at = $2 WHERE season_id = $1")
-            .bind(r.season_id)
-            .bind(ended)
-            .execute(&mut *c)
-            .await?;
-    }
     Ok(())
 }
 
@@ -433,7 +440,7 @@ async fn close_round(c: &mut PgConnection, r: RoundRow, ended: DateTime<Utc>) ->
 /// settled [`super::public::MATCH_WINDOW_SECS`] plus
 /// [`super::battle::SETTLE_GRACE_SECS`] after its first report, so every
 /// battle that began before the end of the turn is scored (or not) before the
-/// underdog step and the round-end hooks (meta map) read the scored battles.
+/// underdog step, the war step and the round-end hooks read the scored battles.
 /// Reports that arrive later with the old turn (`limits.turn_grace`) form
 /// battles of that turn that still count for the war tide and the Elo, but
 /// not for the underdog factor of the next turn.
