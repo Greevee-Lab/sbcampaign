@@ -28,3 +28,4 @@ once        fork/core_split.sql
 repeatable  fork/gateway_annul.sql
 repeatable  fork/season_reset.sql
 once        fork/battle_vt.sql
+once        fork/w822_meta_map.sql

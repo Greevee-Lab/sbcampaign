@@ -11,7 +11,9 @@
 pub mod faction_swap;
 pub mod gateway;
 pub mod identity;
+pub mod meta_export;
 pub mod meta_map;
+pub mod meta_store;
 pub mod profile;
 pub mod public;
 pub mod turn;
@@ -36,6 +38,8 @@ mod public_tests;
 mod award_tests;
 #[cfg(test)]
 mod meta_map_tests;
+#[cfg(test)]
+mod meta_export_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},
