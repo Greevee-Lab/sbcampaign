@@ -660,3 +660,45 @@ Elo, and none with the rules off; purchases refused with status 2 and audited;
 the bot plan's catalog by turn; VtAdd upstream with everything off; the
 examples parse; one round in time lapse with purchases, pairing, Elo and the
 turn change).
+
+## Steelbound awards and carry-over (W832)
+
+Only with `[campaign] steelbound_rules`; with the switch off the upstream
+service (`give_turn_award`, `give_round_award`, ranking points on arrival)
+runs unchanged. Schema: `sql/fork/w832_awards.sql`.
+
+- **Turn awards (K11, #206).** Takt hook `turn_awards` ->
+  `awards::turn_awards`: only scored battles (`battle_scored_pilot`, stats
+  as booked after the farm brake). Categories accuracy (50+ shots), kill
+  points (> 0), win rate (3+ scored battles, at least one win; the server's
+  result, not the game's stat), base captures (> 0). Places: best 25 % of
+  the rated pilots of the turn, at least 3, at most 10; ties share a place.
+  Written to `awards` like upstream (AwardClaim offers turn points in turns
+  1-5, from turn 6 a VT of the side) and kept in `award_place`.
+- **Round rank and carry-over (K12).** Takt hook `carryover` ->
+  `carryover::round_end`: rank per side (active turns + placement points
+  4/3/2/1, at least 3 active turns; ties by kill points), round prizes
+  straight into the hangar (place 1, top 10 %, top 30 %), the garage is
+  emptied and its Gen 1/Gen 2 become candidates (`carryover_vt`); ranked
+  pilots get 10 % of their supply points (max 20 000) and +5 000 on the
+  winner side as credits (`sp_credit`). The upstream round awards are off
+  under the rules (the prize is the carry-over). Until the end of turn 1 of
+  the new round the pilot chooses up to 3 Gen 1 and, with a rank, 1 Gen 2
+  (`carryover::offer`, `carryover::choose`; account API `GET carryover`,
+  `POST carryover`, transport via the gateway later); then the step
+  `carryover_auto` takes the best values (`carryover::auto_decide`).
+- **Farm brake (K13).** With the rules and `[server_checks] paired_results`
+  the gateway records `AddUserPoint` without booking it; the settlement of a
+  scored battle books the leaderboard row and the war points with the brake
+  (battles 1-6 full, 7-12 half, 13+ a quarter per pilot, sector and turn;
+  kills, kill points, base captures, captures). `gateway_result.applied_points`
+  holds what was booked, the annulment takes exactly that back.
+- **JAR underdog bonus (K13).** 2 000 supply points for a JAR pilot who won
+  a scored battle for a side with an underdog factor above 1, written once
+  per result to `sp_credit`. The ledger is not delivered to the game yet
+  (`delivered_at` stays NULL): see the W832 report for the open question.
+
+Tests: `campaign_core::w832_tests` (categories with small numbers and ties,
+round prizes, carry-over limits and automatic choice, farm brake on battles
+6/7/12/13, JAR only on a win, awards only from scored battles, one round in
+time lapse with the server's hooks).

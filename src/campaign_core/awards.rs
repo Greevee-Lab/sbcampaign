@@ -12,7 +12,7 @@
 //!   shots, at least [`MIN_SHOTS`] shots in the turn), 2 kill points, 3 win
 //!   rate (won scored battles / scored battles, at least [`MIN_MISSIONS`]
 //!   battles; the result is the server's decision, not the game's stat), 4
-//!   base captures. Kill points and base captures need more than 0.
+//!   base captures. Kill points, wins and base captures need more than 0.
 //! - Places: the best 25 % of the **rated pilots of the turn** (pilots with
 //!   at least one scored battle), at least 3, at most 10 ([`places`]); per
 //!   category only pilots that qualify. Equal scores share a place
@@ -70,7 +70,7 @@ pub fn category_score(s: &TurnStats, category: u8) -> Option<f64> {
     match category {
         1 if s.shots >= MIN_SHOTS => Some(s.hits as f64 / s.shots as f64),
         2 if s.kill_points > 0 => Some(s.kill_points as f64),
-        3 if s.battles >= MIN_MISSIONS => Some(s.wins as f64 / s.battles as f64),
+        3 if s.battles >= MIN_MISSIONS && s.wins > 0 => Some(s.wins as f64 / s.battles as f64),
         4 if s.base_captures > 0 => Some(s.base_captures as f64),
         _ => None,
     }

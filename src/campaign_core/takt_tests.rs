@@ -237,7 +237,7 @@ async fn db_turn_change_on_monday_and_only_once() {
     let r = run_change(c, &hooks, None, end + Duration::minutes(5)).await.unwrap();
     assert!(matches!(r, ChangeOutcome::NotDue { round: 9101, turn: 2, .. }), "{r:?}");
     assert_eq!(hooks.turn_awards.load(Ordering::SeqCst), 1);
-    assert_eq!(journal(c, 9101, 1).await.len(), 5);
+    assert_eq!(journal(c, 9101, 1).await.len(), 6); // with carryover_auto (W832)
     // Same season, still one running round.
     assert_eq!(current_season_round(c).await.unwrap(), Some((season, 9101, 1)));
 
