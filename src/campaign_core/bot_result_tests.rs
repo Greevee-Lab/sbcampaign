@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! W835 tests: K17 bot results (taking, settlement with the pairing, war
+//! points, Elo anchors), the review points of the extension channel, and a
+//! time lapse over two rounds with the open war, awards, carry-over, supply
+//! and bot battles. Synthetic data only.
+
+use super::battle::{self, Report};
+use super::bot_plan::{self, CatalogEntry, PlanHuman, PlanInput, PlanSide, PlanSideRequest};
+use super::bot_result::{self, BattleBots, BotRow, HumanFacts, PendingBots, PlanFacts, check_report, settle_decision};
+use super::checks::{self, ServerChecks};
+use super::economy::SteelboundRules;
+use super::meta_map::{MetaMap, Owner, alive_after, play_turn, rank_turn};
+use super::meta_store;
+use super::rating::{self, PlayerRating};
+use super::takt::{self, ChangeOutcome, ServerHooks};
+use super::takt_tests::{W821_DB, isolate, set_turn, utc};
+use super::tests::test_pool;
+use crate::core_api::{
+    Provider, ResolvedIdentity,
+    ext::{BotOutcome, BotResultReport, ExtCore, SideFaction, Winner},
+};
+use chrono::{DateTime, Duration, Utc};
+use sqlx::{Acquire, PgConnection};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+fn uid() -> Uuid {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    Uuid::from_u64_pair(0x5738_3335_0000_0000 | (nanos & 0xFFFF_FFFF), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+}
+
+fn rules() -> ServerChecks {
+    ServerChecks { paired_results: true, rules: SteelboundRules { enabled: true }, ..Default::default() }
+}
+
+fn identity(player: Uuid) -> ResolvedIdentity {
+    ResolvedIdentity { identity_id: player, player_id: player, provider: Provider::Steelbound, external_id: "1".into(), created: false }
+}
+
+// ---- Pure: taking a report ---------------------------------------------------
+
+fn facts(created: DateTime<Utc>) -> PlanFacts {
+    PlanFacts {
+        plan_id: Uuid::from_u128(7),
+        host: Uuid::from_u128(1),
+        created_at: created,
+        round: 5,
+        turn: 3,
+        map: 0,
+        sides: ["hsd", "prf"],
+        humans: [1, 0],
+        bot_vts: [vec![0, 1], vec![7, 7, 8]],
+        strength: [Some(100), Some(110)],
+    }
+}
+
+fn bot(side: u8, vt: u16, kills: u16, losses: u16) -> BotOutcome {
+    BotOutcome { side, vt_type: vt, kills, losses, bases: 0 }
+}
+
+fn report_for(f: &PlanFacts) -> BotResultReport {
+    BotResultReport {
+        plan_id: 0x55,
+        fallback: false,
+        winner: Winner::Side1,
+        turn: f.turn,
+        map: f.map as u8,
+        factions: [SideFaction::Hsd, SideFaction::Prf],
+        bots: vec![bot(0, 1, 0, 2), bot(1, 8, 1, 0), bot(0, 0, 0, 2), bot(1, 7, 1, 0), bot(1, 7, 1, 0)],
+    }
+}
+
+/// H2: fallback never counts, the time window, turn/map/sides from the plan,
+/// the bots of each side are exactly the plan's VTs (any order).
+#[test]
+fn bot_result_check_report_table() {
+    let t = utc(2027, 2, 1, 12, 0);
+    let f = facts(t);
+    let ok = report_for(&f);
+    let now = t + Duration::minutes(40);
+    assert_eq!(check_report(&f, &ok, now), Ok(()));
+    let case = |change: &dyn Fn(&mut BotResultReport), at: DateTime<Utc>| {
+        let mut r = ok.clone();
+        change(&mut r);
+        check_report(&f, &r, at)
+    };
+    assert_eq!(case(&|r| r.fallback = true, now), Err("fallback"));
+    assert_eq!(case(&|r| r.plan_id = 0, now), Err("fallback"));
+    assert_eq!(case(&|_| {}, t + Duration::seconds(bot_result::RESULT_WINDOW_SECS + 1)), Err("expired"));
+    assert_eq!(case(&|_| {}, t - Duration::seconds(1)), Err("expired"));
+    assert_eq!(case(&|_| {}, t + Duration::seconds(bot_result::RESULT_WINDOW_SECS)), Ok(()));
+    assert_eq!(case(&|r| r.turn = 4, now), Err("turn"));
+    assert_eq!(case(&|r| r.map = 2, now), Err("map"));
+    assert_eq!(case(&|r| r.factions = [SideFaction::Prf, SideFaction::Hsd], now), Err("sides"));
+    assert_eq!(case(&|r| r.factions[1] = SideFaction::Rb, now), Err("sides"));
+    assert_eq!(case(&|r| r.bots[1].vt_type = 9, now), Err("vts_not_plan"));
+    assert_eq!(case(&|r| { r.bots.pop(); }, now), Err("vts_not_plan"), "a bot missing");
+    assert_eq!(case(&|r| r.bots.push(bot(0, 0, 0, 0)), now), Err("vts_not_plan"), "a bot too many");
+    assert_eq!(case(&|r| r.bots.push(bot(2, 0, 0, 0)), now), Err("bot_side"));
+    assert_eq!(case(&|r| r.winner = Winner::Draw, now), Ok(()), "time end (code 6) is a draw, taken");
+}
+
+// ---- Pure: settlement ----------------------------------------------------------
+
+const HOST: Uuid = Uuid::from_u64_pair(0, 0xA1);
+
+fn pending(winner: i16, humans: [usize; 2], bots: &[(usize, i64, i64)]) -> PendingBots {
+    PendingBots {
+        result_id: 1,
+        plan_id: Uuid::from_u128(9),
+        host: HOST,
+        winner,
+        sides: ["hsd", "prf"],
+        humans,
+        bots: bots
+            .iter()
+            .enumerate()
+            .map(|(i, &(side, kills, losses))| BotRow { idx: i as i16, side, vt_type: if side == 0 { 0 } else { 7 }, kills, losses })
+            .collect(),
+    }
+}
+
+fn human(player: Uuid, faction: &str, won: bool, kills: i64, losses: i64) -> (Report, HumanFacts) {
+    (Report { faction: faction.into(), won: Some(won), declared_side: None }, HumanFacts { player_id: player, won: Some(won), kills, losses })
+}
+
+fn split(v: Vec<(Report, HumanFacts)>) -> (Vec<Report>, Vec<HumanFacts>) {
+    v.into_iter().unzip()
+}
+
+/// 1 human + 2 bots against 3 bots: the bots' side becomes the second party
+/// (one report for the side); win, loss and draw (time end) as the bots say.
+#[test]
+fn bot_result_settle_one_human_against_bots() {
+    let bots_lose = [(0, 1, 0), (0, 1, 0), (1, 0, 2), (1, 0, 2), (1, 0, 1)];
+    let (r, h) = split(vec![human(HOST, "hsd", true, 2, 1)]);
+    let d = settle_decision(&pending(1, [1, 0], &bots_lose), &r, &h).unwrap();
+    assert_eq!((d.decision.outcome, d.decision.winner, d.decision.draw), (battle::Outcome::Scored, Some("hsd"), false));
+    assert_eq!(d.bot_parties, vec![1]);
+    assert_eq!(d.decision.agrees[0], true);
+
+    let bots_win = [(0, 0, 2), (0, 0, 2), (1, 1, 0), (1, 1, 0), (1, 1, 0)];
+    let (r, h) = split(vec![human(HOST, "hsd", false, 0, 1)]);
+    let d = settle_decision(&pending(2, [1, 0], &bots_win), &r, &h).unwrap();
+    assert_eq!((d.decision.outcome, d.decision.winner), (battle::Outcome::Scored, Some("prf")));
+
+    // Assumption: time end (code 6) = draw; the host reports no win.
+    let d = settle_decision(&pending(0, [1, 0], &bots_win), &r, &h).unwrap();
+    assert_eq!((d.decision.outcome, d.decision.winner, d.decision.draw), (battle::Outcome::Scored, None, true));
+}
+
+/// Cross-checks with the humans' reports: every refusal reason.
+#[test]
+fn bot_result_settle_refusals() {
+    let bots = [(0, 1, 0), (0, 1, 0), (1, 0, 2), (1, 0, 2), (1, 0, 1)];
+    let p = pending(1, [1, 0], &bots);
+    // The host's own report contradicts his bot result.
+    let (r, h) = split(vec![human(HOST, "hsd", false, 0, 1)]);
+    assert_eq!(settle_decision(&p, &r, &h), Err("host_disagrees"));
+    // No report of the host in the battle.
+    let (r, h) = split(vec![human(Uuid::from_u128(5), "hsd", true, 0, 1)]);
+    assert_eq!(settle_decision(&p, &r, &h), Err("no_host_report"));
+    // Host without the ten stats.
+    let r = vec![Report { faction: "hsd".into(), won: None, declared_side: None }];
+    let h = vec![HumanFacts { player_id: HOST, won: None, kills: 0, losses: 0 }];
+    assert_eq!(settle_decision(&p, &r, &h), Err("host_no_result"));
+    // A pilot of a side that is not in the plan.
+    let (r, h) = split(vec![human(HOST, "hsd", true, 0, 1), human(Uuid::from_u128(6), "rb", false, 0, 1)]);
+    assert_eq!(settle_decision(&p, &r, &h), Err("side_not_in_plan"));
+    // More reporting humans than the plan had.
+    let (r, h) = split(vec![human(HOST, "hsd", true, 0, 1), human(Uuid::from_u128(6), "hsd", true, 0, 1)]);
+    assert_eq!(settle_decision(&p, &r, &h), Err("more_humans_than_plan"));
+    // Every human reported: kills of both sides above their losses.
+    let (r, h) = split(vec![human(HOST, "hsd", true, 4, 0)]);
+    assert_eq!(settle_decision(&p, &r, &h), Err("kills_exceed_losses"), "4 + 2 kills, 0 + 5 losses");
+    // Not every human of the plan reported: the sums are incomplete, no check.
+    let p2 = pending(1, [2, 0], &[(0, 1, 0), (1, 0, 2), (1, 0, 2), (1, 0, 1)]);
+    assert!(settle_decision(&p2, &r, &h).is_ok());
+}
+
+/// Humans on both sides decide; the bots must agree. Annulled stays
+/// annulled; an unpaired battle without bots on the silent side stays
+/// unpaired.
+#[test]
+fn bot_result_settle_with_humans_on_both_sides() {
+    let q = Uuid::from_u128(6);
+    let both = pending(1, [1, 1], &[(0, 1, 0), (0, 1, 0), (1, 0, 2), (1, 0, 2)]);
+    let (r, h) = split(vec![human(HOST, "hsd", true, 1, 1), human(q, "prf", false, 0, 1)]);
+    let d = settle_decision(&both, &r, &h).unwrap();
+    assert_eq!((d.decision.winner, d.bot_parties.len()), (Some("hsd"), 0), "the humans paired the battle");
+    // Both humans lost (draw for the pairing), the bots say PRF won.
+    let p = pending(2, [1, 1], &[(0, 1, 0), (0, 1, 0), (1, 0, 2), (1, 0, 2)]);
+    let (r, h) = split(vec![human(HOST, "hsd", false, 0, 1), human(q, "prf", false, 0, 1)]);
+    assert_eq!(settle_decision(&p, &r, &h), Err("disagrees"));
+    // Both claim the win: tie, annulled.
+    let (r, h) = split(vec![human(HOST, "hsd", true, 0, 1), human(q, "prf", true, 0, 1)]);
+    assert_eq!(settle_decision(&both, &r, &h), Err("annulled"));
+    // PRF's human did not report and PRF has no bots: nothing to pair with.
+    let lone = pending(1, [1, 1], &[(0, 1, 0), (0, 1, 0)]);
+    let (r, h) = split(vec![human(HOST, "hsd", true, 0, 1)]);
+    assert_eq!(settle_decision(&lone, &r, &h), Err("unpaired"));
+}
+
+/// War points of bots: mean of the agreeing reports of the same outcome,
+/// otherwise the default for a win and 0 for a loss or draw.
+#[test]
+fn bot_result_war_points() {
+    let p = pending(2, [1, 0], &[(0, 0, 2), (0, 0, 2), (1, 1, 0), (1, 1, 0), (1, 1, 0)]);
+    // The host lost and reported 30 (agreeing); no winner reported.
+    assert_eq!(bot_result::bot_war_points(&p, &[(Some(false), true, 30)], 60), vec![30, 30, 60, 60, 60]);
+    // Winners reported 90 and 50 (mean 70); a disagreeing report is ignored.
+    let m = [(Some(true), true, 90), (Some(true), true, 50), (Some(true), false, 10_000), (Some(false), true, 20)];
+    assert_eq!(bot_result::bot_war_points(&p, &m, 60), vec![20, 20, 70, 70, 70]);
+    // Draw: every bot gets what a loser got, without one 0.
+    let d = pending(0, [1, 0], &[(0, 0, 1), (1, 0, 1)]);
+    assert_eq!(bot_result::bot_war_points(&d, &[], 60), vec![0, 0]);
+    assert_eq!(rules().bot_win_war_points(), bot_result::DEFAULT_BOT_WIN_WAR_POINTS);
+}
+
+/// Elo with bot anchors (§12.1): a new player (1379) with two veteran bots
+/// against three veteran bots expects 50 %; a win is +20 (K 40), a draw 0.
+#[test]
+fn bot_result_elo_with_bot_anchors() {
+    let table = super::bot_strength::table();
+    let at = utc(2027, 2, 1, 12, 0);
+    let pilots = [battle::ScoredPilot { player_id: HOST, side: Some("hsd".into()), vt_type: Some(0) }];
+    let bots = BattleBots {
+        plan_id: Uuid::from_u128(42),
+        sides: ["prf".into(), "hsd".into()],
+        count: [3, 2],
+        strength: [Some(100), Some(100)],
+        vt_sum: [60, 20],
+    };
+    let b = battle::rated_battle(1, at, Some("hsd"), false, &pilots, Some(&bots)).unwrap();
+    assert_eq!(b.plan_id, Some(Uuid::from_u128(42)));
+    // Sides in the order HSD, PRF whatever the plan's order.
+    assert_eq!((b.sides[0].humans.clone(), b.sides[0].bots, b.sides[0].bot_strength), (vec![HOST], 2, Some(100)));
+    assert_eq!((b.sides[1].humans.len(), b.sides[1].bots, b.sides[1].bot_strength), (0, 3, Some(100)));
+    assert_eq!((b.sides[0].vt_sum, b.sides[1].vt_sum), (10 + 20, 60));
+    let u = rating::rate_battle(table, &b, &HashMap::new()).unwrap();
+    assert_eq!(u.len(), 1, "bots are anchors, never rated");
+    assert!((u[0].expected - 0.5).abs() < 1e-9);
+    assert!((u[0].after - (1379.0 + 20.0)).abs() < 1e-9, "{}", u[0].after);
+    let draw = battle::rated_battle(1, at, None, true, &pilots, Some(&bots)).unwrap();
+    let u = rating::rate_battle(table, &draw, &HashMap::new()).unwrap();
+    assert!((u[0].after - 1379.0).abs() < 1e-9);
+    // A strong player (1600, not provisional) against the same bots: E > 50 %, a win brings less.
+    let strong: HashMap<Uuid, PlayerRating> =
+        [(HOST, PlayerRating { rating: 1600.0, games: 50, provisional_left: 0, updated_at: Some(at) })].into();
+    let u = rating::rate_battle(table, &b, &strong).unwrap();
+    assert!(u[0].expected > 0.5 && u[0].after - 1600.0 < 10.0, "{u:?}");
+}
+
+// ---- Database helpers ------------------------------------------------------------
+
+fn catalog() -> Vec<CatalogEntry> {
+    let e = |t: u16, side: PlanSide| CatalogEntry { vt_type: t, side, release_turn: 1 };
+    vec![e(0, PlanSide::Hsd), e(1, PlanSide::Hsd), e(2, PlanSide::Hsd), e(7, PlanSide::Prf), e(8, PlanSide::Prf), e(9, PlanSide::Prf), e(26, PlanSide::Rb), e(27, PlanSide::Rb)]
+}
+
+/// A stored plan in the caller's transaction (as `bot_plan_linked` stores
+/// it): host alone on side 0 with `bots0` bots, `bots1` bots on side 1.
+#[allow(clippy::too_many_arguments)]
+async fn store_plan(
+    c: &mut PgConnection,
+    host: Uuid,
+    (round, turn, map): (i16, i16, i16),
+    sides: [PlanSide; 2],
+    host_vt: u16,
+    bots: [u8; 2],
+    created: DateTime<Utc>,
+) -> (u64, bot_plan::BotPlan) {
+    let request = bot_plan::BotPlanRequest {
+        turn: turn as u16,
+        sides: [
+            PlanSideRequest { side: sides[0], humans: vec![PlanHuman { player_id: host, vt_type: host_vt }], bot_slots: bots[0] },
+            PlanSideRequest { side: sides[1], humans: vec![], bot_slots: bots[1] },
+        ],
+    };
+    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()] };
+    let plan_id = loop {
+        let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(&mut *c).await.unwrap();
+        if bot_plan::wire_id_of(id) != 0 {
+            break id;
+        }
+    };
+    let table = super::bot_strength::table();
+    let plan = bot_plan::compute_plan(&input, table, plan_id).unwrap();
+    sqlx::query(
+        "INSERT INTO battle_plan (plan_id, created_at, host_player_id, round, turn, table_version, win_chance, at_limit,
+                                  input, plan, wire_id, request_key, \"map\")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, 'test', $12)",
+    )
+    .bind(plan_id)
+    .bind(created)
+    .bind(host)
+    .bind(round)
+    .bind(turn)
+    .bind(&plan.table_version)
+    .bind(plan.win_chance)
+    .bind(plan.at_limit)
+    .bind(bot_plan::input_to_json(&input).to_string())
+    .bind(bot_plan::plan_to_json(&plan).to_string())
+    .bind(bot_plan::wire_id_of(plan_id) as i64)
+    .bind(map)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    (bot_plan::wire_id_of(plan_id), plan)
+}
+
+fn side_faction(s: PlanSide) -> SideFaction {
+    match s {
+        PlanSide::Hsd => SideFaction::Hsd,
+        PlanSide::Prf => SideFaction::Prf,
+        PlanSide::Rb => SideFaction::Rb,
+    }
+}
+
+/// The host's report of the plan's bots: winners kill one each, losers lose two each.
+fn bot_report(wire: u64, plan: &bot_plan::BotPlan, sides: [PlanSide; 2], map: i16, winner: Winner) -> BotResultReport {
+    let won = |i: usize| matches!((winner, i), (Winner::Side0, 0) | (Winner::Side1, 1));
+    let mut bots = Vec::new();
+    for i in 0..2 {
+        for &vt in &plan.sides[i].bot_vts {
+            bots.push(if won(i) { bot(i as u8, vt, 1, 0) } else { bot(i as u8, vt, 0, 2) });
+        }
+    }
+    BotResultReport { plan_id: wire, fallback: false, winner, turn: plan.turn, map: map as u8, factions: sides.map(side_faction), bots }
+}
+
+/// The ten stats of one report (kills at 2, losses at 4, win at 5, one mission at 6).
+fn stats(won: bool, kills: i64) -> Vec<i64> {
+    vec![10, 20, kills, kills * 100, 1, i64::from(won), 1, 0, 0, 2]
+}
+
+async fn report(c: &mut PgConnection, key: (i16, i16, i16), player: Uuid, faction: &str, kind: &str, points: Vec<i64>, at: DateTime<Utc>) -> i64 {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at)
+         VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8) RETURNING result_id",
+    )
+    .bind(player)
+    .bind(kind)
+    .bind(key.0)
+    .bind(key.1)
+    .bind(key.2)
+    .bind(faction)
+    .bind(points)
+    .bind(at)
+    .fetch_one(&mut *c)
+    .await
+    .unwrap();
+    let mut tx = c.begin().await.unwrap();
+    battle::assign(&mut tx, id).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn account(c: &mut PgConnection, player: Uuid, faction: &str) {
+    let mut pilot = vec![0u8; checks::SP_OFFSET + 8];
+    checks::set_sp(&mut pilot, 40_000);
+    sqlx::query("INSERT INTO accounts (xuid, faction, pilot) VALUES ($1, $2::faction, $3)")
+        .bind(player)
+        .bind(faction)
+        .bind(pilot)
+        .execute(c)
+        .await
+        .unwrap();
+}
+
+async fn tide(c: &mut PgConnection, round: i16, wartide_map: i16) -> (i64, i64, i64) {
+    sqlx::query_as("SELECT coalesce(sum(hsd), 0)::bigint, coalesce(sum(prf), 0)::bigint, coalesce(sum(rb), 0)::bigint FROM wartide WHERE round = $1 AND \"map\" = $2")
+        .bind(round)
+        .bind(wartide_map)
+        .fetch_one(c)
+        .await
+        .unwrap()
+}
+
+async fn audit_details(c: &mut PgConnection, action: &str, player: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT detail FROM audit_log WHERE source = 'bot-result' AND action = $1 AND player_id = $2 ORDER BY audit_id")
+        .bind(action)
+        .bind(player)
+        .fetch_all(c)
+        .await
+        .unwrap()
+}
+
+// ---- Database: taking and settlement ----------------------------------------------
+
+/// H2 in the database: only the host's own plan (wire id AND host), once per
+/// plan, fallback never; then the settlement counts the bots: the battle is
+/// scored, the bots' war points go to the war tide, the plan is in the Elo
+/// input; a contradicting report is rejected with an audit row.
+#[tokio::test]
+async fn db_bot_result_taken_once_and_counted() {
+    let Some(pool) = test_pool().await else { return };
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    let cfg = rules();
+    let round = super::battle_tests::own_round();
+    let (host, other) = (uid(), uid());
+    let t0 = utc(2027, 4, 5, 6, 0);
+    let sides = [PlanSide::Hsd, PlanSide::Prf];
+    let (wire, plan) = store_plan(c, host, (round, 2, 1), sides, 0, [2, 3], t0).await;
+    let now = t0 + Duration::minutes(30);
+    let ok = bot_report(wire, &plan, sides, 1, Winner::Side1);
+
+    async fn take(c: &mut PgConnection, who: Uuid, r: BotResultReport, now: DateTime<Utc>) -> Result<i64, &'static str> {
+        bot_result::take_on(c, &identity(who), &r, now).await.unwrap()
+    }
+    assert_eq!(take(c, other, ok.clone(), now).await, Err("unknown_plan"), "another host cannot use the plan id");
+    assert_eq!(take(c, host, BotResultReport { plan_id: wire ^ 1, ..ok.clone() }, now).await, Err("unknown_plan"));
+    assert_eq!(take(c, host, BotResultReport { fallback: true, ..ok.clone() }, now).await, Err("fallback"));
+    assert_eq!(take(c, host, BotResultReport { plan_id: 0, ..ok.clone() }, now).await, Err("fallback"));
+    let mut wrong = ok.clone();
+    wrong.bots[0].vt_type = 31;
+    assert_eq!(take(c, host, wrong, now).await, Err("vts_not_plan"));
+    assert!(take(c, host, ok.clone(), now).await.is_ok());
+    assert_eq!(take(c, host, ok.clone(), now).await, Err("duplicate"), "one result per plan");
+    let refused = audit_details(c, "bot_result_refused", host).await;
+    assert_eq!(refused.len(), 5, "{refused:?}");
+    assert!(refused.iter().any(|d| d.ends_with("vts_not_plan")) && refused.iter().any(|d| d.ends_with("duplicate")));
+    assert_eq!(audit_details(c, "bot_result_refused", other).await.len(), 1);
+
+    // The host's own report (he lost, 30 war points for HSD) 20 s later.
+    let at = now + Duration::seconds(20);
+    report(c, (round, 2, 1), host, "hsd", "user_points", stats(false, 0), at).await;
+    report(c, (round, 2, 1), host, "hsd", "mission_points", vec![30], at).await;
+    let before = tide(c, round, 1 + 3).await;
+    let n = battle::settle_due_on(c, &cfg, at + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    assert_eq!(n, 1);
+    let (outcome, winner, elo): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT outcome, winner::text, elo FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
+    assert_eq!((outcome.as_str(), winner.as_deref(), elo.as_deref()), ("scored", Some("prf"), Some("due")), "bots paired the battle");
+    let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE host_player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(status, "counted");
+    // War points: host 30 + his two bots 30 each (a loser's report) for HSD,
+    // three winning PRF bots 60 each (no human winner reported).
+    let after = tide(c, round, 1 + 3).await;
+    assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (90, 180, 0));
+    let battle_id: i64 = sqlx::query_scalar("SELECT battle_id FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
+    let bots = bot_result::counted_for(c, battle_id).await.unwrap().unwrap();
+    assert_eq!((bots.count, bots.sides.clone()), ([2, 3], ["hsd".to_owned(), "prf".to_owned()]));
+    assert_eq!(bots.strength, [plan.sides[0].bot_strength, plan.sides[1].bot_strength]);
+    // The battle counts as a rated battle of the host (awards, claims, Elo).
+    let rated: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(rated, 1);
+
+    // A second plan: the host claims the win in his report, the bots say PRF won.
+    let (wire2, plan2) = store_plan(c, host, (round, 3, 2), sides, 0, [2, 3], t0 + Duration::hours(1)).await;
+    let now2 = t0 + Duration::hours(1) + Duration::minutes(20);
+    let r2 = bot_report(wire2, &plan2, sides, 2, Winner::Side1);
+    assert!(bot_result::take_on(c, &identity(host), &r2, now2).await.unwrap().is_ok());
+    report(c, (round, 3, 2), host, "hsd", "user_points", stats(true, 2), now2).await;
+    report(c, (round, 3, 2), host, "hsd", "mission_points", vec![100], now2).await;
+    battle::settle_due_on(c, &cfg, now2 + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    let (outcome, note): (String, String) =
+        sqlx::query_as("SELECT outcome, note FROM battle WHERE round = $1 AND turn = 3").bind(round).fetch_one(&mut *c).await.unwrap();
+    assert_eq!((outcome.as_str(), note.as_str()), ("unpaired", "one_side"), "rejected bots do not pair the battle");
+    let rejected = audit_details(c, "bot_result_rejected", host).await;
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0].ends_with("host_disagrees"), "{rejected:?}");
+    assert_eq!(tide(c, round, 2 + 6).await, (0, 0, 0), "no war points from an unpaired battle");
+
+    // A result whose host never reports: unmatched after the window, audited.
+    let (wire3, plan3) = store_plan(c, host, (round, 4, 3), sides, 0, [2, 3], t0 + Duration::hours(2)).await;
+    let now3 = t0 + Duration::hours(2) + Duration::minutes(10);
+    assert!(bot_result::take_on(c, &identity(host), &bot_report(wire3, &plan3, sides, 3, Winner::Side0), now3).await.unwrap().is_ok());
+    battle::settle_due_on(c, &cfg, now3 + Duration::seconds(300), Some(round)).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE plan_id = $1").bind(plan3.plan_id).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(status, "unmatched");
+    tx.rollback().await.unwrap();
+}
+
+/// With `[campaign] steelbound_rules` off everything is upstream: no plan,
+/// results not counted and not stored, the settlement ignores bot results.
+#[tokio::test]
+async fn db_bot_result_rules_off_is_upstream() {
+    let Some(pool) = test_pool().await else { return };
+    let off: &'static ServerChecks = Box::leak(Box::new(ServerChecks::default()));
+    let core = super::tests::test_core(&pool).await.with_checks(off);
+    let host = uid();
+    let req = crate::core_api::ext::BotPlanRequest {
+        turn: 1,
+        map: 1,
+        sides: [
+            crate::core_api::ext::PlanSideRequest {
+                faction: SideFaction::Hsd,
+                bot_slots: 2,
+                humans: vec![crate::core_api::ext::PlanHuman { account: 1, vt_type: 0 }],
+            },
+            crate::core_api::ext::PlanSideRequest { faction: SideFaction::Prf, bot_slots: 3, humans: vec![] },
+        ],
+    };
+    assert_eq!(ExtCore::bot_plan(&core, &identity(host), &req).await.unwrap(), None);
+    let r = BotResultReport { plan_id: 5, fallback: false, winner: Winner::Side0, turn: 1, map: 1, factions: [SideFaction::Hsd, SideFaction::Prf], bots: vec![] };
+    assert_eq!(core.bot_result(&identity(host), &r).await.unwrap(), crate::core_api::ext::BotResultOutcome::NotCounted);
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM bot_result WHERE host_player_id = $1").bind(host).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, 0);
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE source = 'bot-result' AND player_id = $1").bind(host).fetch_one(&pool).await.unwrap();
+    assert_eq!(audits, 0);
+
+    // A pending result (taken while the rules were on) is ignored by an upstream settlement.
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    let round = super::battle_tests::own_round();
+    let sides = [PlanSide::Hsd, PlanSide::Prf];
+    let t0 = utc(2027, 4, 5, 6, 0);
+    let (wire, plan) = store_plan(c, host, (round, 2, 1), sides, 0, [2, 3], t0).await;
+    let now = t0 + Duration::minutes(30);
+    assert!(bot_result::take_on(c, &identity(host), &bot_report(wire, &plan, sides, 1, Winner::Side1), now).await.unwrap().is_ok());
+    report(c, (round, 2, 1), host, "hsd", "user_points", stats(false, 0), now).await;
+    battle::settle_due_on(c, off, now + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    let outcome: String = sqlx::query_scalar("SELECT outcome FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(outcome, "unpaired");
+    let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE plan_id = $1").bind(plan.plan_id).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(status, "pending");
+    tx.rollback().await.unwrap();
+}
+
+// ---- Time lapse: two rounds -----------------------------------------------------------
+
+/// Two rounds (16 turns of 10 minutes) with the server hooks: humans fight in
+/// sector 1, one PRF pilot with bots against HSD bots in sector 2, from turn 3
+/// one RB pilot with bots against PRF bots in sector 3. After every turn the
+/// war decides the turn exactly like the rule (`play_turn` / `take_open` of
+/// `meta_map.rs` on the stored score, which includes the bots' sector wins);
+/// awards, supply (claims) and the carry-over run; the war goes on across the
+/// round end; the export files of the war are built from the stored turns.
+#[tokio::test]
+async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
+    let Some(pool) = test_pool().await else { return };
+    let campaign: toml::Table = include_str!("../../loc.toml").parse::<toml::Table>().unwrap()["campaign"].as_table().unwrap().clone();
+    let _ = crate::CONFIG.set(crate::CampaignConfig::new(&campaign));
+    let _g = W821_DB.lock().await;
+    let _m = super::meta_export_tests::META_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    isolate(c).await;
+    super::meta_export_tests::isolate_meta(c).await;
+    let cfg = rules();
+    let r0: i16 = 9835;
+    let minutes = Some(10);
+    let (h1, h2, p1, p2, b1) = (uid(), uid(), uid(), uid(), uid());
+    for (pl, f) in [(h1, "hsd"), (h2, "hsd"), (p1, "prf"), (p2, "prf"), (b1, "rb")] {
+        account(c, pl, f).await;
+    }
+    let t0 = utc(2027, 6, 7, 6, 0);
+    set_turn(c, r0, 1, t0).await;
+    let map = MetaMap::hai_shi_dao();
+    let mut owners: Vec<Owner> = map.start_owners();
+    let mut outs: Vec<usize> = Vec::new();
+    let base = meta_store::map_base();
+    let mut bot_wins = [0usize; 3];
+    let mut wars_won: Vec<(i32, usize, i32)> = Vec::new();
+    for k in 0..16i16 {
+        let period = takt::latest_period(c).await.unwrap().unwrap();
+        let (round, turn) = (period.round, period.turn);
+        assert_eq!((round, turn), (r0 + k / 8, k % 8 + 1));
+        let start = period.period - Duration::minutes(10);
+        // Sector 1 (map 1): humans; HSD wins two of three turns.
+        let (w, l) = if k % 3 == 2 { (("prf", [p1, p2]), ("hsd", [h1, h2])) } else { (("hsd", [h1, h2]), ("prf", [p1, p2])) };
+        for p in w.1 {
+            report(c, (round, turn, base), p, w.0, "user_points", stats(true, 1), start + Duration::seconds(30)).await;
+            report(c, (round, turn, base), p, w.0, "mission_points", vec![100], start + Duration::seconds(30)).await;
+        }
+        for p in l.1 {
+            report(c, (round, turn, base), p, l.0, "user_points", stats(false, 0), start + Duration::seconds(35)).await;
+        }
+        // Sector 2 (map 2): P1 + 2 bots against 3 HSD bots; the bots win every other turn.
+        let bots_win = k % 2 == 0;
+        let sides = [PlanSide::Prf, PlanSide::Hsd];
+        let (wire, plan) = store_plan(c, p1, (round, turn, base + 1), sides, 7, [2, 3], start + Duration::minutes(2)).await;
+        let winner = if bots_win { Winner::Side1 } else { Winner::Side0 };
+        let at = start + Duration::minutes(5);
+        assert!(bot_result::take_on(c, &identity(p1), &bot_report(wire, &plan, sides, base + 1, winner), at).await.unwrap().is_ok());
+        report(c, (round, turn, base + 1), p1, "prf", "user_points", stats(!bots_win, 1), at + Duration::seconds(3)).await;
+        if !bots_win {
+            report(c, (round, turn, base + 1), p1, "prf", "mission_points", vec![100], at + Duration::seconds(3)).await;
+        }
+        bot_wins[0] += usize::from(bots_win);
+        // Sector 3 (map 3), from turn 3: B1 (RB) + 2 bots against 3 PRF bots; RB wins every other turn.
+        if turn >= 3 {
+            let sides = [PlanSide::Rb, PlanSide::Prf];
+            let (wire, plan) = store_plan(c, b1, (round, turn, base + 2), sides, 27, [2, 3], start + Duration::minutes(3)).await;
+            let rb_wins = k % 2 == 1;
+            let winner = if rb_wins { Winner::Side0 } else { Winner::Side1 };
+            let at = start + Duration::minutes(6);
+            assert!(bot_result::take_on(c, &identity(b1), &bot_report(wire, &plan, sides, base + 2, winner), at).await.unwrap().is_ok());
+            report(c, (round, turn, base + 2), b1, "rb", "user_points", stats(rb_wins, 1), at + Duration::seconds(3)).await;
+            if rb_wins {
+                report(c, (round, turn, base + 2), b1, "rb", "mission_points", vec![100], at + Duration::seconds(3)).await;
+            } else {
+                bot_wins[1] += 1;
+            }
+        }
+        // The service: settle, then the turn change with the server hooks.
+        battle::settle_due_on(c, &cfg, period.period + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+        let r = takt::run_change(c, &ServerHooks, minutes, period.period).await.unwrap();
+        let ChangeOutcome::Changed { ran, .. } = &r else { panic!("turn {k}: {r:?}") };
+        assert!(ran.contains(&"war") && ran.contains(&"turn_awards") && ran.contains(&"supply"), "{ran:?}");
+        if turn == 8 {
+            assert!(ran.contains(&"carryover") && ran.contains(&"round_close"), "{ran:?}");
+        }
+
+        // Every counted battle: bots counted, none rejected.
+        let bad: i64 = sqlx::query_scalar("SELECT count(*) FROM bot_result WHERE round = $1 AND turn = $2 AND status <> 'counted'")
+            .bind(round)
+            .bind(turn)
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+        assert_eq!(bad, 0, "turn {k}");
+        // The war decided this turn exactly like the rule on its score.
+        let war_no: i32 = sqlx::query_scalar("SELECT war FROM meta.turn ORDER BY turn_end DESC LIMIT 1").fetch_one(&mut *c).await.unwrap();
+        let all = meta_store::turns_of(c, war_no).await.unwrap();
+        let d = all.last().unwrap();
+        assert_eq!((d.round, d.turn, d.turn_end), (round, turn, period.period));
+        let want_won: [i16; 3] = {
+            let mut w = [0i16; 3];
+            w[if k % 3 == 2 { 1 } else { 0 }] += 1; // sector 1
+            w[if bots_win { 0 } else { 1 }] += 1; // sector 2: HSD bots or P1
+            if turn >= 3 {
+                w[if k % 2 == 1 { 2 } else { 1 }] += 1; // sector 3: RB or PRF bots
+            }
+            w
+        };
+        assert_eq!(d.score.quotas.map(|q| q.won), want_won, "turn {k}: bots win sectors");
+        let alive = alive_after(outs.iter().copied());
+        assert_eq!(d.rank, rank_turn(&d.score, alive), "turn {k}");
+        let out = play_turn(map, &owners, alive, &d.score);
+        assert_eq!(d.change, out.change, "turn {k}: the war decided like take_open");
+        if let Some(ch) = out.change {
+            owners[ch.region] = Some(ch.to);
+            if ch.hq
+                && let Some(f) = ch.from
+            {
+                outs.push(f);
+            }
+        }
+        assert_eq!(meta_store::owners(c, war_no).await.unwrap(), owners, "turn {k}");
+        assert_eq!(d.war_won, out.war_won.is_some());
+        if let Some(w) = out.war_won {
+            // The war is over: the next one starts with the next turn on the start map.
+            wars_won.push((war_no, w, d.week));
+            owners = map.start_owners();
+            outs.clear();
+            assert_eq!(meta_store::owners(c, war_no + 1).await.unwrap(), owners);
+        }
+        // Turn awards from the scored battles (with bots).
+        let awarded: i64 = sqlx::query_scalar("SELECT count(DISTINCT player_id) FROM award_place WHERE round = $1 AND turn = $2")
+            .bind(round)
+            .bind(turn)
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+        assert!(awarded >= 2, "turn {k}: {awarded}");
+    }
+    assert_eq!(bot_wins[..2], [8, 6], "bot sides won 8 of 16 in sector 2 and 6 of 12 in sector 3");
+    // The war runs across the round end (turn 8 -> 9 is no break); here PRF
+    // (stronger with its bots) wins war 1 and war 2 starts on the start map.
+    // 16 decided turns in all; two rounds closed by the clock, the season goes on.
+    assert_eq!(wars_won.len(), 1, "{wars_won:?}");
+    let (won_war, winner, weeks) = wars_won[0];
+    assert_eq!((won_war, winner), (1, 1), "PRF holds all 11 regions");
+    assert!(weeks > 8, "war 1 went on across the round end: {weeks} turns");
+    let war = meta_store::open_war(c, t0).await.unwrap();
+    assert_eq!(war.war, 2);
+    let first = meta_store::turns_of(c, 1).await.unwrap();
+    let all = meta_store::turns_of(c, 2).await.unwrap();
+    assert_eq!(first.len() + all.len(), 16);
+    assert_eq!(all.iter().map(|t| t.week).collect::<Vec<_>>(), (1..=all.len() as i32).collect::<Vec<_>>());
+    let war1 = meta_store::WarRow { war: 1, started_at: t0, ended_at: Some(first.last().unwrap().turn_end), winner: Some(1) };
+    let p = takt::latest_period(c).await.unwrap().unwrap();
+    assert_eq!((p.round, p.turn), (r0 + 2, 1));
+    let seasons: Vec<String> = sqlx::query_scalar("SELECT s.status FROM season s JOIN \"round\" r USING (season_id) WHERE r.round = $1")
+        .bind(r0)
+        .fetch_all(&mut *c)
+        .await
+        .unwrap();
+    assert_eq!(seasons, ["running"]);
+    // Round end: ranks and carry-over offers; claims from the supply step.
+    for r in [r0, r0 + 1] {
+        let ranks: i64 = sqlx::query_scalar("SELECT count(*) FROM round_rank WHERE round = $1").bind(r).fetch_one(&mut *c).await.unwrap();
+        assert!(ranks >= 4, "round {r}: {ranks}");
+        let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM claim WHERE round = $1 AND value > 0").bind(r).fetch_one(&mut *c).await.unwrap();
+        assert!(claims > 0, "round {r}");
+    }
+    let carried: i64 = sqlx::query_scalar("SELECT count(*) FROM carryover WHERE round = $1").bind(r0 + 1).fetch_one(&mut *c).await.unwrap();
+    assert!(carried > 0);
+    // The export files of the war from the stored turns (schema 2).
+    let names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
+    let h = super::meta_export::Header { campaign: "test", name: "Test", side_names: &names, now: p.period };
+    let index = super::meta_export::build_index(&h, &[(war1.clone(), first.clone()), (war.clone(), all.clone())]);
+    assert_eq!((index["wars"][0]["war"].clone(), index["wars"][1]["war"].clone()), (1.into(), 2.into()), "{index}");
+    let stats = super::meta_export::WarStats { pilots: vec![], vts: vec![], battles: 0 };
+    let mut ph = super::public::Placeholders::new(&[7u8; 32], "test");
+    let doc = super::meta_export::build_war(&h, map, &war1, &first, None, &stats, &mut ph, 10);
+    let chronicle = doc.to_string();
+    assert!(super::meta_export::render(&doc).is_ok());
+    let changes = first.iter().filter(|t| t.change.is_some()).count();
+    assert!(changes > 0 && chronicle.contains(&map.regions[first.iter().find_map(|t| t.change).unwrap().region].id));
+    tx.rollback().await.unwrap();
+}

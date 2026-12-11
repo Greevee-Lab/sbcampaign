@@ -685,7 +685,61 @@ pub async fn bot_plan(
     host: Option<Uuid>,
     req: &BotPlanRequest,
 ) -> Result<BotPlan, BotPlanError> {
+    bot_plan_linked(campaign, core, table, host, req, None).await
+}
+
+/// W835: how a plan of the extension channel is found again (K17): wire id
+/// (low 64 bits of the random plan id, never 0), the key of the request (same
+/// host, same request -> same plan for [`REUSE_SECS`]) and the map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanLink {
+    pub request_key: String,
+    pub map: i16,
+}
+
+/// W835 (review M2): a repeated request of the same host gets the stored plan
+/// for this long instead of a new computation and row.
+pub const REUSE_SECS: i64 = 300;
+
+/// The wire id of a plan id: its low 64 bits (random in a v4 uuid).
+pub fn wire_id_of(plan_id: Uuid) -> u64 {
+    plan_id.as_u64_pair().1
+}
+
+/// [`bot_plan`] with the link of the extension channel: a plan of the same
+/// host and request from the last [`REUSE_SECS`] without a result is
+/// recomputed from its stored input and plan id (same plan, same wire id);
+/// otherwise a new plan is computed and stored with wire id, request key and
+/// map.
+pub async fn bot_plan_linked(
+    campaign: &PgPool,
+    core: &PgPool,
+    table: &StrengthTable,
+    host: Option<Uuid>,
+    req: &BotPlanRequest,
+    link: Option<&PlanLink>,
+) -> Result<BotPlan, BotPlanError> {
     check_request(req)?;
+    if let (Some(h), Some(l)) = (host, link) {
+        let recent: Option<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT p.plan_id, p.table_version, p.input::text FROM battle_plan p
+             WHERE p.host_player_id = $1 AND p.request_key = $2 AND p.created_at > now() - make_interval(secs => $3)
+               AND NOT EXISTS (SELECT 1 FROM bot_result r WHERE r.plan_id = p.plan_id)
+             ORDER BY p.created_at DESC LIMIT 1",
+        )
+        .bind(h)
+        .bind(&l.request_key)
+        .bind(REUSE_SECS as f64)
+        .fetch_optional(campaign)
+        .await?;
+        if let Some((plan_id, version, input)) = recent
+            && version == table.version
+            && let Some(input) = serde_json::from_str::<Value>(&input).ok().as_ref().and_then(input_from_json)
+            && input.request == *req
+        {
+            return compute_plan(&input, table, plan_id);
+        }
+    }
     let (round, turn, turn_start) = current_turn(campaign).await?;
     if i32::from(req.turn) != i32::from(turn) {
         return Err(BotPlanError::TurnMismatch(req.turn, u16::try_from(turn).unwrap_or(0)));
@@ -700,12 +754,18 @@ pub async fn bot_plan(
     let players: Vec<Uuid> = req.sides.iter().flat_map(|s| s.humans.iter().map(|h| h.player_id)).collect();
     let elo = rating::load_ratings(core, &players).await?;
     let input = PlanInput { request: req.clone(), elo, catalog, sorties };
-    let plan_id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(campaign).await?;
+    // A random (v4) plan id; with a link its low 64 bits are the wire id, never 0.
+    let plan_id: Uuid = loop {
+        let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(campaign).await?;
+        if link.is_none() || wire_id_of(id) != 0 {
+            break id;
+        }
+    };
     let plan = compute_plan(&input, table, plan_id)?;
     sqlx::query(
         "INSERT INTO battle_plan (plan_id, created_at, host_player_id, round, turn, table_version, win_chance, at_limit,
-                                  input, plan)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb)",
+                                  input, plan, wire_id, request_key, \"map\")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13)",
     )
     .bind(plan.plan_id)
     .bind(now)
@@ -717,6 +777,9 @@ pub async fn bot_plan(
     .bind(plan.at_limit)
     .bind(input_to_json(&input).to_string())
     .bind(plan_to_json(&plan).to_string())
+    .bind(link.map(|_| wire_id_of(plan.plan_id) as i64))
+    .bind(link.map(|l| l.request_key.clone()))
+    .bind(link.map(|l| l.map))
     .execute(campaign)
     .await?;
     Ok(plan)

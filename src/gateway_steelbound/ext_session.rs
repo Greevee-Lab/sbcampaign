@@ -94,8 +94,10 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             break;
         }
         let write = write_name(frame.kind);
-        if !gw.identity_ext.allow(&ticket.account) {
-            audit(gw, &identity, write, "rate_limited").await;
+        // W835 (review M2/M3): plan requests have their own, slower limit; a
+        // throttled frame writes no audit row (a flood would fill audit_log).
+        let plan_ok = frame.kind != FrameType::BotPlanReq || gw.identity_plan.allow(&ticket.account);
+        if !plan_ok || !gw.identity_ext.allow(&ticket.account) {
             let _ = systemd_log!(5, "gateway {:08x} account {}: ext rate limit", session_id, ticket.account);
             if send(&mut client, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;

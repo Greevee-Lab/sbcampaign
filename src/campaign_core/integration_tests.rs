@@ -52,7 +52,7 @@ fn sp(n: u128, side: Option<&str>) -> ScoredPilot {
 fn rated_battle_from_two_sides() {
     let at = utc(2027, 1, 18, 7, 0);
     let pilots = [sp(1, Some("prf")), sp(2, Some("hsd")), sp(3, Some("hsd")), sp(4, Some("prf"))];
-    let b = rated_battle(7, at, Some("prf"), false, &pilots).unwrap();
+    let b = rated_battle(7, at, Some("prf"), false, &pilots, None).unwrap();
     // Side 0 = HSD, side 1 = PRF (order HSD, PRF, RB), whoever reported first.
     assert_eq!(b.sides[0].humans, [Uuid::from_u128(2), Uuid::from_u128(3)]);
     assert_eq!(b.sides[1].humans, [Uuid::from_u128(1), Uuid::from_u128(4)]);
@@ -62,7 +62,7 @@ fn rated_battle_from_two_sides() {
     // VT sum from the VT values (Vitzh 10 each).
     assert_eq!((b.sides[0].vt_sum, b.sides[1].vt_sum), (20, 20));
     // A draw.
-    assert_eq!(rated_battle(7, at, None, true, &pilots).unwrap().outcome, rating::Outcome::Draw);
+    assert_eq!(rated_battle(7, at, None, true, &pilots, None).unwrap().outcome, rating::Outcome::Draw);
 }
 
 #[test]
@@ -70,17 +70,17 @@ fn rated_battle_jar_and_refusals() {
     let at = utc(2027, 1, 18, 7, 0);
     // A JAR mercenary counts for the side he fought for; without a known side he is left out.
     let pilots = [sp(1, Some("rb")), sp(2, Some("hsd")), sp(3, Some("rb")), sp(4, None), sp(2, Some("hsd"))];
-    let b = rated_battle(8, at, Some("hsd"), false, &pilots).unwrap();
+    let b = rated_battle(8, at, Some("hsd"), false, &pilots, None).unwrap();
     assert_eq!(b.sides[0].humans, [Uuid::from_u128(2)], "a pilot counts once");
     assert_eq!(b.sides[1].humans, [Uuid::from_u128(1), Uuid::from_u128(3)]);
     assert_eq!(b.outcome, rating::Outcome::Won(0));
     rating::check_battle(&b).unwrap();
     // Three sides, one side, a winner that is not a side, no winner.
     let three = [sp(1, Some("hsd")), sp(2, Some("prf")), sp(3, Some("rb"))];
-    assert_eq!(rated_battle(9, at, Some("hsd"), false, &three), Err("not_two_sides"));
-    assert_eq!(rated_battle(9, at, Some("hsd"), false, &[sp(1, Some("hsd")), sp(4, None)]), Err("not_two_sides"));
-    assert_eq!(rated_battle(9, at, Some("jar"), false, &pilots), Err("winner_not_a_side"));
-    assert_eq!(rated_battle(9, at, None, false, &pilots), Err("no_winner"));
+    assert_eq!(rated_battle(9, at, Some("hsd"), false, &three, None), Err("not_two_sides"));
+    assert_eq!(rated_battle(9, at, Some("hsd"), false, &[sp(1, Some("hsd")), sp(4, None)], None), Err("not_two_sides"));
+    assert_eq!(rated_battle(9, at, Some("jar"), false, &pilots, None), Err("winner_not_a_side"));
+    assert_eq!(rated_battle(9, at, None, false, &pilots, None), Err("no_winner"));
 }
 
 #[test]

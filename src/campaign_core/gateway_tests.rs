@@ -36,7 +36,15 @@ const HSD: u8 = 1;
 const PRF: u8 = 2;
 
 pub(super) fn generous_limits() -> Limits {
-    Limits { source_connect_rate: 1000.0, source_connect_burst: 1000.0, ..Limits::default() }
+    Limits {
+        source_connect_rate: 1000.0,
+        source_connect_burst: 1000.0,
+        // W835: the extension channel's own limits (4 frames, 3 plans) are tested apart.
+        max_ext_frames_per_connection: 64,
+        identity_plan_rate: 1000.0,
+        identity_plan_burst: 1000.0,
+        ..Limits::default()
+    }
 }
 
 pub(super) fn new_gateway(core: SbCampaignCore, limits: Limits) -> Arc<Gateway<SbCampaignCore>> {

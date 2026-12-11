@@ -77,6 +77,10 @@ pub struct ServerChecks {
     /// battle is marked for the Elo update (battle.rs) and VtAdd buys through
     /// `economy::buy`.
     pub rules: SteelboundRules,
+    /// W835 (K17): war points of a winning bot when no human winner of the
+    /// battle reported any (`[server_checks] bot_win_war_points`, default
+    /// [`super::bot_result::DEFAULT_BOT_WIN_WAR_POINTS`]).
+    pub bot_win_war_points: Option<i64>,
 }
 
 impl ServerChecks {
@@ -115,6 +119,9 @@ impl ServerChecks {
         };
         c.pay_margin_pct = int("pay_margin_pct")?;
         c.pay_margin_abs = int("pay_margin_abs")?;
+        if t.get("bot_win_war_points").is_some() {
+            c.bot_win_war_points = Some(int("bot_win_war_points")?.min(10_000));
+        }
         if let Some(vt) = t.get("vt") {
             let vt = vt.as_table().ok_or("server_checks.vt: not a table")?;
             for (k, v) in vt {
@@ -129,6 +136,11 @@ impl ServerChecks {
             }
         }
         Ok(c)
+    }
+
+    /// W835 (K17): war points of a winning bot without a human winner's report.
+    pub fn bot_win_war_points(&self) -> i64 {
+        self.bot_win_war_points.unwrap_or(super::bot_result::DEFAULT_BOT_WIN_WAR_POINTS)
     }
 
     /// The gateway accepts JAR war point reports (K03).

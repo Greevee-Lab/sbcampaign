@@ -54,8 +54,13 @@ pub struct Limits {
     /// identity: sustained per second, burst.
     pub identity_ext_rate: f64,
     pub identity_ext_burst: f64,
-    /// W824: extension frames per connection.
+    /// W824: extension frames per connection (W835, review M3: 4; the host
+    /// sends at most side counts + plan request, or one result).
     pub max_ext_frames_per_connection: u32,
+    /// W835 (review M2): bot plan requests per identity (each computes a plan
+    /// and may write a row): sustained per second, burst.
+    pub identity_plan_rate: f64,
+    pub identity_plan_burst: f64,
 }
 
 impl Default for Limits {
@@ -81,7 +86,9 @@ impl Default for Limits {
             ext_channel: true,
             identity_ext_rate: 0.2,
             identity_ext_burst: 12.0,
-            max_ext_frames_per_connection: 16,
+            max_ext_frames_per_connection: 4,
+            identity_plan_rate: 1.0 / 30.0,
+            identity_plan_burst: 3.0,
         }
     }
 }
@@ -192,6 +199,8 @@ impl Limits {
         }
         float("identity_ext_rate", &mut l.identity_ext_rate)?;
         float("identity_ext_burst", &mut l.identity_ext_burst)?;
+        float("identity_plan_rate", &mut l.identity_plan_rate)?;
+        float("identity_plan_burst", &mut l.identity_plan_burst)?;
         if let Some(v) = int("max_ext_frames_per_connection")? {
             l.max_ext_frames_per_connection = v.min(u64::from(u32::MAX)) as u32;
         }

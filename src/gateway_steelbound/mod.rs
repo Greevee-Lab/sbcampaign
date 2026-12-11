@@ -156,6 +156,8 @@ pub struct Gateway<C> {
     pub(crate) identity_commands: KeyedLimiter<u32>,
     pub(crate) identity_results: KeyedLimiter<u32>,
     pub(crate) identity_ext: KeyedLimiter<u32>,
+    /// W835 (review M2): bot plan requests per identity.
+    pub(crate) identity_plan: KeyedLimiter<u32>,
     source_slots: Arc<SourceSlots>,
     connections: Arc<Semaphore>,
     session_ids: AtomicU32,
@@ -179,6 +181,7 @@ impl<C> Gateway<C> {
             identity_commands: KeyedLimiter::new(l.identity_command_rate, l.identity_command_burst),
             identity_results: KeyedLimiter::new(l.identity_result_rate, l.identity_result_burst),
             identity_ext: KeyedLimiter::new(l.identity_ext_rate, l.identity_ext_burst),
+            identity_plan: KeyedLimiter::new(l.identity_plan_rate, l.identity_plan_burst),
             source_slots: Arc::new(SourceSlots::default()),
             connections: Arc::new(Semaphore::new(l.max_connections)),
             session_ids: AtomicU32::new(0),

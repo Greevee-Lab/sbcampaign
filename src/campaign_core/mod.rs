@@ -10,6 +10,7 @@
 
 pub mod battle;
 pub mod bot_plan;
+pub mod bot_result;
 pub mod bot_strength;
 pub mod calibration;
 pub mod checks;
@@ -72,6 +73,8 @@ mod supply_tests;
 mod hangar_tests;
 #[cfg(test)]
 mod w832_tests;
+#[cfg(test)]
+mod bot_result_tests;
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;
@@ -109,11 +112,33 @@ const CORE_POOL_MAX: u32 = 4;
 pub struct SbCampaignCore {
     pool: PgPool,
     core: PgPool,
+    /// W835: the server checks and campaign rules this core works with
+    /// (`None`: the global [`checks::config`]; tests set their own).
+    checks: Option<&'static checks::ServerChecks>,
+    /// W835 (review M1): the last side counts answer of this core.
+    side_counts: ext::SideCountsCache,
 }
 
 impl SbCampaignCore {
     pub fn new(pool: PgPool, core: PgPool) -> Self {
-        Self { pool, core }
+        Self { pool, core, checks: None, side_counts: Default::default() }
+    }
+
+    /// W835: the same core with its own server checks / campaign rules.
+    pub fn with_checks(mut self, c: &'static checks::ServerChecks) -> Self {
+        self.checks = Some(c);
+        self
+    }
+
+    /// The side counts cache (extension channel).
+    pub fn side_counts_cache(&self) -> &ext::SideCountsCache {
+        &self.side_counts
+    }
+
+    /// Server checks and campaign rules (`[campaign] steelbound_rules` in
+    /// `rules`).
+    pub fn checks(&self) -> &'static checks::ServerChecks {
+        self.checks.unwrap_or_else(checks::config)
     }
 
     /// The campaign pool (schema `public`).

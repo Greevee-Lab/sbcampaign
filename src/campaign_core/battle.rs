@@ -279,6 +279,12 @@ pub async fn settle_due_on(conn: &mut PgConnection, c: &ServerChecks, now: DateT
             settled += 1;
         }
     }
+    // W835 (K17): bot results without a battle, old unused plans.
+    if c.rules.enabled {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        super::bot_result::sweep(&mut tx, now).await?;
+        tx.commit().await?;
+    }
     Ok(settled)
 }
 
@@ -314,21 +320,30 @@ pub struct ScoredPilot {
 }
 
 /// The rated battle (`rating::RatedBattle`) of a scored battle: side 0 and 1
-/// are the two sides with players, in the order HSD, PRF, RB; a pilot counts
-/// once, on the side he fought for; a JAR pilot without a known side is left
-/// out. Bots are not known to the pairing (no bot plan id in the results
-/// yet), so both sides have none. `fought_at` = the battle's first report.
-/// Err: why the battle cannot be rated.
+/// are the two sides with players (W835: or with counted bots, K17), in the
+/// order HSD, PRF, RB; a pilot counts once, on the side he fought for; a JAR
+/// pilot without a known side is left out. W835: the bots of a counted bot
+/// result are fixed anchors with the strength of their plan (§12.1), their
+/// VT values count in the side's VT sum, and the plan id is kept.
+/// `fought_at` = the battle's first report. Err: why the battle cannot be
+/// rated.
 pub fn rated_battle(
     battle_id: i64,
     fought_at: DateTime<Utc>,
     winner: Option<&str>,
     draw: bool,
     pilots: &[ScoredPilot],
+    bots: Option<&super::bot_result::BattleBots>,
 ) -> Result<super::rating::RatedBattle, &'static str> {
     use super::rating::{Outcome as EloOutcome, RatedBattle, RatedSide};
-    let present: Vec<&'static str> =
-        WAR_SIDES.iter().copied().filter(|s| pilots.iter().any(|p| p.side.as_deref() == Some(*s))).collect();
+    let present: Vec<&'static str> = WAR_SIDES
+        .iter()
+        .copied()
+        .filter(|s| {
+            pilots.iter().any(|p| p.side.as_deref() == Some(*s))
+                || bots.is_some_and(|b| b.sides.iter().zip(b.count).any(|(x, n)| x == s && n > 0))
+        })
+        .collect();
     if present.len() != 2 {
         return Err("not_two_sides");
     }
@@ -343,12 +358,23 @@ pub fn rated_battle(
         let value = p.vt_type.and_then(|t| u16::try_from(t).ok()).and_then(super::bot_plan::vt_data).map_or(0, |v| v.value);
         sides[i].vt_sum += value;
     }
+    if let Some(b) = bots {
+        for j in 0..2 {
+            if b.count[j] == 0 {
+                continue;
+            }
+            let i = present.iter().position(|s| *s == b.sides[j]).ok_or("bot_side_not_present")?;
+            sides[i].bots = b.count[j];
+            sides[i].bot_strength = b.strength[j];
+            sides[i].vt_sum += b.vt_sum[j];
+        }
+    }
     let outcome = match (draw, winner) {
         (true, _) => EloOutcome::Draw,
         (false, Some(w)) => EloOutcome::Won(present.iter().position(|s| *s == w).ok_or("winner_not_a_side")?),
         (false, None) => return Err("no_winner"),
     };
-    Ok(RatedBattle { battle_id, fought_at, plan_id: None, sides, outcome })
+    Ok(RatedBattle { battle_id, fought_at, plan_id: bots.map(|b| b.plan_id), sides, outcome })
 }
 
 /// Apply the Elo of every battle marked 'due' (see `w829_battle_elo.sql`), in
@@ -386,7 +412,9 @@ pub async fn rate_due_on(
         .await?;
         let pilots: Vec<ScoredPilot> =
             rows.into_iter().map(|(player_id, side, vt_type)| ScoredPilot { player_id, side, vt_type }).collect();
-        let skip = match rated_battle(battle_id, fought_at, winner.as_deref(), draw, &pilots) {
+        // W835 (K17): the counted bots of the battle with the plan's strength.
+        let bots = super::bot_result::counted_for(&mut *campaign, battle_id).await?;
+        let skip = match rated_battle(battle_id, fought_at, winner.as_deref(), draw, &pilots, bots.as_ref()) {
             Err(why) => Some(why),
             Ok(b) => match rating::apply_rated_battle(core, table, &b).await {
                 Ok(_) => None,
@@ -470,8 +498,8 @@ async fn add_war_points(conn: &mut PgConnection, round: i16, turn: i16, map: i16
 
 async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let Some((round, turn, map)): Option<(i16, i16, i16)> = sqlx::query_as(
-        "SELECT round, turn, \"map\" FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
+    let Some((round, turn, map, opened_at)): Option<(i16, i16, i16, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT round, turn, \"map\", opened_at FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
     )
     .bind(battle_id)
     .fetch_optional(&mut *tx)
@@ -501,7 +529,37 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 .map(|m| m.faction.clone()),
         })
         .collect();
-    let d = decide(&reports);
+    // W835 (K17): a pending bot result of a host of this battle takes part
+    // (campaign rules only); a rejected one is audited and left out.
+    let pending = if c.rules.enabled {
+        let hosts: Vec<Uuid> = users.iter().map(|u| u.player_id).collect();
+        super::bot_result::pending_for(&mut tx, round, turn, map, opened_at, &hosts).await?
+    } else {
+        None
+    };
+    let (d, bots) = match pending {
+        None => (decide(&reports), None),
+        Some(b) => {
+            let humans: Vec<super::bot_result::HumanFacts> = users
+                .iter()
+                .zip(&reports)
+                .map(|(u, r)| {
+                    let (kills, losses) = super::bot_result::kills_losses(&u.points);
+                    super::bot_result::HumanFacts { player_id: u.player_id, won: r.won, kills, losses }
+                })
+                .collect();
+            match super::bot_result::settle_decision(&b, &reports, &humans) {
+                Ok(bd) => {
+                    super::bot_result::mark_counted(&mut tx, b.result_id, battle_id, now).await?;
+                    (bd.decision, Some(b))
+                }
+                Err(why) => {
+                    super::bot_result::mark_rejected(&mut tx, &b, battle_id, why, now).await?;
+                    (decide(&reports), None)
+                }
+            }
+        }
+    };
 
     sqlx::query("UPDATE battle SET settled_at = $2, outcome = $3, winner = $4::faction, draw = $5, note = $6 WHERE battle_id = $1")
         .bind(battle_id)
@@ -593,6 +651,34 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         }
     }
 
+    // W835 (K17): war points of the bots, as if each had reported like a
+    // pilot of its outcome, with the farm brake of the host's battle number
+    // (the same factor for both sides).
+    if let Some(b) = &bots {
+        let reported: Vec<(Option<bool>, bool, i64)> = missions
+            .iter()
+            .map(|m| {
+                let r = users.iter().position(|u| u.player_id == m.player_id);
+                (r.and_then(|i| reports[i].won), r.is_some_and(|i| d.agrees[i]), m.points.first().copied().unwrap_or(0))
+            })
+            .collect();
+        let raw = super::bot_result::bot_war_points(b, &reported, c.bot_win_war_points());
+        let n = match farm_n.iter().find(|(p, _)| *p == b.host) {
+            Some(&(_, n)) => Some(n),
+            None => match users.iter().find(|u| u.player_id == b.host) {
+                Some(u) => economy::farm_battle_number(&mut tx, u.result_id).await?,
+                None => None,
+            },
+        };
+        for (bot, p) in b.bots.iter().zip(raw) {
+            let p = n.map_or(p, |n| super::scoring::braked_war_points(p, n));
+            if p != 0 {
+                add_war_points(&mut tx, round, turn, map, b.sides[bot.side], p).await?;
+            }
+            super::bot_result::mark_war_points(&mut tx, b.result_id, bot.idx, p).await?;
+        }
+    }
+
     // K02: the pay of every pilot of the battle (whatever the pairing says:
     // the game paid its pilots in any case).
     let pilots: Vec<SettledPilot> = users
@@ -605,6 +691,8 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 .enumerate()
                 .filter(|(j, _)| d.sides[*j].unwrap_or("jar") != mine)
                 .flat_map(|(_, o)| o.vt_types.clone().unwrap_or_default())
+                // W835 (K17): the enemy bots of a counted bot result.
+                .chain(bots.iter().flat_map(|b| b.bots.iter().filter(|x| b.sides[x.side] != mine).map(|x| x.vt_type)))
                 .collect();
             SettledPilot { player_id: u.player_id, won: reports[i].won, points: u.points.clone(), own_vt: u.vt_type, enemy_vts }
         })
