@@ -162,3 +162,16 @@ cert_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 scopes = ["identity:write", "profile:write", "read:public"]
 rate_per_second = 20
 burst = 40
+
+# W820 (K01-K03): server checks. Everything is off without this section, so a
+# running season is not changed; the campaign release switches it on.
+#[server_checks]
+#paired_results = true   # war points only for paired battles (#205)
+#jar_war_points = true   # JAR war points count for the side the mercenary fought for
+#mode = "observe"        # supply points, purchases, captures (#207): off | observe | enforce
+#pay_margin_pct = 0      # headroom on the computed mission pay (calibrate in observe)
+#pay_margin_abs = 0
+# VT value (eng_data +0xA0) and generation per VT type, from the game data.
+# Not part of the repository; without it the pay of battles with kills is
+# not bounded (audit sp_pay_unknown, no correction).
+#vt = { "0" = [10, 1] }

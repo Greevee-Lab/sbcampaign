@@ -11,6 +11,14 @@ struct RoundTurnTime {
     period: DateTime<Utc>,
 }
 
+/// Fork (W820 K03): the second argument of `shop_drop` is the number of
+/// drops per turn, as in the original C server (`CALL shop_drop(turn,
+/// DROP_COUNT)`): a missing VT comes back with chance missing / drops. The
+/// Rust port passed `1 / drops`, which made every drop a sure +1.
+pub(crate) fn shop_drop_interval_arg(drop_count: u32) -> f32 {
+    drop_count as f32
+}
+
 async fn main_inner() -> Result<Duration, sqlx::Error> {
     let _ = systemd_log!(7, "Service Task: Executing");
 
@@ -42,7 +50,7 @@ async fn main_inner() -> Result<Duration, sqlx::Error> {
     if remaining > shop_drop_interval {
         sqlx::query("CALL shop_drop($1, $2)")
             .bind(round_turn_time.turn)
-            .bind(1.0 / cfg.shop_drop_count as f32)
+            .bind(shop_drop_interval_arg(cfg.shop_drop_count))
             .execute(pg)
             .await?;
 

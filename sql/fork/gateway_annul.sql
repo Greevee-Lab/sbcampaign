@@ -98,7 +98,9 @@ BEGIN
                    coalesce(sum(g.points[1]) FILTER (WHERE g.faction = 'prf'), 0) AS prf,
                    coalesce(sum(g.points[1]) FILTER (WHERE g.faction = 'rb'), 0)  AS rb
             FROM public.gateway_result g
-            WHERE g.result_id = ANY (v_ids) AND g.kind = 'mission_points'
+            -- W820: war points waiting for their battle (applied_at NULL)
+            -- never reached the war tide.
+            WHERE g.result_id = ANY (v_ids) AND g.kind = 'mission_points' AND g.applied_at IS NOT NULL
             GROUP BY g.round, map_id
         ) s
         WHERE w.round = s.round AND w."map" = s.map_id;

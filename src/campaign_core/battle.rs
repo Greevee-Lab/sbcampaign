@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! W820 K01/K03: battles from the results ledger, pairing, conflict rule and
+//! war points of scored battles only (#205, Konzept §2, §4, §7).
+//!
+//! A battle is every report of the same round, turn and map within
+//! [`MATCH_WINDOW_SECS`] of its first report, each pilot at most once per
+//! kind (the grouping of W529, [`super::public::group_matches`], here kept in
+//! the database as `battle`, `sql/fork/w820_fundament.sql`). The gateway
+//! assigns every ledger row when it arrives ([`assign`]); a battle is
+//! settled once its window is over ([`settle_due`]):
+//!
+//! - **paired** = at least two parties sent a result (`AddUserPoint` with the
+//!   ten stats). A party is a side (HSD, PRF, RB); a JAR mercenary belongs to
+//!   the side he fought for when that is clear (see [`decide`]), otherwise he
+//!   is a party of his own.
+//! - **Conflict** (two parties claim the win, or one party disagrees within):
+//!   the party with the most supporting reports wins (its own win reports
+//!   plus every loss report of the other parties); a tie annuls the battle
+//!   and writes an audit row.
+//! - Not paired (a side did not report) or annulled: no war points.
+//! - **War points** (`AddMissionPoint`) of a scored battle count when the
+//!   reporting pilot's own result agrees with the decided outcome. The game
+//!   names the side the points are for; a JAR report counts for the side
+//!   the mercenary fought for (K03).
+//!
+//! The scored battles are the views `battle_scored` and `battle_scored_pilot`
+//! (W822 meta map, W823 Elo).
+
+use super::{checks::{self, ServerChecks}, public::MATCH_WINDOW_SECS};
+use chrono::{DateTime, Duration, Utc};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+/// A battle is settled this long after its window ended (reports of the last
+/// second still find their battle).
+pub const SETTLE_GRACE_SECS: i64 = 10;
+
+/// Sides that can win the war tide.
+pub const WAR_SIDES: [&str; 3] = ["hsd", "prf", "rb"];
+
+fn war_side(f: &str) -> Option<&'static str> {
+    WAR_SIDES.iter().copied().find(|s| *s == f)
+}
+
+// ---- Decision (pure) -------------------------------------------------------
+
+/// One pilot's result report in a battle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The pilot's faction when he reported: hsd, prf, rb or jar.
+    pub faction: String,
+    /// `Some(true)` win, `Some(false)` loss, `None` without the ten stats.
+    pub won: Option<bool>,
+    /// JAR only: the side the game named in the pilot's war point report
+    /// (AddMissionPoint), if it named HSD, PRF or RB.
+    pub declared_side: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Scored,
+    Unpaired,
+    Annulled,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Scored => "scored",
+            Outcome::Unpaired => "unpaired",
+            Outcome::Annulled => "annulled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub outcome: Outcome,
+    /// Winning party of a scored battle (a side, or "jar" for mercenaries
+    /// whose side is unknown); None for a draw or when not scored.
+    pub winner: Option<&'static str>,
+    pub draw: bool,
+    /// consistent, majority, draw, tie, one_side, no_result
+    pub note: &'static str,
+    /// Per report: the side the pilot fought for (None: JAR, side unknown).
+    pub sides: Vec<Option<&'static str>>,
+    /// Per report: the pilot's result agrees with the decided outcome.
+    pub agrees: Vec<bool>,
+    /// Supporting reports per claiming party (conflicts only), for the audit.
+    pub support: Vec<(&'static str, usize)>,
+}
+
+/// Decide a battle from its result reports (see the module documentation).
+pub fn decide(reports: &[Report]) -> Decision {
+    // Sides: HSD/PRF/RB as reported; JAR from the war point report.
+    let mut sides: Vec<Option<&'static str>> = reports
+        .iter()
+        .map(|r| match r.faction.as_str() {
+            "jar" => r.declared_side.as_deref().and_then(war_side),
+            f => war_side(f),
+        })
+        .collect();
+    // JAR without a named side: the one side whose pilots all reported the
+    // same result as the mercenary (his team mates).
+    for i in 0..reports.len() {
+        if sides[i].is_some() || reports[i].faction != "jar" {
+            continue;
+        }
+        let Some(won) = reports[i].won else { continue };
+        let mates: Vec<&'static str> = WAR_SIDES
+            .iter()
+            .copied()
+            .filter(|s| {
+                let mut of_side = reports.iter().zip(&sides).filter(|(r, side)| r.faction != "jar" && **side == Some(*s));
+                let mut any = false;
+                let all = of_side.all(|(r, _)| {
+                    any |= r.won.is_some();
+                    r.won.is_none_or(|w| w == won)
+                });
+                all && any
+            })
+            .collect();
+        if let [one] = mates.as_slice() {
+            sides[i] = Some(*one);
+        }
+    }
+    let party = |i: usize| sides[i].unwrap_or("jar");
+
+    // Parties that sent a result, with their win and loss reports.
+    let mut parties: Vec<(&'static str, usize, usize)> = Vec::new();
+    for (i, r) in reports.iter().enumerate() {
+        let Some(won) = r.won else { continue };
+        let p = party(i);
+        let e = match parties.iter_mut().find(|e| e.0 == p) {
+            Some(e) => e,
+            None => {
+                parties.push((p, 0, 0));
+                parties.last_mut().unwrap()
+            }
+        };
+        if won {
+            e.1 += 1;
+        } else {
+            e.2 += 1;
+        }
+    }
+
+    let none = |outcome, note| Decision {
+        outcome,
+        winner: None,
+        draw: false,
+        note,
+        sides: sides.clone(),
+        agrees: vec![false; reports.len()],
+        support: Vec::new(),
+    };
+    if parties.len() < 2 {
+        return none(Outcome::Unpaired, if parties.is_empty() { "no_result" } else { "one_side" });
+    }
+
+    let claimants: Vec<&(&'static str, usize, usize)> = parties.iter().filter(|p| p.1 > 0).collect();
+    let mixed = parties.iter().any(|p| p.1 > 0 && p.2 > 0);
+    let mut support = Vec::new();
+    let (winner, draw, note) = if claimants.is_empty() {
+        (None, true, "draw")
+    } else if claimants.len() == 1 && !mixed {
+        (Some(claimants[0].0), false, "consistent")
+    } else {
+        let losses: usize = parties.iter().map(|p| p.2).sum();
+        support = claimants.iter().map(|p| (p.0, p.1 + losses - p.2)).collect();
+        let best = support.iter().map(|s| s.1).max().unwrap_or(0);
+        let top: Vec<&(&'static str, usize)> = support.iter().filter(|s| s.1 == best).collect();
+        if top.len() != 1 {
+            let mut d = none(Outcome::Annulled, "tie");
+            d.support = support;
+            return d;
+        }
+        (Some(top[0].0), false, "majority")
+    };
+    let agrees = reports
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match (r.won, winner) {
+            (None, _) => false,
+            (Some(won), None) => !won,
+            (Some(won), Some(w)) => won == (party(i) == w),
+        })
+        .collect();
+    Decision { outcome: Outcome::Scored, winner, draw, note, sides, agrees, support }
+}
+
+/// Result of one report from its ten stats (stat7 = 1 per mission, stat6 =
+/// win flag), like [`super::public::pilot_result`].
+pub fn won_of(points: &[i64]) -> Option<bool> {
+    super::public::pilot_result(points).map(|r| r == "win")
+}
+
+// ---- Database ----------------------------------------------------------------
+
+/// Put a ledger row into its battle: the newest open battle of the same
+/// round, turn and map whose first report is at most the window older than
+/// this one and that has no report of this kind from the same player yet;
+/// otherwise a new battle. Runs in the caller's transaction.
+pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx::Error> {
+    let (round, turn, map, player, kind, at): (i16, i16, i16, Uuid, String, DateTime<Utc>) = sqlx::query_as(
+        "SELECT round, turn, \"map\", player_id, kind, at FROM gateway_result WHERE result_id = $1",
+    )
+    .bind(result_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    // One battle per sector at a time: serialize the assignment per sector.
+    sqlx::query("SELECT pg_advisory_xact_lock(820, $1)")
+        .bind(i32::from(round) * 1000 + i32::from(turn) * 10 + i32::from(map))
+        .execute(&mut *conn)
+        .await?;
+    let open: Option<i64> = sqlx::query_scalar(
+        "SELECT b.battle_id FROM battle b
+         WHERE b.settled_at IS NULL AND b.round = $1 AND b.turn = $2 AND b.\"map\" = $3
+           AND b.opened_at <= $4 AND $4 - b.opened_at <= make_interval(secs => $5)
+           AND NOT EXISTS (SELECT 1 FROM gateway_result g
+                           WHERE g.battle_id = b.battle_id AND g.player_id = $6 AND g.kind = $7)
+         ORDER BY b.opened_at DESC, b.battle_id DESC LIMIT 1",
+    )
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(at)
+    .bind(MATCH_WINDOW_SECS as f64)
+    .bind(player)
+    .bind(&kind)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let battle_id = match open {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar("INSERT INTO battle (round, turn, \"map\", opened_at) VALUES ($1, $2, $3, $4) RETURNING battle_id")
+                .bind(round)
+                .bind(turn)
+                .bind(map)
+                .bind(at)
+                .fetch_one(&mut *conn)
+                .await?
+        }
+    };
+    sqlx::query("UPDATE gateway_result SET battle_id = $2 WHERE result_id = $1")
+        .bind(result_id)
+        .bind(battle_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(battle_id)
+}
+
+/// Settle every battle whose window (plus grace) ended before `now`.
+/// Returns the number of battles settled.
+pub async fn settle_due(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
+    settle_due_in(pool, c, now, None).await
+}
+
+/// [`settle_due`] for the battles of one round only (`Some(round)`).
+pub async fn settle_due_in(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>, round: Option<i16>) -> Result<usize, sqlx::Error> {
+    let due: Vec<i64> = sqlx::query_scalar(
+        "SELECT battle_id FROM battle WHERE settled_at IS NULL AND opened_at <= $1 AND ($2::smallint IS NULL OR round = $2)
+         ORDER BY opened_at, battle_id",
+    )
+    .bind(now - Duration::seconds(MATCH_WINDOW_SECS + SETTLE_GRACE_SECS))
+    .bind(round)
+    .fetch_all(pool)
+    .await?;
+    let mut settled = 0;
+    for id in due {
+        if settle_one(pool, c, id, now).await? {
+            settled += 1;
+        }
+    }
+    Ok(settled)
+}
+
+/// Settle the battles of the gateway every few seconds until cancelled.
+pub async fn settle_loop(pool: PgPool, cancel: tokio_util::sync::CancellationToken) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tick.tick() => {
+                if let Err(e) = settle_due(&pool, checks::config(), Utc::now()).await {
+                    let _ = systemd_log!(3, "battle settlement: {}", e);
+                }
+            }
+        }
+    }
+}
+
+/// One ledger row of a battle.
+#[derive(sqlx::FromRow)]
+struct Row {
+    result_id: i64,
+    player_id: Uuid,
+    identity_id: Uuid,
+    kind: String,
+    faction: String,
+    points: Vec<i64>,
+    applied: bool,
+    vt_types: Option<Vec<i16>>,
+    vt_type: Option<i16>,
+}
+
+/// A user report of a settled battle, for the pay check (K02).
+#[derive(Debug, Clone)]
+pub struct SettledPilot {
+    pub player_id: Uuid,
+    pub won: Option<bool>,
+    pub points: Vec<i64>,
+    /// The VT type the pilot fought with (battle_vt), if known.
+    pub own_vt: Option<i16>,
+    /// Every VT type the opposing parties took into the battle.
+    pub enemy_vts: Vec<i16>,
+}
+
+async fn audit(conn: &mut PgConnection, action: &str, player: Option<Uuid>, identity: Option<Uuid>, detail: String) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO audit_log (source, action, identity_id, player_id, detail) VALUES ('server-checks', $1, $2, $3, $4)")
+        .bind(action)
+        .bind(identity)
+        .bind(player)
+        .bind(detail)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Add war points to the war tide (same map numbering as the upstream
+/// AddMissionPoint handler).
+async fn add_war_points(conn: &mut PgConnection, round: i16, turn: i16, map: i16, side: &str, points: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO wartide (round, \"map\", hsd, prf, rb)
+         VALUES ($1, $2, CASE WHEN $3 = 'hsd' THEN $4 ELSE 0 END, CASE WHEN $3 = 'prf' THEN $4 ELSE 0 END,
+                 CASE WHEN $3 = 'rb' THEN $4 ELSE 0 END)
+         ON CONFLICT (round, \"map\") DO UPDATE SET hsd = wartide.hsd + excluded.hsd,
+             prf = wartide.prf + excluded.prf, rb = wartide.rb + excluded.rb",
+    )
+    .bind(round)
+    .bind(map + (turn - 1) * 3)
+    .bind(side)
+    .bind(points as i32)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn settle_one(pool: &PgPool, c: &ServerChecks, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let Some((round, turn, map)): Option<(i16, i16, i16)> = sqlx::query_as(
+        "SELECT round, turn, \"map\" FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
+    )
+    .bind(battle_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT g.result_id, g.player_id, g.identity_id, g.kind, g.faction::text AS faction, g.points,
+                g.applied_at IS NOT NULL AS applied, v.vt_types, v.vt_type
+         FROM gateway_result g LEFT JOIN battle_vt v ON v.result_id = g.result_id
+         WHERE g.battle_id = $1 AND g.annulled_at IS NULL ORDER BY g.result_id FOR UPDATE OF g",
+    )
+    .bind(battle_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let users: Vec<&Row> = rows.iter().filter(|r| r.kind == "user_points").collect();
+    let missions: Vec<&Row> = rows.iter().filter(|r| r.kind == "mission_points").collect();
+    let reports: Vec<Report> = users
+        .iter()
+        .map(|u| Report {
+            faction: u.faction.clone(),
+            won: won_of(&u.points),
+            declared_side: missions
+                .iter()
+                .find(|m| m.player_id == u.player_id && war_side(&m.faction).is_some())
+                .map(|m| m.faction.clone()),
+        })
+        .collect();
+    let d = decide(&reports);
+
+    sqlx::query("UPDATE battle SET settled_at = $2, outcome = $3, winner = $4::faction, draw = $5, note = $6 WHERE battle_id = $1")
+        .bind(battle_id)
+        .bind(now)
+        .bind(d.outcome.as_str())
+        .bind(d.winner)
+        .bind(d.draw)
+        .bind(d.note)
+        .execute(&mut *tx)
+        .await?;
+    for (u, side) in users.iter().zip(&d.sides) {
+        sqlx::query("UPDATE gateway_result SET side = $2::faction WHERE result_id = $1")
+            .bind(u.result_id)
+            .bind(*side)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let support = d.support.iter().map(|(p, n)| format!("{p}:{n}")).collect::<Vec<_>>().join(" ");
+    match (d.outcome, d.note) {
+        (Outcome::Annulled, _) => audit(&mut tx, "battle_annulled", None, None, format!("battle {battle_id} tie {support}")).await?,
+        (Outcome::Scored, "majority") => {
+            audit(&mut tx, "battle_conflict", None, None, format!("battle {battle_id} majority {support}")).await?
+        }
+        _ => {}
+    }
+
+    // War points: only scored battles, only reporters whose result agrees.
+    for m in &missions {
+        if m.applied {
+            continue; // applied when it arrived ([server_checks] paired_results off)
+        }
+        let reporter = users.iter().position(|u| u.player_id == m.player_id);
+        let agrees = d.outcome == Outcome::Scored && reporter.is_some_and(|i| d.agrees[i]);
+        let side = match war_side(&m.faction) {
+            Some(s) => Some(s),
+            // K03: a JAR report counts for the side the mercenary fought for.
+            None if m.faction == "jar" => reporter.and_then(|i| d.sides[i]),
+            None => None,
+        };
+        let points = m.points.first().copied().unwrap_or(0);
+        match (agrees, side) {
+            (true, Some(side)) => {
+                add_war_points(&mut tx, round, turn, map, side, points).await?;
+                sqlx::query("UPDATE gateway_result SET applied_at = $2 WHERE result_id = $1")
+                    .bind(m.result_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            (true, None) => {
+                audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} jar_side_unknown")).await?
+            }
+            (false, _) if d.outcome == Outcome::Scored => {
+                audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} disagrees")).await?
+            }
+            (false, _) => {}
+        }
+    }
+
+    // K02: the pay of every pilot of the battle (whatever the pairing says:
+    // the game paid its pilots in any case).
+    let pilots: Vec<SettledPilot> = users
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let mine = d.sides[i].unwrap_or("jar");
+            let enemy_vts = users
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| d.sides[*j].unwrap_or("jar") != mine)
+                .flat_map(|(_, o)| o.vt_types.clone().unwrap_or_default())
+                .collect();
+            SettledPilot { player_id: u.player_id, won: reports[i].won, points: u.points.clone(), own_vt: u.vt_type, enemy_vts }
+        })
+        .collect();
+    checks::credit_battle(&mut tx, c, battle_id, &pilots, now).await?;
+
+    tx.commit().await?;
+    Ok(true)
+}

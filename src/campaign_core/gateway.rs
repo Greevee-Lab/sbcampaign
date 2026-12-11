@@ -35,8 +35,8 @@ impl GatewayCore for SbCampaignCore {
         let points: Vec<i64> = r.points.iter().map(|&p| i64::from(p)).collect();
         let mut tx = self.pool().begin().await?;
         let result_id: i64 = sqlx::query_scalar(
-            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING result_id",
+            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, applied_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END) RETURNING result_id",
         )
         .bind(r.identity_id)
         .bind(r.player_id)
@@ -46,6 +46,7 @@ impl GatewayCore for SbCampaignCore {
         .bind(i16::from(r.map))
         .bind(r.faction)
         .bind(points)
+        .bind(r.applied)
         .fetch_one(&mut *tx)
         .await?;
         if r.kind == ResultKind::UserPoints {
@@ -69,7 +70,10 @@ impl GatewayCore for SbCampaignCore {
             .execute(&mut *tx)
             .await?;
         }
+        // W820 K01: the battle of the result.
+        super::battle::assign(&mut tx, result_id).await?;
         tx.commit().await?;
+        super::battle::settle_due(self.pool(), super::checks::config(), chrono::Utc::now()).await?;
         Ok(())
     }
 
