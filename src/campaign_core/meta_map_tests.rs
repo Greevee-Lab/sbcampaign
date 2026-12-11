@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! W822 (K20): table cases of the meta map rules (`meta_map.rs`).
+//! W822 (K20): table cases of the meta map rules (`meta_map.rs`, open war).
 //!
-//! The simulation cases replay `orchestra/kampagne/werkzeuge/meta_karte_sim.py`
-//! (variant "HQ fällt nur im Finale", 20 000 seasons, `random.Random(5)`) with a
-//! port of CPython's Mersenne Twister, so every season sees exactly the numbers
-//! of the tool. The expected counts were printed by the tool's own functions:
+//! - The take rule cases were printed by the tool's own `take_open`
+//!   (`orchestra/kampagne/werkzeuge/meta_karte_sim.py`) for the same owners
+//!   and placements; owners as one letter per region in the tool's ORDER.
+//! - The war cases replay the tool's `war_open(START_333, strength,
+//!   random.Random(7))`, 4000 wars each (as `python meta_karte_sim.py open`),
+//!   with a port of CPython's Mersenne Twister: every turn sees exactly the
+//!   numbers of the tool. Expected values from the tool:
 //!
 //! ```python
-//! rng = random.Random(5)
-//! for _ in range(N): o, fell = season_rank(START_333, s, rng, False, "final")
+//! rng = random.Random(7)
+//! res = [war_open(START_333, st, rng) for _ in range(4000)]
 //! ```
 
 use super::meta_map::*;
@@ -25,13 +28,11 @@ fn r(id: &str) -> usize {
     map().index(id).unwrap_or_else(|| panic!("region {id}"))
 }
 
-fn q(won: i16, possible: i16) -> Quota {
-    Quota::new(won, possible).unwrap()
-}
+/// The tool's region codes in its ORDER (= the map order).
+const TOOL: [&str; 11] = ["WEST", "CIND", "IRON", "ASHF", "NARR", "VALE", "HOCH", "NGTE", "KEST", "SALT", "OSTF"];
 
-/// Full-round quotas from sector wins (24 / 24 / 18 possible).
-fn full(h: i16, p: i16, b: i16) -> [Quota; 3] {
-    [q(h, 24), q(p, 24), q(b, 18)]
+fn tool(code: &str) -> usize {
+    TOOL.iter().position(|c| *c == code).unwrap_or_else(|| panic!("code {code}"))
 }
 
 /// One letter per region in map order (H, P, R, N), like the tool's ORDER.
@@ -39,6 +40,19 @@ fn letters(owners: &[Owner]) -> String {
     owners.iter().map(|o| match o { Some(0) => 'H', Some(1) => 'P', Some(2) => 'R', _ => 'N' }).collect()
 }
 
+fn owners(s: &str) -> Vec<Owner> {
+    s.chars().map(|c| match c { 'H' => Some(HSD), 'P' => Some(PRF), 'R' => Some(RB), _ => None }).collect()
+}
+
+fn sides(s: &str) -> Vec<usize> {
+    s.split_whitespace().map(|x| SIDES.iter().position(|y| *y == x).unwrap()).collect()
+}
+
+fn score(turn: i16, won: [i16; 3], points: [i64; 3]) -> TurnScore {
+    TurnScore::new(turn, won, points).unwrap()
+}
+
+// ---- Map data ---------------------------------------------------------------
 // ---- Map data ---------------------------------------------------------------
 
 #[test]
@@ -83,254 +97,184 @@ fn meta_map_parse_refuses_bad_maps() {
     assert!(MetaMap::parse(&bad).unwrap_err().contains("exactly one HQ"));
 }
 
-// ---- Quotas and placement ---------------------------------------------------------
+#[test]
+fn meta_map_region_order_is_the_tools_order() {
+    let ids: Vec<&str> = map().regions.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["xin-feng-tian", "jian-da", "wei-gu-pass", "com-dang", "zhong-huan-plains", "hong-shan", "er-ting-highlands",
+         "tisho-rin", "ji-feng-basin", "sha-wan-hills", "lo-gui"]
+    );
+    assert_eq!(tool("OSTF"), r("lo-gui"));
+}
+
+// ---- Quotas and placement of a turn ---------------------------------------------------
 
 #[test]
-fn meta_map_possible_sectors() {
-    assert_eq!([possible(HSD, 8), possible(PRF, 8), possible(RB, 8)], [24, 24, 18]);
-    // Live: RB has nothing possible in turns 1 and 2.
-    assert_eq!([possible(HSD, 2), possible(RB, 2)], [6, 0]);
-    assert_eq!([possible(HSD, 5), possible(RB, 5)], [15, 9]);
-    assert_eq!([possible(HSD, 0), possible(RB, 0)], [0, 0]);
-    assert_eq!(possible(RB, 99), 18);
-    assert!(Quota::new(25, 24).is_err() && Quota::new(1, 0).is_err() && Quota::new(1, 20).is_err());
-    assert_eq!(q(0, 0).units(), 0);
-    assert_eq!(q(8, 18).units(), 1120);
-    assert_eq!(q(9, 24).units(), 945);
+fn meta_map_turn_score_rb_only_from_turn_3() {
+    assert_eq!([possible_in_turn(HSD, 1), possible_in_turn(PRF, 2), possible_in_turn(RB, 2)], [3, 3, 0]);
+    assert_eq!([possible_in_turn(RB, 3), possible_in_turn(RB, 8)], [3, 3]);
+    // RB cannot win a sector in turns 1 and 2; its points do not count there.
+    assert!(TurnScore::new(2, [1, 1, 1], [0; 3]).is_err());
+    assert!(TurnScore::new(3, [4, 0, 0], [0; 3]).is_err());
+    let s = score(1, [2, 1, 0], [50, 40, 99]);
+    assert_eq!(s.points, [50, 40, 0]);
+    assert_eq!(s.quotas[RB], Quota { won: 0, possible: 0 });
+    // Before turn 3 only HSD and PRF are compared.
+    assert_eq!(rank_turn(&s, [true; 3]), [HSD, PRF]);
+    assert_eq!(rank_turn(&score(3, [0, 1, 2], [0; 3]), [true; 3]), [RB, PRF, HSD]);
 }
 
 #[test]
-fn meta_map_quota_beats_count() {
-    // Concept 11.4 rule 3: RB 8/18 = 44 % ahead of HSD 9/24 = 38 %.
-    assert_eq!(rank_quotas(&full(9, 7, 8)), [RB, HSD, PRF]);
-    assert!((q(8, 18).ratio() - 0.4444).abs() < 1e-3 && (q(9, 24).ratio() - 0.375).abs() < 1e-9);
+fn meta_map_equal_quotas_war_points_then_order_of_the_sides() {
+    // 1/1/1: the war points of the turn decide.
+    assert_eq!(rank_turn(&score(4, [1, 1, 1], [10, 30, 20]), [true; 3]), [PRF, RB, HSD]);
+    // Quota first: 2 sectors beat more points.
+    assert_eq!(rank_turn(&score(4, [2, 1, 0], [10, 300, 20]), [true; 3]), [HSD, PRF, RB]);
+    // Everything equal: the order of the sides (stable, like the tool).
+    assert_eq!(rank_turn(&score(4, [1, 1, 1], [5, 5, 5]), [true; 3]), [HSD, PRF, RB]);
+    assert_eq!(rank_turn(&score(4, [0, 1, 1], [0, 7, 7]), [true; 3]), [PRF, RB, HSD]);
 }
 
 #[test]
-fn meta_map_equal_quotas_keep_the_order_of_the_sides() {
-    // 8/24 = 6/18 exactly: HSD before RB, like the tool's stable sort.
-    assert_eq!(rank_quotas(&full(8, 2, 6)), [HSD, RB, PRF]);
-    assert_eq!(rank_quotas(&full(8, 8, 6)), [HSD, PRF, RB]);
-    assert_eq!(rank_quotas(&full(5, 9, 3)), [PRF, HSD, RB]);
-    assert_eq!(rank_quotas(&full(0, 0, 0)), [HSD, PRF, RB]);
+fn meta_map_sides_out_of_the_war_are_not_compared() {
+    let s = score(5, [0, 3, 0], [0, 90, 0]);
+    assert_eq!(rank_turn(&s, [true, false, true]), [HSD, RB]);
+    assert_eq!(rank_turn(&s, [false, true, false]), [PRF]);
+    // RB alone before turn 3: nobody is compared.
+    assert!(rank_turn(&score(1, [0, 0, 0], [0; 3]), [false, false, true]).is_empty());
 }
 
-// ---- The take rule ------------------------------------------------------------------
+// ---- The take rule (tool: take_open) ------------------------------------------------------
+
+/// (owners, placement, region the tool's `take_open` returns).
+const TAKE_CASES: &[(&str, &str, Option<&str>)] = &[
+    ("HHHRNNRRPPP", "hsd prf rb", Some("ASHF")),
+    ("HHHRNNRRPPP", "prf hsd rb", Some("NGTE")),
+    ("HHHRNNRRPPP", "rb prf hsd", Some("IRON")),
+    ("HHHRNNRRPPP", "hsd rb prf", Some("NARR")),
+    ("HHHRNNRRPPP", "prf rb hsd", Some("NARR")),
+    ("HHHRNNRRPPP", "rb hsd prf", Some("KEST")),
+    ("HHHRRRRRPPP", "prf rb hsd", Some("NARR")),
+    ("HPRRNNRRPPP", "prf rb hsd", Some("WEST")),
+    ("HPRRNNRRPPP", "rb prf hsd", Some("WEST")),
+    ("HPRRNNRRPPP", "prf hsd rb", Some("NGTE")),
+    ("HRRRNNRRPPP", "prf rb hsd", Some("NARR")),
+    ("HRRRNNRRPPP", "rb prf hsd", Some("WEST")),
+    ("HHHHHHPPPPP", "hsd prf", Some("KEST")),
+    ("HHHHHHPPPPP", "prf hsd", Some("ASHF")),
+    ("HHHHNNRRHHH", "hsd rb", Some("NGTE")),
+    ("HHHHNNHHHHH", "hsd", Some("NARR")),
+    ("HHHHHHHHHHH", "hsd", None),
+    ("PPPPPPRRPPP", "rb prf", Some("KEST")),
+    ("PPPPPPRPPPP", "prf rb", Some("HOCH")),
+    ("HHHRNNRRPPP", "", None),
+    ("HHHPHHPPPPP", "hsd prf", Some("ASHF")),
+    ("HHHHHHPHHHP", "hsd prf", Some("HOCH")),
+    ("HHHHHHHHHHP", "hsd prf", Some("OSTF")),
+    ("HHHHHHHHHHP", "prf hsd", Some("NGTE")),
+];
 
 #[test]
-fn meta_map_mockup_season() {
-    // The example data of season_meta_mockup.html (R5 live after turn 5), checked
-    // against the tool's take(): R1 PRF takes Tisho Rin from RB, R2 HSD the
-    // neutral Zhong Huan Plains (no border to PRF), R3 RB Ji Feng Basin, R4 RB
-    // Tisho Rin, R5 RB Sha Wan Hills (PRF still holds two regions: no HQ).
-    let m = map();
-    let rounds = [
-        (full(9, 12, 3), [PRF, HSD, RB], "tisho-rin", Some(RB)),
-        (full(11, 7, 6), [HSD, RB, PRF], "zhong-huan-plains", None),
-        (full(9, 7, 8), [RB, HSD, PRF], "ji-feng-basin", Some(PRF)),
-        (full(10, 5, 9), [RB, HSD, PRF], "tisho-rin", Some(PRF)),
-        ([q(7, 15), q(3, 15), q(5, 9)], [RB, HSD, PRF], "sha-wan-hills", Some(PRF)),
-    ];
-    let mut owners = m.start_owners();
-    let mut all = Vec::new();
-    for (n, (quotas, rank, region, from)) in rounds.iter().enumerate() {
-        let out = play_round(m, &owners, quotas, n == 4);
-        assert_eq!(out.rank, *rank, "round {}", n + 1);
-        let c = out.change.expect("a change");
-        assert_eq!((m.regions[c.region].id.as_str(), c.from, c.to, c.hq), (*region, *from, rank[0], false), "round {}", n + 1);
-        owners = out.owners_after;
-        all.push(*quotas);
+fn meta_map_take_open_matches_the_tool() {
+    for &(o, rank, want) in TAKE_CASES {
+        let ow = owners(o);
+        let got = take_open(map(), &ow, &sides(rank));
+        assert_eq!(got.map(|c| TOOL[c.region]), want, "{o} {rank}");
+        if let Some(c) = got {
+            assert_eq!(c.from, ow[c.region], "{o} {rank}");
+            assert_eq!(c.to, sides(rank)[0]);
+            // hq = the region is the HQ of the side that held it.
+            assert_eq!(c.hq, map().regions[c.region].hq.is_some() && map().regions[c.region].hq == c.from, "{o} {rank}");
+        }
     }
-    let s = season_standing(&owners, &all);
-    assert_eq!(s.regions, [4, 1, 5]);
-    assert_eq!((s.order[0], s.decided_by), (RB, DecidedBy::Regions));
 }
 
 #[test]
-fn meta_map_place_one_takes_from_place_three_on_the_border() {
-    let m = map();
-    let start = m.start_owners();
-    // HSD first, RB third: RB borders HSD with Com D'Ang (Wei Gu Pass). The HQ
-    // Er Ting is never a target outside the final.
-    let c = take(m, &start, [HSD, PRF, RB], false).unwrap();
-    assert_eq!((c.region, c.from, c.to), (r("com-dang"), Some(RB), HSD));
-    // PRF first, HSD third: no common border at the start -> a neutral region;
-    // Zhong Huan (one PRF neighbour each: Ji Feng and Sha Wan = 2) beats Hong Shan (1).
-    let c = take(m, &start, [PRF, RB, HSD], false).unwrap();
-    assert_eq!((c.region, c.from), (r("zhong-huan-plains"), None));
+fn meta_map_hq_falls_only_when_nothing_else_is_left() {
+    // HSD holds only its HQ, is last, PRF borders it via Jian Da: the HQ falls, HSD is out.
+    let o = owners("HPRRNNRRPPP");
+    let out = apply_rank(map(), &o, vec![PRF, RB, HSD]);
+    assert_eq!(out.change, Some(Change { region: r("xin-feng-tian"), from: Some(HSD), to: PRF, hq: true }));
+    assert_eq!(out.out, Some(HSD));
+    assert_eq!(out.war_won, None);
+    // Not last: no HQ falls.
+    let out = apply_rank(map(), &o, vec![PRF, HSD, RB]);
+    assert!(!out.change.unwrap().hq);
+    assert_eq!(out.out, None);
+    // Last, but the winner does not border the HQ: PRF takes a neutral region instead.
+    let o = owners("HRRRNNRRPPP");
+    let out = apply_rank(map(), &o, vec![PRF, RB, HSD]);
+    assert_eq!(out.change.map(|c| (c.region, c.from, c.hq)), Some((r("zhong-huan-plains"), None, false)));
+    // More than the HQ left: never the HQ, even when it borders the winner.
+    let o = owners("HHRRNNRRPPP");
+    let out = apply_rank(map(), &o, vec![RB, PRF, HSD]);
+    assert_eq!(out.change.map(|c| c.region), Some(r("jian-da")));
 }
 
 #[test]
-fn meta_map_tie_on_border_takes_the_first_in_map_order() {
-    let m = map();
-    let mut o = m.start_owners();
-    // RB first, HSD third, HSD regions next to RB: Wei Gu Pass (1 RB neighbour,
-    // Com D'Ang). Give RB Zhong Huan too: Wei Gu 2, Jian Da 1.
-    o[r("zhong-huan-plains")] = Some(RB);
-    let c = take(m, &o, [RB, PRF, HSD], false).unwrap();
-    assert_eq!(c.region, r("wei-gu-pass"));
-    // Two candidates with the same border: Jian Da and Wei Gu both border only
-    // Zhong Huan (RB); Com D'Ang neutral. Jian Da comes first in the map order.
-    o[r("com-dang")] = None;
-    assert_eq!(m.border(&o, r("wei-gu-pass"), RB), m.border(&o, r("jian-da"), RB));
-    assert_eq!(take(m, &o, [RB, PRF, HSD], false).unwrap().region, r("jian-da"));
+fn meta_map_two_sides_one_side_and_the_end_of_the_war() {
+    // RB is out: HSD against PRF only.
+    let o = owners("HHHHHHPPPPP");
+    assert_eq!(apply_rank(map(), &o, vec![HSD, PRF]).change.map(|c| c.region), Some(r("ji-feng-basin")));
+    // A captured HQ is an ordinary region for its holder.
+    let o = owners("HHHHHHPHHHP");
+    let out = apply_rank(map(), &o, vec![HSD, PRF]);
+    assert_eq!(out.change, Some(Change { region: r("er-ting-highlands"), from: Some(PRF), to: HSD, hq: false }));
+    // PRF holds only its HQ: it falls and HSD holds all 11 regions -> the war is won.
+    let o = owners("HHHHHHHHHHP");
+    let out = apply_rank(map(), &o, vec![HSD, PRF]);
+    assert_eq!(out.change.map(|c| (c.region, c.hq)), Some((r("lo-gui"), true)));
+    assert_eq!((out.out, out.war_won), (Some(PRF), Some(HSD)));
+    assert_eq!(letters(&out.owners_after), "HHHHHHHHHHH");
+    // One side left: it takes adjacent neutral regions, nothing else.
+    let o = owners("HHHHNNHHHHH");
+    let out = apply_rank(map(), &o, vec![HSD]);
+    assert_eq!(out.change.map(|c| (c.region, c.from)), Some((r("zhong-huan-plains"), None)));
+    assert_eq!(out.war_won, None);
+    let o = owners("HHHHHNHHHHH");
+    let out = apply_rank(map(), &o, vec![HSD]);
+    assert_eq!(out.war_won, Some(HSD));
+    assert_eq!(apply_rank(map(), &owners("HHHHHHHHHHH"), vec![HSD]).change, None);
+    assert_eq!(apply_rank(map(), &owners("HHHRNNRRPPP"), vec![]).change, None);
 }
 
 #[test]
-fn meta_map_no_border_no_neutral_takes_from_place_two() {
-    let m = map();
-    let mut o = m.start_owners();
-    // No neutral region left; PRF first, HSD third without a common border.
-    o[r("zhong-huan-plains")] = Some(RB);
-    o[r("hong-shan")] = Some(RB);
-    let c = take(m, &o, [PRF, RB, HSD], false).unwrap();
-    assert_eq!(c.from, Some(RB));
-    // Ji Feng borders Com D'Ang, Er Ting, Tisho Rin, Zhong Huan; Sha Wan borders
-    // Zhong Huan and Hong Shan; candidates of RB without HQ: Com D'Ang (1),
-    // Tisho Rin (2 PRF neighbours), Zhong Huan (2), Hong Shan (1) -> the first
-    // with 2 in the map order: Zhong Huan.
-    assert_eq!(c.region, r("zhong-huan-plains"));
-}
-
-#[test]
-fn meta_map_from_place_two_and_nothing_to_take() {
-    let m = map();
-    // HSD holds everything but the PRF and RB HQs. PRF first, RB last: RB has
-    // nothing but its HQ, no neutral region -> a region of HSD (place 2) on the
-    // PRF border; Tisho Rin, Ji Feng and Sha Wan border Lo Gui once each ->
-    // Tisho Rin, the first in the map order.
-    let mut o: Vec<Owner> = vec![Some(HSD); 11];
-    o[r("lo-gui")] = Some(PRF);
-    o[r("er-ting-highlands")] = Some(RB);
-    let c = take(m, &o, [PRF, HSD, RB], false).unwrap();
-    assert_eq!((c.region, c.from), (r("tisho-rin"), Some(HSD)));
-    // HSD first: RB and PRF hold only their HQs, nothing neutral -> nothing to take.
-    assert_eq!(take(m, &o, [HSD, PRF, RB], false), None);
-    assert_eq!(play_round(m, &o, &full(20, 10, 5), false).owners_after, o);
-    // The same in the final: RB last with only its HQ, HSD borders it -> it falls.
-    let c = take(m, &o, [HSD, PRF, RB], true).unwrap();
-    assert_eq!((c.region, c.hq), (r("er-ting-highlands"), true));
-
-    // PRF holds everything but the two other HQs; RB first, HSD last: HSD has
-    // only its HQ, no neutral -> PRF (place 2) on the RB border: Com D'Ang,
-    // Tisho Rin and Ji Feng border Er Ting once -> Com D'Ang.
-    let mut o: Vec<Owner> = vec![Some(PRF); 11];
-    o[r("er-ting-highlands")] = Some(RB);
-    o[r("xin-feng-tian")] = Some(HSD);
-    let c = take(m, &o, [RB, PRF, HSD], false).unwrap();
-    assert_eq!((c.region, c.from), (r("com-dang"), Some(PRF)));
-    // HSD first, RB last: PRF regions on the HSD border, Jian Da before Wei Gu Pass.
-    let c = take(m, &o, [HSD, PRF, RB], false).unwrap();
-    assert_eq!((c.region, c.from), (r("jian-da"), Some(PRF)));
-
-    // Only the HQs are held: the winner takes a neutral neighbour of its HQ.
-    let o: Vec<Owner> = m.regions.iter().map(|g| g.hq).collect();
-    let c = take(m, &o, [PRF, HSD, RB], false).unwrap();
-    assert_eq!((c.region, c.from), (r("tisho-rin"), None));
-}
-
-#[test]
-fn meta_map_a_round_without_sector_wins_changes_nothing() {
-    let m = map();
-    let start = m.start_owners();
-    let out = play_round(m, &start, &full(0, 0, 0), false);
-    assert_eq!((out.rank, out.change), ([HSD, PRF, RB], None));
+fn meta_map_a_turn_without_sector_wins_changes_nothing() {
+    let start = map().start_owners();
+    let out = play_turn(map(), &start, [true; 3], &score(4, [0, 0, 0], [12, 0, 3]));
+    assert_eq!(out.rank, [HSD, RB, PRF]);
+    assert_eq!(out.change, None);
     assert_eq!(out.owners_after, start);
-    // One won sector is enough for a change.
-    let out = play_round(m, &start, &full(0, 0, 1), false);
-    assert_eq!(out.rank[0], RB);
-    assert!(out.change.is_some());
-}
-
-// ---- HQ and final -------------------------------------------------------------------
-
-/// HSD holds only its HQ; PRF borders it via Jian Da.
-fn hsd_only_hq() -> Vec<Owner> {
-    let m = map();
-    let mut o = m.start_owners();
-    o[r("jian-da")] = Some(PRF);
-    o[r("wei-gu-pass")] = Some(RB);
-    o
+    // One sector is enough.
+    let out = play_turn(map(), &start, [true; 3], &score(4, [0, 0, 1], [0, 0, 1]));
+    assert_eq!(out.change.map(|c| (c.region, c.to)), Some((r("ji-feng-basin"), RB)));
+    // Turn 1: RB is not compared, PRF (first) takes from HSD (last); no border -> neutral.
+    let out = play_turn(map(), &start, [true; 3], &score(1, [1, 2, 0], [0; 3]));
+    assert_eq!(out.rank, [PRF, HSD]);
+    assert_eq!(out.change.map(|c| (c.region, c.from)), Some((r("zhong-huan-plains"), None)));
 }
 
 #[test]
-fn meta_map_hq_falls_only_in_the_final() {
-    let m = map();
-    let o = hsd_only_hq();
-    assert_eq!(count(&o, Some(HSD)), 1);
-    // Final, HSD last, PRF first and bordering Xin Feng Tian: the HQ falls.
-    let quotas = full(3, 12, 6);
-    let out = play_round(m, &o, &quotas, true);
-    assert_eq!(out.rank, [PRF, RB, HSD]);
-    let c = out.change.unwrap();
-    assert_eq!((c.region, c.from, c.to, c.hq), (r("xin-feng-tian"), Some(HSD), PRF, true));
-    assert_eq!(count(&out.owners_after, Some(HSD)), 0);
-    // The same round before the final: the HQ is no target. HSD has nothing
-    // else, so a neutral region: Zhong Huan (3 PRF neighbours) before Hong Shan (2).
-    let out = play_round(m, &o, &quotas, false);
-    let c = out.change.unwrap();
-    assert_eq!((c.region, c.from, c.hq), (r("zhong-huan-plains"), None, false));
+fn meta_map_turn_options_cover_every_placement() {
+    let start = map().start_owners();
+    let all = turn_options(map(), &start, &[HSD, PRF, RB]);
+    assert_eq!(all.len(), 6);
+    for (p, c) in &all {
+        assert_eq!(*c, take_open(map(), &start, p));
+    }
+    assert_eq!(turn_options(map(), &start, &[PRF, HSD]).iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), [vec![HSD, PRF], vec![PRF, HSD]]);
+    assert_eq!(turn_options(map(), &start, &[RB]).len(), 1);
+    assert!(turn_options(map(), &start, &[]).is_empty());
 }
 
 #[test]
-fn meta_map_final_hq_needs_border_and_nothing_else_left() {
-    let m = map();
-    let o = hsd_only_hq();
-    // RB first: borders Xin Feng Tian via Wei Gu Pass -> the HQ falls to RB.
-    let c = take(m, &o, [RB, PRF, HSD], true).unwrap();
-    assert_eq!((c.region, c.to, c.hq), (r("xin-feng-tian"), RB, true));
-    // Winner without a border to the HQ: no HQ, the normal rule.
-    let mut o2 = o.clone();
-    o2[r("jian-da")] = None;
-    o2[r("wei-gu-pass")] = None;
-    let mut o3 = o2.clone();
-    o3[r("jian-da")] = Some(HSD);
-    // HSD holds HQ + Jian Da: two regions, the HQ is safe even in the final.
-    let c = take(m, &o3, [PRF, RB, HSD], true).unwrap();
-    assert!(!c.hq);
-    // HSD holds only the HQ, the neighbours are neutral: PRF does not border the HQ.
-    let c = take(m, &o2, [PRF, RB, HSD], true).unwrap();
-    assert!(!c.hq && c.region != r("xin-feng-tian"));
+fn meta_map_next_turn() {
+    assert_eq!(next_turn(3, 7), (3, 8));
+    assert_eq!(next_turn(3, 8), (4, 1));
 }
 
-#[test]
-fn meta_map_season_standing_ties() {
-    let m = map();
-    let start = m.start_owners();
-    // Regions 3/3/3 (+2 neutral): the quota sum decides.
-    let rounds = [full(12, 6, 9), full(6, 12, 9)];
-    let s = season_standing(&start, &rounds);
-    assert_eq!(s.regions, [3, 3, 3]);
-    // HSD 18/24 = 0.75, PRF 0.75, RB 18/18 = 1.0.
-    assert_eq!((s.order, s.decided_by), ([RB, HSD, PRF], DecidedBy::QuotaSum));
-    assert_eq!(s.quota_sum, [1890, 1890, 2520]);
-    // Everything equal: the order of the sides.
-    let s = season_standing(&start, &[full(8, 8, 6)]);
-    assert_eq!((s.order, s.decided_by), ([HSD, PRF, RB], DecidedBy::Order));
-    // Regions first, even with a smaller quota sum.
-    let mut o = start.clone();
-    o[r("hong-shan")] = Some(PRF);
-    let s = season_standing(&o, &[full(20, 2, 18)]);
-    assert_eq!((s.order[0], s.decided_by), (PRF, DecidedBy::Regions));
-}
-
-#[test]
-fn meta_map_finale_options_cover_six_placements() {
-    let m = map();
-    let o = hsd_only_hq();
-    let opts = finale_options(m, &o, &[full(10, 12, 3)]);
-    assert_eq!(opts.len(), 6);
-    // HSD last with a bordering winner -> HQ falls in [PRF,RB,HSD] and [RB,PRF,HSD].
-    let falls: Vec<[usize; 3]> = opts.iter().filter(|(_, c, _)| c.is_some_and(|c| c.hq)).map(|(p, _, _)| *p).collect();
-    assert_eq!(falls, vec![[PRF, RB, HSD], [RB, PRF, HSD]]);
-    // PRF takes the HQ: PRF 5 regions, RB 4, HSD 0 -> PRF wins the season.
-    let (_, _, st) = &opts[2];
-    assert_eq!(opts[2].0, [PRF, HSD, RB]);
-    let (_, _, st3) = &opts[3];
-    assert_eq!((st3.regions, st3.order[0]), ([0, 5, 4], PRF));
-    assert_eq!(st.regions[HSD], 1);
-}
-
+// ---- The tool, war for war ------------------------------------------------------------------
 // ---- The tool, season for season ---------------------------------------------------
 
 /// CPython's `random.Random` (MT19937, `init_by_array`, 53-bit `random()`).
@@ -401,48 +345,69 @@ impl PyRandom {
     }
 }
 
-struct SimResult {
-    /// Season wins x 6 (the tool splits a tie on regions).
-    wins6: [u32; 3],
-    hq_fell: u32,
-    only_hq: [u32; 3],
-    first: Vec<String>,
+
+struct WarSim {
+    /// Turns until one side holds everything, per war.
+    turns: Vec<u32>,
+    wins: [u32; 3],
+    hq_falls: u32,
+    /// The tool's rolling hash over "turn,region,FT;..." + winner + "|" of every war.
+    hash: u64,
+    histories: Vec<String>,
 }
 
-/// `season_rank(START_333, strength, rng, retreat=False, hqmode="final")`, 20 000 times.
-fn simulate(strength: [f64; 3]) -> SimResult {
+/// `war_open(START_333, strength, random.Random(7))`, 4000 times.
+fn simulate_open(strength: [f64; 3]) -> WarSim {
     let m = map();
-    let mut rng = PyRandom::new(5);
-    let mut res = SimResult { wins6: [0; 3], hq_fell: 0, only_hq: [0; 3], first: Vec::new() };
-    for season in 0..20_000 {
+    let mut rng = PyRandom::new(7);
+    let mut res = WarSim { turns: Vec::new(), wins: [0; 3], hq_falls: 0, hash: 0, histories: Vec::new() };
+    let letter = |o: Owner| match o { Some(0) => 'H', Some(1) => 'P', Some(2) => 'R', _ => 'N' };
+    for _ in 0..4000 {
         let mut o = m.start_owners();
-        let mut fell = false;
-        for n in 0..ROUNDS_PER_SEASON {
-            let quotas = strength.map(|s| s * rng.uniform(0.7, 1.3));
-            let rank = rank_by(&quotas, |a, b| a.partial_cmp(b).unwrap());
-            if let Some(c) = take(m, &o, rank, n == ROUNDS_PER_SEASON - 1) {
-                o[c.region] = Some(rank[0]);
-                if c.hq {
-                    fell = true;
-                    break;
+        let mut alive = [true; 3];
+        let mut hist = String::new();
+        let mut winner = None;
+        for n in 1..=2000u32 {
+            // The tool draws one number per side still in the war, in the order of the sides.
+            let mut q = [f64::NEG_INFINITY; 3];
+            for s in 0..3 {
+                if alive[s] {
+                    q[s] = strength[s] * rng.uniform(0.7, 1.3);
                 }
             }
-        }
-        res.hq_fell += u32::from(fell);
-        let regions = [0, 1, 2].map(|s| count(&o, Some(s)));
-        let top = *regions.iter().max().unwrap();
-        let winners = regions.iter().filter(|&&c| c == top).count() as u32;
-        for s in 0..3 {
-            if regions[s] == top {
-                res.wins6[s] += 6 / winners;
+            let compared: Vec<usize> = (0..3).filter(|&s| alive[s]).collect();
+            let rank = rank_by(&compared, &q, |a, b| a.partial_cmp(b).unwrap());
+            let out = apply_rank(m, &o, rank);
+            if let Some(c) = out.change {
+                hist.push_str(&format!("{n},{},{}{};", c.region, letter(c.from), letter(Some(c.to))));
+                res.hq_falls += u32::from(c.hq);
             }
-            res.only_hq[s] += u32::from(regions[s] <= 1);
+            if let Some(s) = out.out {
+                alive[s] = false;
+            }
+            o = out.owners_after;
+            if let Some(w) = out.war_won {
+                res.turns.push(n);
+                res.wins[w] += 1;
+                winner = Some(w);
+                break;
+            }
         }
-        if season < 3 {
-            res.first.push(letters(&o) + if fell { "!" } else { "" });
+        let w = winner.expect("every war of the tool ends");
+        hist.push(letter(Some(w)));
+        hist.push('|');
+        for b in hist.bytes() {
+            res.hash = res.hash.wrapping_mul(31).wrapping_add(u64::from(b));
         }
+        res.histories.push(hist);
     }
     res
+}
+
+fn median_p90(t: &[u32]) -> (u32, u32) {
+    let mut t = t.to_vec();
+    t.sort_unstable();
+    ((t[t.len() / 2 - 1] + t[t.len() / 2]) / 2, t[9 * t.len() / 10])
 }
 
 #[test]
@@ -454,21 +419,34 @@ fn meta_map_python_random_matches_cpython() {
 }
 
 #[test]
-fn meta_map_tool_equal_strength() {
-    // Tool: "HQ fällt nur im Finale  gleich stark  Season-Sieg HSD 36% PRF 34% RB 30% | HQ fällt 7.3%".
-    let s = simulate([1.0, 1.0, 1.0]);
-    assert_eq!(s.wins6, [42_753, 41_373, 35_874]);
-    assert_eq!(s.hq_fell, 1_457);
-    assert_eq!(s.only_hq, [2_048, 2_103, 2_890]);
-    assert_eq!(s.first, ["HHRRPNRRRPP", "HHHPHHRRPPP", "HHHHHHRRPPP"]);
+fn meta_map_tool_open_war_equal_strength() {
+    // Tool: "offener Krieg, gleich stark: Turns Median 35, 90 % 77; Sieger hsd 39 %, prf 33 %, rb 29 %".
+    let s = simulate_open([1.0, 1.0, 1.0]);
+    assert_eq!(median_p90(&s.turns), (35, 77));
+    assert_eq!(s.turns.iter().sum::<u32>(), 165_614);
+    assert_eq!(s.wins, [1_543, 1_307, 1_150]);
+    // Two HQs fall in every war.
+    assert_eq!(s.hq_falls, 8_000);
+    assert_eq!(
+        s.histories[2],
+        "1,2,HR;2,1,HR;3,1,RH;4,4,NP;5,3,RP;6,1,HP;7,1,PH;8,2,RH;9,7,RP;10,6,RP;11,2,HP;12,2,PH;13,4,PH;14,3,PH;\
+         15,3,HP;16,3,PH;17,8,PH;18,6,PH;19,7,PH;20,8,HP;21,8,PH;22,9,PH;23,10,PH;24,5,NH;H|"
+    );
+    assert_eq!(s.hash, 10_448_997_886_242_648_252);
 }
 
 #[test]
-fn meta_map_tool_skewed_strength() {
-    // Tool: "HSD +12 %, RB -10 %  Season-Sieg HSD 77% PRF 20% RB 3% | HQ fällt 23.3%".
-    let s = simulate([1.12, 1.0, 0.9]);
-    assert_eq!(s.wins6, [92_597, 24_329, 3_074]);
-    assert_eq!(s.hq_fell, 4_666);
-    assert_eq!(s.only_hq, [70, 2_270, 10_769]);
-    assert_eq!(s.first, ["HHHRHNRPHPP", "HHHPHHRRPPP", "HHHHHHRRPPP"]);
+fn meta_map_tool_open_war_skewed_strength() {
+    // Tool: "offener Krieg, HSD +12 %, RB -10 %: Turns Median 15, 90 % 29; Sieger hsd 98 %".
+    let s = simulate_open([1.12, 1.0, 0.9]);
+    assert_eq!(median_p90(&s.turns), (15, 29));
+    assert_eq!(s.turns.iter().sum::<u32>(), 71_464);
+    assert_eq!(s.wins, [3_926, 73, 1]);
+    assert_eq!(s.hq_falls, 8_000);
+    assert_eq!(s.histories[1], "1,7,RP;2,3,RH;3,3,HP;4,4,NH;5,3,PH;6,6,RH;7,8,PH;8,7,PH;9,9,PH;10,10,PH;11,5,NH;H|");
+    assert_eq!(
+        s.histories[2],
+        "1,7,RP;2,8,PR;3,3,RH;4,7,PR;5,8,RH;6,9,PH;7,7,RH;8,10,PH;9,6,RH;10,4,NH;11,5,NH;H|"
+    );
+    assert_eq!(s.hash, 18_430_307_574_543_540_687);
 }

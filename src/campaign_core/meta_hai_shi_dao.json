@@ -1,7 +1,7 @@
 {
   "id": "hai-shi-dao",
   "name": "Hai Shi Dao",
-  "note": "Meta campaign map (KONZEPT_KAMPAGNE.md section 11.4). The order of the regions is the fixed tie order of the rule. Names from the Line of Contact mission briefings.",
+  "note": "Meta campaign map (KONZEPT_KAMPAGNE.md sections 11.4 and 11.5). The order of the regions is the fixed tie order of the rule. Names from the Line of Contact mission briefings.",
   "regions": [
     {"id": "xin-feng-tian", "name": "Xin Feng Tian", "hq": "hsd", "start": "hsd",
      "neighbours": ["wei-gu-pass", "jian-da"], "missions": [20, 22],

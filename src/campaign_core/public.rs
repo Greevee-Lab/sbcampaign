@@ -1700,12 +1700,12 @@ pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::e
         written,
         removed
     );
-    // W822: schema 2 (season war map) next to it; see docs/SCHEMA2.md.
+    // W822: schema 2 (war map, open war) next to it; see docs/SCHEMA2.md.
     let meta = super::meta_export::run(pool, &cfg, &mut names, snap.now).await?;
-    if meta.seasons > 0 {
+    if meta.wars > 0 {
         eprintln!(
-            "public export schema 2: {} seasons, {} round archives written, season file {} bytes",
-            meta.seasons, meta.archives_written, meta.season_bytes
+            "public export schema 2: {} wars, {} round archives written, largest war file {} bytes",
+            meta.wars, meta.archives_written, meta.war_bytes
         );
     }
     Ok(())

@@ -1,36 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Meta campaign "Feldzug um Regionen" (W822, K20): the rules, without the database.
+//! Meta campaign "Feldzug um Regionen" as an open war (W822, K20): the rules,
+//! without the database.
 //!
-//! Rules (KONZEPT_KAMPAGNE.md section 11.4, tool `meta_karte_sim.py`):
-//! - A season is a fixed map of 11 regions (Hai Shi Dao), start 3/3/3 plus 2
-//!   neutral regions. Fighting does not change: the 24 sectors of a round.
-//! - After every round the sides are placed by their **quota**: won sectors of
-//!   the possible ones (HSD/PRF 24, RB 18, because RB joins in turn 3).
-//! - **Place 1 takes one region from place 3**: a region of place 3 on the
-//!   common border; if they do not border each other, an adjacent neutral
-//!   region, otherwise one of place 2. Of the candidates the one with the most
-//!   neighbours owned by the winner, on a tie the first in the fixed map order.
-//!   Nobody chooses.
-//! - A headquarters (HQ) is never a target, except in the final (round 5):
-//!   when place 3 holds nothing but its HQ and the winner borders it, the HQ
-//!   falls.
-//! - Round 5 ends the season: most regions, then the highest sum of the
-//!   quotas, then the order of the sides (HSD, PRF, RB) like the mockup.
+//! Rules (KONZEPT_KAMPAGNE.md sections 11.4 no. 1-4 and 6, and 11.5 "Offener
+//! Krieg"; tool `meta_karte_sim.py`, functions `take_open` / `war_open`):
+//! - A war is fought on a fixed map of 11 regions (Hai Shi Dao), start 3/3/3
+//!   plus 2 neutral regions. Fighting does not change: the sectors of a turn.
+//! - After **every turn** the sides are placed by their quota of this turn:
+//!   won sectors of the possible ones (3 per turn; RB only from turn 3 of a
+//!   round, before that it is not compared at all).
+//! - **Place 1 takes one region from the last place**: a region of the last
+//!   place on the common border; if they do not border each other, an
+//!   adjacent neutral region, otherwise one of place 2. Of the candidates the
+//!   one with the most neighbours owned by the winner, on a tie the first in
+//!   the fixed map order. Nobody chooses. A side's own HQ is never a candidate.
+//! - **HQ:** it falls when its side holds nothing else, is last in the turn and
+//!   the winner borders it. The side is out of the war (on the map; its pilots
+//!   play on). With two sides left the winner takes from the loser; with one
+//!   side left it takes adjacent neutral regions.
+//! - **End of the war:** one side holds all 11 regions. The next war starts at
+//!   the next turn on the start map. Wars do not depend on campaign seasons.
 //! - Only glory: nothing here changes money, VTs or prices.
 //!
 //! Decided here where the concept is silent (see the W822 report):
-//! - Equal quotas: the order of the sides (HSD, PRF, RB); this is what the
-//!   tool and the mockup do (stable sort).
-//! - A round in which no side won a single sector changes no region (without
-//!   it an empty round would hand HSD a region of RB).
+//! - Equal quotas: more war points in the turn's sectors first, then the
+//!   order of the sides (HSD, PRF, RB). The tool never ties (its quotas are
+//!   real numbers); a turn has only 3 sectors, so ties are common, and the
+//!   order of the sides alone would favour HSD every time.
+//! - A turn in which no compared side won a single sector changes no region.
 
 use serde::Deserialize;
 use std::{cmp::Ordering, sync::OnceLock};
 
 /// Sides in the order of the game (`public::SIDES`).
 pub use super::public::SIDES;
-/// Rounds per season; the last one is the final.
-pub const ROUNDS_PER_SEASON: i16 = 5;
 /// Turns per round and sectors per turn (`public.rs`).
 pub use super::public::{RB_START_TURN, SECTORS_PER_TURN, TURNS_PER_ROUND};
 /// Common denominator of every quota: possible sectors are 3 x (1..=8), and
@@ -47,7 +50,7 @@ pub struct Region {
     pub name: String,
     /// The side whose headquarters this is.
     pub hq: Option<usize>,
-    /// Owner at the start of a season.
+    /// Owner at the start of a war.
     pub start: Owner,
     /// Indices of the neighbours (symmetric).
     pub neighbours: Vec<usize>,
@@ -55,7 +58,7 @@ pub struct Region {
     pub lore: String,
 }
 
-/// The map of a season. The order of `regions` is the fixed tie order.
+/// The map of the war. The order of `regions` is the fixed tie order.
 #[derive(Debug, Clone)]
 pub struct MetaMap {
     pub id: String,
@@ -160,7 +163,7 @@ pub fn count(owners: &[Owner], owner: Owner) -> usize {
     owners.iter().filter(|&&o| o == owner).count()
 }
 
-/// Won and possible sectors of one side in one round (or the part of it played so far).
+/// Won and possible sectors of one side (a turn: possible 0 or 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Quota {
     pub won: i16,
@@ -177,7 +180,7 @@ impl Quota {
         if ok { Ok(Self { won, possible }) } else { Err(format!("bad quota {won}/{possible}")) }
     }
 
-    /// The quota in 1/2520 (exact); 0 when nothing was possible yet.
+    /// The quota in 1/2520 (exact); 0 when nothing was possible.
     pub fn units(&self) -> i64 {
         if self.possible == 0 { 0 } else { i64::from(self.won) * QUOTA_UNITS / i64::from(self.possible) }
     }
@@ -188,50 +191,87 @@ impl Quota {
     }
 }
 
-/// Possible sectors of a side after `turns` counted turns of a round:
-/// 3 per turn, RB only from turn 3 (24 / 24 / 18 for a full round).
-pub fn possible(side: usize, turns: i16) -> i16 {
-    let turns = turns.clamp(0, TURNS_PER_ROUND);
-    let in_war = if side == 2 { (turns - (RB_START_TURN - 1)).max(0) } else { turns };
-    in_war * SECTORS_PER_TURN
+/// Whether `side` fights in turn `turn` of a round (RB from turn 3 on).
+pub fn in_war(side: usize, turn: i16) -> bool {
+    side != 2 || turn >= RB_START_TURN
 }
 
-/// Sides from first to last place; equal keys keep the order of the sides
-/// (a stable sort, like `sorted(..., reverse=True)` in the tool).
-pub fn rank_by<K>(keys: &[K; 3], cmp: impl Fn(&K, &K) -> Ordering) -> [usize; 3] {
-    let mut r = [0, 1, 2];
+/// Possible sectors of a side in turn `turn` of a round: 3, RB 0 before turn 3.
+pub fn possible_in_turn(side: usize, turn: i16) -> i16 {
+    if in_war(side, turn) { SECTORS_PER_TURN } else { 0 }
+}
+
+/// What a turn brought each side: sector wins of the possible ones, and the
+/// war points in the turn's sectors (only to break equal quotas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnScore {
+    pub quotas: [Quota; 3],
+    pub points: [i64; 3],
+}
+
+impl TurnScore {
+    /// Score of turn `turn` from sector wins and points; a side that does not
+    /// fight in this turn gets 0 of 0 and 0 points.
+    pub fn new(turn: i16, won: [i16; 3], points: [i64; 3]) -> Result<Self, String> {
+        let mut quotas = [Quota::default(); 3];
+        let mut pts = [0; 3];
+        for s in 0..3 {
+            let p = possible_in_turn(s, turn);
+            if p == 0 && won[s] != 0 {
+                return Err(format!("{} cannot win a sector in turn {turn}", SIDES[s]));
+            }
+            quotas[s] = Quota::new(won[s], p)?;
+            pts[s] = if p == 0 { 0 } else { points[s] };
+        }
+        Ok(Self { quotas, points: pts })
+    }
+}
+
+/// Sides from first to last place by `keys`; equal keys keep the order of the
+/// sides (a stable sort, like `sorted(..., reverse=True)` in the tool).
+pub fn rank_by<K>(sides: &[usize], keys: &[K; 3], cmp: impl Fn(&K, &K) -> Ordering) -> Vec<usize> {
+    let mut r = sides.to_vec();
     r.sort_by(|&a, &b| cmp(&keys[b], &keys[a]));
     r
 }
 
-/// Placement of a round by quota.
-pub fn rank_quotas(q: &[Quota; 3]) -> [usize; 3] {
-    rank_by(q, |a, b| a.units().cmp(&b.units()))
+/// Placement of a turn: the compared sides (in the war, still alive) by quota,
+/// then war points, then the order of the sides.
+pub fn rank_turn(score: &TurnScore, alive: [bool; 3]) -> Vec<usize> {
+    let sides: Vec<usize> = (0..3).filter(|&s| alive[s] && score.quotas[s].possible > 0).collect();
+    let keys = [0, 1, 2].map(|s| (score.quotas[s].units(), score.points[s]));
+    rank_by(&sides, &keys, |a, b| a.cmp(b))
 }
 
-/// The region that changes after a round.
+/// A region that changes owner after a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Change {
     pub region: usize,
     pub from: Owner,
     pub to: usize,
-    /// An HQ fell (only in the final); the season is decided.
+    /// The HQ of `from` fell: that side is out of the war.
     pub hq: bool,
 }
 
-/// The rule of section 11.4: which region place 1 gets for the placement `rank`.
-/// None when no region qualifies (the winner borders nothing it could take).
-pub fn take(map: &MetaMap, owners: &[Owner], rank: [usize; 3], final_round: bool) -> Option<Change> {
-    let [win, mid, last] = rank;
-    if final_round {
-        let hq = map.hq_of(last);
-        if owners[hq] == Some(last) && count(owners, Some(last)) <= 1 && map.border(owners, hq, win) > 0 {
-            return Some(Change { region: hq, from: Some(last), to: win, hq: true });
+/// The rule of sections 11.4 no. 4 and 11.5 (`take_open` in the tool): which
+/// region place 1 of `rank` gets. `rank` holds the compared sides, first to
+/// last; with a single side it takes neutral regions only. None when nothing
+/// qualifies.
+pub fn take_open(map: &MetaMap, owners: &[Owner], rank: &[usize]) -> Option<Change> {
+    let &win = rank.first()?;
+    let last: Owner = if rank.len() > 1 { rank.last().copied() } else { None };
+    let mid: Option<Owner> = (rank.len() == 3).then(|| Some(rank[1]));
+    if let Some(l) = last {
+        let hq = map.hq_of(l);
+        if owners[hq] == Some(l) && count(owners, Some(l)) == 1 && map.border(owners, hq, win) > 0 {
+            return Some(Change { region: hq, from: Some(l), to: win, hq: true });
         }
     }
-    for src in [Some(last), None, Some(mid)] {
+    for src in [Some(last), Some(None), mid].into_iter().flatten() {
         let best = (0..map.regions.len())
-            .filter(|&r| owners[r] == src && map.regions[r].hq.is_none() && map.border(owners, r, win) > 0)
+            .filter(|&r| owners[r] == src && map.border(owners, r, win) > 0)
+            // A side's own HQ only falls by the rule above.
+            .filter(|&r| src.is_none() || map.regions[r].hq != src)
             // Most neighbours of the winner; on a tie the first in the map order.
             .max_by(|&a, &b| map.border(owners, a, win).cmp(&map.border(owners, b, win)).then(b.cmp(&a)));
         if let Some(region) = best {
@@ -241,92 +281,82 @@ pub fn take(map: &MetaMap, owners: &[Owner], rank: [usize; 3], final_round: bool
     None
 }
 
-/// Result of one round on the meta map.
+/// Result of one turn on the map.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoundOutcome {
-    pub rank: [usize; 3],
+pub struct TurnOutcome {
+    /// Compared sides, first to last.
+    pub rank: Vec<usize>,
     pub change: Option<Change>,
     pub owners_after: Vec<Owner>,
+    /// The side that is out of the war after this turn (its HQ fell).
+    pub out: Option<usize>,
+    /// The side that holds every region after this turn: the war is over.
+    pub war_won: Option<usize>,
 }
 
-/// Play one round: placement by quota, then the rule. A round without any won
-/// sector changes nothing.
-pub fn play_round(map: &MetaMap, owners: &[Owner], quotas: &[Quota; 3], final_round: bool) -> RoundOutcome {
-    let rank = rank_quotas(quotas);
-    let change = if quotas.iter().all(|q| q.won == 0) { None } else { take(map, owners, rank, final_round) };
+/// Apply the placement `rank` (no check of quotas; the tool's loop).
+pub fn apply_rank(map: &MetaMap, owners: &[Owner], rank: Vec<usize>) -> TurnOutcome {
+    let change = take_open(map, owners, &rank);
+    outcome(map, owners, rank, change)
+}
+
+fn outcome(map: &MetaMap, owners: &[Owner], rank: Vec<usize>, change: Option<Change>) -> TurnOutcome {
     let mut owners_after = owners.to_vec();
     if let Some(c) = change {
         owners_after[c.region] = Some(c.to);
     }
-    RoundOutcome { rank, change, owners_after }
+    let out = change.filter(|c| c.hq).and_then(|c| c.from);
+    let war_won = change.map(|c| c.to).filter(|&w| count(&owners_after, Some(w)) == map.regions.len());
+    TurnOutcome { rank, change, owners_after, out, war_won }
 }
 
-/// What decided the season.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecidedBy {
-    Regions,
-    QuotaSum,
-    /// Regions and quota sums equal: the order of the sides.
-    Order,
+/// Play one turn: placement of the compared sides, then the rule. A turn in
+/// which no compared side won a sector changes nothing.
+pub fn play_turn(map: &MetaMap, owners: &[Owner], alive: [bool; 3], score: &TurnScore) -> TurnOutcome {
+    let rank = rank_turn(score, alive);
+    let any_win = rank.iter().any(|&s| score.quotas[s].won > 0);
+    let change = if any_win { take_open(map, owners, &rank) } else { None };
+    outcome(map, owners, rank, change)
 }
 
-impl DecidedBy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DecidedBy::Regions => "regions",
-            DecidedBy::QuotaSum => "quota_sum",
-            DecidedBy::Order => "order",
-        }
-    }
-}
+/// The orders of the placement, as indices into the sorted compared sides.
+const PLACEMENTS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 
-/// Standing of the season: regions, sum of the quotas (in 1/2520), places.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeasonStanding {
-    pub regions: [usize; 3],
-    pub quota_sum: [i64; 3],
-    /// Sides from first to last.
-    pub order: [usize; 3],
-    pub decided_by: DecidedBy,
-}
-
-/// Season standing after the rounds `quotas` (all rounds of the season so
-/// far, the running one included) with the owners `owners`.
-pub fn season_standing(owners: &[Owner], quotas: &[[Quota; 3]]) -> SeasonStanding {
-    let regions = [0, 1, 2].map(|s| count(owners, Some(s)));
-    let quota_sum = [0, 1, 2].map(|s| quotas.iter().map(|q| q[s].units()).sum::<i64>());
-    let keys = [0, 1, 2].map(|s| (regions[s], quota_sum[s]));
-    let order = rank_by(&keys, |a, b| a.cmp(b));
-    let (a, b) = (keys[order[0]], keys[order[1]]);
-    let decided_by = if a.0 != b.0 {
-        DecidedBy::Regions
-    } else if a.1 != b.1 {
-        DecidedBy::QuotaSum
-    } else {
-        DecidedBy::Order
+/// Every placement of the compared sides `sides` with what it would do (for
+/// the live state: "who can take what in this turn").
+pub fn turn_options(map: &MetaMap, owners: &[Owner], sides: &[usize]) -> Vec<(Vec<usize>, Option<Change>)> {
+    let mut s = sides.to_vec();
+    s.sort_unstable();
+    let orders: Vec<Vec<usize>> = match s.len() {
+        0 => Vec::new(),
+        1 => vec![s.clone()],
+        2 => vec![vec![s[0], s[1]], vec![s[1], s[0]]],
+        _ => PLACEMENTS.iter().map(|p| p.iter().map(|&i| s[i]).collect()).collect(),
     };
-    SeasonStanding { regions, quota_sum, order, decided_by }
-}
-
-/// The six possible placements in the order of the mockup.
-pub const PLACEMENTS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-
-/// For the final: what each of the six placements would do (change, season
-/// winner). `quotas` are the season's quotas including the running final.
-pub fn finale_options(
-    map: &MetaMap,
-    owners: &[Owner],
-    quotas: &[[Quota; 3]],
-) -> Vec<([usize; 3], Option<Change>, SeasonStanding)> {
-    PLACEMENTS
-        .iter()
-        .map(|&p| {
-            let change = take(map, owners, p, true);
-            let mut after = owners.to_vec();
-            if let Some(c) = change {
-                after[c.region] = Some(c.to);
-            }
-            (p, change, season_standing(&after, quotas))
+    orders
+        .into_iter()
+        .map(|p| {
+            let c = take_open(map, owners, &p);
+            (p, c)
         })
         .collect()
+}
+
+/// Sides still in the war after the HQ falls `outs`.
+pub fn alive_after(outs: impl IntoIterator<Item = usize>) -> [bool; 3] {
+    let mut a = [true; 3];
+    for s in outs {
+        a[s] = false;
+    }
+    a
+}
+
+/// Round and turn after (round, turn).
+pub fn next_turn(round: i16, turn: i16) -> (i16, i16) {
+    if turn < TURNS_PER_ROUND { (round, turn + 1) } else { (round + 1, 1) }
+}
+
+/// Regions per side.
+pub fn regions_per_side(owners: &[Owner]) -> [usize; 3] {
+    [0, 1, 2].map(|s| count(owners, Some(s)))
 }

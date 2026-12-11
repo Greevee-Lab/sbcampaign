@@ -5,35 +5,346 @@
   },
   "chronicle": [
     {
+      "change": {
+        "from": "prf",
+        "hq": false,
+        "region": "ji-feng-basin",
+        "to": "rb"
+      },
       "event": "region_taken",
-      "from": "rb",
-      "region": "tisho-rin",
-      "round": 1,
-      "side": "prf"
-    },
-    {
-      "event": "neutral_taken",
-      "region": "zhong-huan-plains",
+      "placement": [
+        "rb",
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
       "round": 2,
-      "side": "hsd"
+      "turn": 8,
+      "week": 1,
+      "won": [
+        1,
+        0,
+        2
+      ]
     },
     {
-      "event": "region_taken",
-      "from": "prf",
-      "region": "ji-feng-basin",
+      "change": {
+        "from": null,
+        "hq": false,
+        "region": "zhong-huan-plains",
+        "to": "prf"
+      },
+      "event": "neutral_taken",
+      "placement": [
+        "prf",
+        "hsd"
+      ],
+      "possible": [
+        3,
+        3,
+        0
+      ],
       "round": 3,
-      "side": "rb"
+      "turn": 1,
+      "week": 2,
+      "won": [
+        1,
+        2,
+        0
+      ]
     },
     {
+      "change": {
+        "from": "hsd",
+        "hq": false,
+        "region": "jian-da",
+        "to": "prf"
+      },
       "event": "region_taken",
-      "from": "prf",
-      "region": "tisho-rin",
+      "placement": [
+        "prf",
+        "hsd"
+      ],
+      "possible": [
+        3,
+        3,
+        0
+      ],
+      "round": 3,
+      "turn": 2,
+      "week": 3,
+      "won": [
+        0,
+        3,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "rb",
+        "hq": false,
+        "region": "ji-feng-basin",
+        "to": "prf"
+      },
+      "event": "region_taken",
+      "placement": [
+        "prf",
+        "hsd",
+        "rb"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 3,
+      "turn": 3,
+      "week": 4,
+      "won": [
+        1,
+        2,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "rb",
+        "hq": false,
+        "region": "com-dang",
+        "to": "hsd"
+      },
+      "event": "region_taken",
+      "placement": [
+        "hsd",
+        "prf",
+        "rb"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 3,
+      "turn": 4,
+      "week": 5,
+      "won": [
+        2,
+        1,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "rb",
+        "hq": false,
+        "region": "tisho-rin",
+        "to": "prf"
+      },
+      "event": "region_taken",
+      "placement": [
+        "prf",
+        "hsd",
+        "rb"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 3,
+      "turn": 5,
+      "week": 6,
+      "won": [
+        1,
+        2,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "rb",
+        "hq": true,
+        "region": "er-ting-highlands",
+        "to": "hsd"
+      },
+      "event": "hq_fallen",
+      "placement": [
+        "hsd",
+        "prf",
+        "rb"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 3,
+      "turn": 6,
+      "week": 7,
+      "won": [
+        2,
+        1,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "prf",
+        "hq": false,
+        "region": "jian-da",
+        "to": "hsd"
+      },
+      "event": "region_taken",
+      "placement": [
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 3,
+      "turn": 7,
+      "week": 8,
+      "won": [
+        2,
+        0,
+        1
+      ]
+    },
+    {
+      "change": {
+        "from": "prf",
+        "hq": false,
+        "region": "zhong-huan-plains",
+        "to": "hsd"
+      },
+      "event": "region_taken",
+      "placement": [
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 3,
+      "turn": 8,
+      "week": 9,
+      "won": [
+        2,
+        1,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "prf",
+        "hq": false,
+        "region": "ji-feng-basin",
+        "to": "hsd"
+      },
+      "event": "region_taken",
+      "placement": [
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        0
+      ],
       "round": 4,
-      "side": "rb"
+      "turn": 1,
+      "week": 10,
+      "won": [
+        3,
+        0,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "prf",
+        "hq": false,
+        "region": "tisho-rin",
+        "to": "hsd"
+      },
+      "event": "region_taken",
+      "placement": [
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        0
+      ],
+      "round": 4,
+      "turn": 2,
+      "week": 11,
+      "won": [
+        2,
+        1,
+        0
+      ]
+    },
+    {
+      "change": {
+        "from": "prf",
+        "hq": false,
+        "region": "sha-wan-hills",
+        "to": "hsd"
+      },
+      "event": "region_taken",
+      "placement": [
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 4,
+      "turn": 3,
+      "week": 12,
+      "won": [
+        1,
+        0,
+        1
+      ]
+    },
+    {
+      "change": null,
+      "event": "no_change",
+      "placement": [
+        "hsd",
+        "prf"
+      ],
+      "possible": [
+        3,
+        3,
+        3
+      ],
+      "round": 4,
+      "turn": 4,
+      "week": 13,
+      "won": [
+        0,
+        0,
+        2
+      ]
     }
   ],
-  "generated_at": "2027-09-20T06:05:00Z",
-  "kind": "season",
+  "generated_at": "2027-07-23T06:00:00Z",
+  "kind": "war",
   "leaderboards": {
     "hsd": [
       {
@@ -165,168 +476,77 @@
     ]
   },
   "live": {
-    "after_turn": 5,
-    "campaign_round": 25,
     "change": {
       "from": "prf",
-      "hq": false,
-      "region": "sha-wan-hills",
-      "to": "rb"
+      "hq": true,
+      "region": "lo-gui",
+      "to": "hsd"
     },
-    "final": true,
+    "ends_at": "2027-07-26T06:00:00Z",
     "options": [
       {
         "change": {
-          "from": "rb",
-          "hq": false,
-          "region": "com-dang",
-          "to": "hsd"
-        },
-        "placement": [
-          "hsd",
-          "prf",
-          "rb"
-        ],
-        "regions": {
-          "hsd": 5,
-          "prf": 2,
-          "rb": 3
-        },
-        "winner": "hsd"
-      },
-      {
-        "change": {
           "from": "prf",
-          "hq": false,
-          "region": "sha-wan-hills",
+          "hq": true,
+          "region": "lo-gui",
           "to": "hsd"
         },
         "placement": [
           "hsd",
-          "rb",
           "prf"
         ],
-        "regions": {
-          "hsd": 5,
-          "prf": 1,
-          "rb": 4
-        },
-        "winner": "hsd"
-      },
-      {
-        "change": {
-          "from": "rb",
-          "hq": false,
-          "region": "ji-feng-basin",
-          "to": "prf"
-        },
-        "placement": [
-          "prf",
-          "hsd",
-          "rb"
-        ],
-        "regions": {
-          "hsd": 4,
-          "prf": 3,
-          "rb": 3
-        },
-        "winner": "hsd"
+        "war_won": null
       },
       {
         "change": {
           "from": "hsd",
           "hq": false,
-          "region": "zhong-huan-plains",
+          "region": "tisho-rin",
           "to": "prf"
         },
         "placement": [
           "prf",
-          "rb",
           "hsd"
         ],
-        "regions": {
-          "hsd": 3,
-          "prf": 3,
-          "rb": 4
-        },
-        "winner": "rb"
-      },
-      {
-        "change": {
-          "from": "prf",
-          "hq": false,
-          "region": "sha-wan-hills",
-          "to": "rb"
-        },
-        "placement": [
-          "rb",
-          "hsd",
-          "prf"
-        ],
-        "regions": {
-          "hsd": 4,
-          "prf": 1,
-          "rb": 5
-        },
-        "winner": "rb"
-      },
-      {
-        "change": {
-          "from": "hsd",
-          "hq": false,
-          "region": "zhong-huan-plains",
-          "to": "rb"
-        },
-        "placement": [
-          "rb",
-          "prf",
-          "hsd"
-        ],
-        "regions": {
-          "hsd": 3,
-          "prf": 2,
-          "rb": 5
-        },
-        "winner": "rb"
+        "war_won": null
       }
     ],
     "owners": {
-      "com-dang": "rb",
-      "er-ting-highlands": "rb",
+      "com-dang": "hsd",
+      "er-ting-highlands": "hsd",
       "hong-shan": null,
-      "ji-feng-basin": "rb",
+      "ji-feng-basin": "hsd",
       "jian-da": "hsd",
-      "lo-gui": "prf",
-      "sha-wan-hills": "rb",
-      "tisho-rin": "rb",
+      "lo-gui": "hsd",
+      "sha-wan-hills": "hsd",
+      "tisho-rin": "hsd",
       "wei-gu-pass": "hsd",
       "xin-feng-tian": "hsd",
       "zhong-huan-plains": "hsd"
     },
     "placement": [
-      "rb",
       "hsd",
       "prf"
     ],
-    "quotas": {
-      "hsd": {
-        "possible": 15,
-        "ratio": 0.4667,
-        "won": 7
-      },
-      "prf": {
-        "possible": 15,
-        "ratio": 0.2,
-        "won": 3
-      },
-      "rb": {
-        "possible": 9,
-        "ratio": 0.5556,
-        "won": 5
-      }
-    },
-    "round": 5,
-    "turn": 6
+    "points": [
+      158,
+      0,
+      74
+    ],
+    "possible": [
+      3,
+      3,
+      3
+    ],
+    "round": 4,
+    "turn": 5,
+    "war_won": null,
+    "week": 14,
+    "won": [
+      1,
+      0,
+      0
+    ]
   },
   "map": {
     "id": "hai-shi-dao",
@@ -514,262 +734,77 @@
       }
     ]
   },
+  "order": [
+    "hsd",
+    "prf",
+    "rb"
+  ],
   "owners": {
-    "com-dang": "rb",
-    "er-ting-highlands": "rb",
+    "com-dang": "hsd",
+    "er-ting-highlands": "hsd",
     "hong-shan": null,
-    "ji-feng-basin": "rb",
+    "ji-feng-basin": "hsd",
     "jian-da": "hsd",
     "lo-gui": "prf",
-    "sha-wan-hills": "prf",
-    "tisho-rin": "rb",
+    "sha-wan-hills": "hsd",
+    "tisho-rin": "hsd",
     "wei-gu-pass": "hsd",
     "xin-feng-tian": "hsd",
     "zhong-huan-plains": "hsd"
   },
-  "result": null,
   "rounds": [
     {
-      "archive": "round-1.json",
-      "campaign_round": 21,
-      "change": {
-        "from": "rb",
-        "hq": false,
-        "region": "tisho-rin",
-        "to": "prf"
-      },
-      "decided_at": "2027-03-01T06:00:00Z",
-      "owners": {
-        "com-dang": "rb",
-        "er-ting-highlands": "rb",
-        "hong-shan": null,
-        "ji-feng-basin": "prf",
-        "jian-da": "hsd",
-        "lo-gui": "prf",
-        "sha-wan-hills": "prf",
-        "tisho-rin": "prf",
-        "wei-gu-pass": "hsd",
-        "xin-feng-tian": "hsd",
-        "zhong-huan-plains": null
-      },
-      "placement": [
-        "prf",
-        "hsd",
-        "rb"
-      ],
-      "quotas": {
-        "hsd": {
-          "possible": 24,
-          "ratio": 0.375,
-          "won": 9
-        },
-        "prf": {
-          "possible": 24,
-          "ratio": 0.5,
-          "won": 12
-        },
-        "rb": {
-          "possible": 18,
-          "ratio": 0.1667,
-          "won": 3
-        }
-      },
-      "round": 1
+      "archive": "rounds/season-1-round-2.json",
+      "first_week": 1,
+      "last_week": 1,
+      "round": 2,
+      "season": 1
     },
     {
-      "archive": "round-2.json",
-      "campaign_round": 22,
-      "change": {
-        "from": null,
-        "hq": false,
-        "region": "zhong-huan-plains",
-        "to": "hsd"
-      },
-      "decided_at": "2027-04-26T06:00:00Z",
-      "owners": {
-        "com-dang": "rb",
-        "er-ting-highlands": "rb",
-        "hong-shan": null,
-        "ji-feng-basin": "prf",
-        "jian-da": "hsd",
-        "lo-gui": "prf",
-        "sha-wan-hills": "prf",
-        "tisho-rin": "prf",
-        "wei-gu-pass": "hsd",
-        "xin-feng-tian": "hsd",
-        "zhong-huan-plains": "hsd"
-      },
-      "placement": [
-        "hsd",
-        "rb",
-        "prf"
-      ],
-      "quotas": {
-        "hsd": {
-          "possible": 24,
-          "ratio": 0.4583,
-          "won": 11
-        },
-        "prf": {
-          "possible": 24,
-          "ratio": 0.2917,
-          "won": 7
-        },
-        "rb": {
-          "possible": 18,
-          "ratio": 0.3333,
-          "won": 6
-        }
-      },
-      "round": 2
+      "archive": "rounds/season-1-round-3.json",
+      "first_week": 2,
+      "last_week": 9,
+      "round": 3,
+      "season": 1
     },
     {
-      "archive": "round-3.json",
-      "campaign_round": 23,
-      "change": {
-        "from": "prf",
-        "hq": false,
-        "region": "ji-feng-basin",
-        "to": "rb"
-      },
-      "decided_at": "2027-06-21T06:00:00Z",
-      "owners": {
-        "com-dang": "rb",
-        "er-ting-highlands": "rb",
-        "hong-shan": null,
-        "ji-feng-basin": "rb",
-        "jian-da": "hsd",
-        "lo-gui": "prf",
-        "sha-wan-hills": "prf",
-        "tisho-rin": "prf",
-        "wei-gu-pass": "hsd",
-        "xin-feng-tian": "hsd",
-        "zhong-huan-plains": "hsd"
-      },
-      "placement": [
-        "rb",
-        "hsd",
-        "prf"
-      ],
-      "quotas": {
-        "hsd": {
-          "possible": 24,
-          "ratio": 0.375,
-          "won": 9
-        },
-        "prf": {
-          "possible": 24,
-          "ratio": 0.2917,
-          "won": 7
-        },
-        "rb": {
-          "possible": 18,
-          "ratio": 0.4444,
-          "won": 8
-        }
-      },
-      "round": 3
-    },
-    {
-      "archive": "round-4.json",
-      "campaign_round": 24,
-      "change": {
-        "from": "prf",
-        "hq": false,
-        "region": "tisho-rin",
-        "to": "rb"
-      },
-      "decided_at": "2027-08-16T06:00:00Z",
-      "owners": {
-        "com-dang": "rb",
-        "er-ting-highlands": "rb",
-        "hong-shan": null,
-        "ji-feng-basin": "rb",
-        "jian-da": "hsd",
-        "lo-gui": "prf",
-        "sha-wan-hills": "prf",
-        "tisho-rin": "rb",
-        "wei-gu-pass": "hsd",
-        "xin-feng-tian": "hsd",
-        "zhong-huan-plains": "hsd"
-      },
-      "placement": [
-        "rb",
-        "hsd",
-        "prf"
-      ],
-      "quotas": {
-        "hsd": {
-          "possible": 24,
-          "ratio": 0.4167,
-          "won": 10
-        },
-        "prf": {
-          "possible": 24,
-          "ratio": 0.2083,
-          "won": 5
-        },
-        "rb": {
-          "possible": 18,
-          "ratio": 0.5,
-          "won": 9
-        }
-      },
-      "round": 4
+      "archive": "rounds/season-1-round-4.json",
+      "first_week": 10,
+      "last_week": 13,
+      "round": 4,
+      "season": 1
     }
   ],
   "schema": 2,
-  "season": {
-    "current_round": 5,
-    "ended_at": null,
-    "first_campaign_round": 21,
-    "number": 1,
-    "rounds": 5,
-    "started_at": "2027-01-04T06:00:00Z",
-    "status": "running"
-  },
   "sides": [
     {
+      "hq": true,
       "id": "hsd",
-      "name": "HSD"
+      "in_war": true,
+      "name": "HSD",
+      "out_week": null,
+      "regions": 9,
+      "turn_wins": 7
     },
     {
+      "hq": true,
       "id": "prf",
-      "name": "PRF"
+      "in_war": true,
+      "name": "PRF",
+      "out_week": null,
+      "regions": 1,
+      "turn_wins": 4
     },
     {
+      "hq": false,
       "id": "rb",
-      "name": "RB"
+      "in_war": false,
+      "name": "RB",
+      "out_week": 7,
+      "regions": 0,
+      "turn_wins": 1
     }
   ],
-  "standing": {
-    "decided_by": "regions",
-    "order": [
-      "rb",
-      "hsd",
-      "prf"
-    ],
-    "sides": {
-      "hsd": {
-        "hq": true,
-        "quota_sum": 2.0917,
-        "regions": 4,
-        "round_wins": 1
-      },
-      "prf": {
-        "hq": true,
-        "quota_sum": 1.4917,
-        "regions": 1,
-        "round_wins": 1
-      },
-      "rb": {
-        "hq": true,
-        "quota_sum": 2.0,
-        "regions": 5,
-        "round_wins": 2
-      }
-    }
-  },
   "totals": {
     "battles": 1284,
     "pilots": 6
@@ -783,10 +818,6 @@
       {
         "battles": 96,
         "vt": "Scare Face"
-      },
-      {
-        "battles": 2,
-        "vt": "Juggernaut"
       }
     ],
     "prf": [
@@ -809,5 +840,23 @@
         "vt": "Decider"
       }
     ]
+  },
+  "war": {
+    "current": {
+      "round": 4,
+      "turn": 5,
+      "week": 14
+    },
+    "ended_at": null,
+    "first": {
+      "round": 2,
+      "season": 1,
+      "turn": 8
+    },
+    "number": 2,
+    "started_at": "2027-04-19T06:00:00Z",
+    "status": "running",
+    "weeks": 13,
+    "winner": null
   }
 }
