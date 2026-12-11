@@ -65,6 +65,8 @@ pub struct CampaignConfig {
     pub turn_minutes: Option<u32>,
     /// Fork: changing sides at any time (campaign_core::faction_swap).
     pub faction_swap: campaign_core::faction_swap::FactionSwap,
+    /// Fork: Steelbound campaign rules (campaign_core::takt, campaign_core::economy).
+    pub steelbound_rules: campaign_core::economy::SteelboundRules,
 
     motd_en: String,
     motd_ja: String,
@@ -129,6 +131,7 @@ impl CampaignConfig {
                 .unwrap_or(7),
             turn_minutes: campaign_core::turn::parse_turn_minutes(campaign_config),
             faction_swap: campaign_core::faction_swap::parse(campaign_config),
+            steelbound_rules: campaign_core::economy::parse_rules(campaign_config),
 
             motd_en: campaign_config
                 .get("motd_en")

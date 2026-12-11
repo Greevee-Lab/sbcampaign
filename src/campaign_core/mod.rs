@@ -8,11 +8,13 @@
 
 #![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
+pub mod economy;
 pub mod faction_swap;
 pub mod gateway;
 pub mod identity;
 pub mod profile;
 pub mod public;
+pub mod takt;
 pub mod turn;
 
 #[cfg(test)]
@@ -33,6 +35,10 @@ mod faction_swap_tests;
 mod public_tests;
 #[cfg(test)]
 mod award_tests;
+#[cfg(test)]
+mod takt_tests;
+#[cfg(test)]
+mod economy_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},

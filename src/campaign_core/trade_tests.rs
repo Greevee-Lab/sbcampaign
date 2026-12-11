@@ -67,7 +67,10 @@ async fn trade_swaps_owned_vts_and_refuses_theft() {
     let mut c = pilot(&core, 16, "TradeThief", Faction::Prf).await;
 
     core.add_vts(&mut a, vec![0]).await.unwrap(); // Vitzh
-    let prf_type: i16 = sqlx::query_scalar("SELECT \"type\" FROM shop WHERE faction = 'prf' ORDER BY \"type\" LIMIT 1")
+    // A VT without a stock limit: a limited one would race with the stock
+    // check of shop_tests::db_new_pilot_can_buy_a_starting_vt.
+    let prf_type: i16 =
+        sqlx::query_scalar("SELECT \"type\" FROM shop WHERE faction = 'prf' AND vtlimit IS NULL ORDER BY \"type\" LIMIT 1")
         .fetch_one(&pool)
         .await
         .unwrap();
