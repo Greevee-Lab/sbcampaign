@@ -17,9 +17,11 @@ pub(super) static W821_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 
 /// Take the tables a change or a purchase writes in bulk before touching any
 /// row, so a parallel test of another module waits for this transaction
-/// instead of locking rows in another order (deadlock).
+/// instead of locking rows in another order (deadlock). `accounts` first:
+/// the award claim (upstream `award_claim`) locks an accounts row and then
+/// shop rows, so the other order deadlocked with it now and then (W830).
 pub(super) async fn isolate(c: &mut PgConnection) {
-    sqlx::query("LOCK TABLE shop, accounts IN EXCLUSIVE MODE").execute(c).await.unwrap();
+    sqlx::query("LOCK TABLE accounts, shop IN EXCLUSIVE MODE").execute(c).await.unwrap();
 }
 
 pub(super) fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
@@ -91,11 +93,11 @@ fn short_test_turns_still_work() {
 #[test]
 fn steps_of_a_change() {
     let names = |turn| steps(turn).into_iter().map(Step::name).collect::<Vec<_>>();
-    assert_eq!(names(1), ["restock", "turn_awards", "underdog", "next_turn"]);
+    assert_eq!(names(1), ["restock", "turn_awards", "underdog", "supply", "next_turn"]);
     // Turns 3 and 5 start with a new choice of side (upstream).
-    assert_eq!(names(2), ["restock", "turn_awards", "underdog", "faction_reset", "next_turn"]);
-    assert_eq!(names(4), ["restock", "turn_awards", "underdog", "faction_reset", "next_turn"]);
-    assert_eq!(names(5), ["restock", "turn_awards", "underdog", "next_turn"]);
+    assert_eq!(names(2), ["restock", "turn_awards", "underdog", "supply", "faction_reset", "next_turn"]);
+    assert_eq!(names(4), ["restock", "turn_awards", "underdog", "supply", "faction_reset", "next_turn"]);
+    assert_eq!(names(5), ["restock", "turn_awards", "underdog", "supply", "next_turn"]);
     // Round end: awards, then carry-over, hall of fame, meta map, new turn.
     assert_eq!(
         names(8),
@@ -103,6 +105,7 @@ fn steps_of_a_change() {
             "restock",
             "turn_awards",
             "underdog",
+            "supply",
             "carryover",
             "hall_of_fame",
             "round_awards",
@@ -225,7 +228,7 @@ async fn db_turn_change_on_monday_and_only_once() {
         ChangeOutcome::Changed {
             from: (9101, 1),
             to: (9101, 2),
-            ran: vec!["restock", "turn_awards", "underdog", "next_turn"]
+            ran: vec!["restock", "turn_awards", "underdog", "supply", "next_turn"]
         }
     );
     assert_eq!(period_of(c, 9101, 2).await, Some(utc(2027, 1, 25, 6, 0)));
@@ -233,7 +236,7 @@ async fn db_turn_change_on_monday_and_only_once() {
     let r = run_change(c, &hooks, None, end + Duration::minutes(5)).await.unwrap();
     assert!(matches!(r, ChangeOutcome::NotDue { round: 9101, turn: 2, .. }), "{r:?}");
     assert_eq!(hooks.turn_awards.load(Ordering::SeqCst), 1);
-    assert_eq!(journal(c, 9101, 1).await.len(), 4);
+    assert_eq!(journal(c, 9101, 1).await.len(), 5);
     // Same season, still one running round.
     assert_eq!(current_season_round(c).await.unwrap(), Some((season, 9101, 1)));
 
@@ -260,7 +263,7 @@ async fn db_restart_in_the_middle_of_a_round_change() {
     assert!(err.to_string().contains("test: meta_map fails"), "{err}");
     assert_eq!(
         journal(c, 9111, 8).await,
-        ["carryover", "hall_of_fame", "restock", "round_awards", "turn_awards", "underdog"]
+        ["carryover", "hall_of_fame", "restock", "round_awards", "supply", "turn_awards", "underdog"]
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>()

@@ -34,3 +34,5 @@ once        fork/k06_economy.sql
 once        fork/k15_rating.sql
 once        fork/k16_battle_plan.sql
 once        fork/w829_battle_elo.sql
+once        fork/k08_supply.sql
+once        fork/k10_hangar.sql

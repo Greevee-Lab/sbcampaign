@@ -16,10 +16,12 @@ pub mod checks;
 pub mod economy;
 pub mod faction_swap;
 pub mod gateway;
+pub mod hangar;
 pub mod identity;
 pub mod profile;
 pub mod public;
 pub mod rating;
+pub mod supply;
 pub mod takt;
 pub mod turn;
 
@@ -55,6 +57,10 @@ mod rating_tests;
 mod bot_plan_tests;
 #[cfg(test)]
 mod integration_tests;
+#[cfg(test)]
+mod supply_tests;
+#[cfg(test)]
+mod hangar_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},

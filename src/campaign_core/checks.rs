@@ -224,7 +224,8 @@ pub fn refusal_code(r: economy::Refusal) -> &'static str {
         economy::Refusal::Prize => "round_prize",
         economy::Refusal::NotReleased => "not_released",
         economy::Refusal::Limit => "limit",
-        economy::Refusal::NoStock => "no_stock",
+        economy::Refusal::NoVoucher => "no_voucher",
+        economy::Refusal::Hangar => "hangar",
     }
 }
 

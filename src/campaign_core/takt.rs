@@ -24,6 +24,7 @@
 //! | step | hook | who builds it |
 //! |---|---|---|
 //! | `turn_awards` | [`TaktHooks::turn_awards`] | upstream `give_turn_award`; K11 (#206) |
+//! | `supply` | [`super::supply::turn_change`] | K08/K09: claims of the turn, convoys of the next |
 //! | `carryover` (round end) | [`TaktHooks::carryover`] | K12 |
 //! | `hall_of_fame` (round end) | [`TaktHooks::hall_of_fame`] | K11/K12, web |
 //! | `round_awards` (round end) | [`TaktHooks::round_awards`] | upstream `give_round_award`; K11 |
@@ -100,6 +101,8 @@ pub enum Step {
     TurnAwards,
     /// Underdog factors of the next turn from the ending turn (K13).
     Underdog,
+    /// Claims of the ending turn, convoy schedule of the next turn (K08/K09).
+    Supply,
     /// Round end, hook: carry-over into the next round (K12).
     Carryover,
     /// Round end, hook: hall of fame (K11/K12).
@@ -122,6 +125,7 @@ impl Step {
             Step::Restock => "restock",
             Step::TurnAwards => "turn_awards",
             Step::Underdog => "underdog",
+            Step::Supply => "supply",
             Step::Carryover => "carryover",
             Step::HallOfFame => "hall_of_fame",
             Step::RoundAwards => "round_awards",
@@ -141,7 +145,7 @@ pub fn next_turn(round: i16, turn: i16) -> (i16, i16) {
 /// Steps of the change at the end of `turn` (KONZEPT §1: turn end -> awards ->
 /// at a round end carry-over, hall of fame, meta map -> new turn).
 pub fn steps(turn: i16) -> Vec<Step> {
-    let mut v = vec![Step::Restock, Step::TurnAwards, Step::Underdog];
+    let mut v = vec![Step::Restock, Step::TurnAwards, Step::Underdog, Step::Supply];
     let round_end = turn >= TURNS_PER_ROUND;
     if round_end {
         v.extend([Step::Carryover, Step::HallOfFame, Step::RoundAwards, Step::MetaMap, Step::RoundClose]);
@@ -359,6 +363,9 @@ pub async fn run_change<H: TaktHooks>(
             Step::TurnAwards => hooks.turn_awards(&mut tx, p.round, p.turn).await?,
             Step::Underdog => {
                 economy::store_underdog(&mut tx, (p.round, p.turn), (nr, nt)).await?;
+            }
+            Step::Supply => {
+                super::supply::turn_change(&mut tx, (p.round, p.turn), (nr, nt), p.period, turn_minutes).await?;
             }
             Step::Carryover => hooks.carryover(&mut tx, p.round).await?,
             Step::HallOfFame => hooks.hall_of_fame(&mut tx, p.round).await?,

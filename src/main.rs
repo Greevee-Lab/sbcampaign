@@ -202,6 +202,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     CONFIG.set(CampaignConfig::new(&campaign_config)).unwrap();
     // Fork (W820): [server_checks] (pairing, supply point account, JAR war points).
     campaign_core::checks::init(&root_config)?;
+    // Fork (W830): hangar places = VT values of [server_checks] vt (game data, not in the repository).
+    campaign_core::hangar::init(&root_config)?;
 
     let database_config = root_config["database"]
         .as_table()
