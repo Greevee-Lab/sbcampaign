@@ -503,6 +503,13 @@ pub enum PurchaseCheck {
 /// VtAdd: catalog, campaign rules (W821), price against the account. Run
 /// before the purchase; [`purchase_done`] books it afterwards.
 pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, faction: Faction, types: &[u16], now: DateTime<Utc>) -> Result<PurchaseCheck, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    check_purchase_in(&mut conn, c, player, faction, types, now).await
+}
+
+/// [`check_purchase`] on a connection (in its own transaction, a savepoint
+/// when the connection is in one).
+pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, faction: Faction, types: &[u16], now: DateTime<Utc>) -> Result<PurchaseCheck, sqlx::Error> {
     if c.mode == Mode::Off || types.is_empty() {
         return Ok(PurchaseCheck::Off);
     }
@@ -515,7 +522,7 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
             None => counts.push((t as i16, 1)),
         }
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let period: (i16, i16) = sqlx::query_as("SELECT round, turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1")
         .fetch_optional(&mut *tx)
         .await?
@@ -579,14 +586,17 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
 /// error signs the player out). Then the purchase: `economy::buy` under the
 /// campaign rules (refused VTs are left out, status 2), otherwise upstream
 /// `vt_add`. What was handed out is taken off the account.
-pub async fn add_vts(pool: &PgPool, c: &ServerChecks, client: &mut Client, vt_list: VTIDList, now: DateTime<Utc>) -> CommandResult {
-    let check = check_purchase(pool, c, client.xuid, client.faction, &vt_list, now).await?;
+///
+/// Check, campaign purchase and booking run on `conn`, each in its own
+/// transaction (savepoints when `conn` is in one, as in the tests); the
+/// upstream purchase uses the server's pool.
+pub async fn add_vts(conn: &mut PgConnection, c: &ServerChecks, client: &mut Client, vt_list: VTIDList, now: DateTime<Utc>) -> CommandResult {
+    let check = check_purchase_in(conn, c, client.xuid, client.faction, &vt_list, now).await?;
     if let PurchaseCheck::Refused { refuse: true, .. } = check {
         return Ok(TxCommand::VtAdd { status: economy::VT_ADD_REFUSED, vt_list: Vec::new() });
     }
     let tx = if c.rules.enabled {
-        let mut conn = pool.acquire().await?;
-        let (status, bought) = economy::buy(&mut conn, client.xuid, client.faction, &vt_list).await?;
+        let (status, bought) = economy::buy(conn, client.xuid, client.faction, &vt_list).await?;
         TxCommand::VtAdd { status, vt_list: bought.into_iter().map(|(id, serial)| VTEntry::new(id, serial)).collect() }
     } else {
         crate::command::vt_add(client, vt_list).await?
@@ -596,20 +606,24 @@ pub async fn add_vts(pool: &PgPool, c: &ServerChecks, client: &mut Client, vt_li
         && !bought.is_empty()
     {
         let types: Vec<u16> = bought.iter().map(|v| v.id()).collect();
-        let mut conn = pool.acquire().await?;
-        let price = price_of(&mut conn, c.rules, client.faction, &types).await?;
-        drop(conn);
-        purchase_done(pool, c, client.xuid, price).await?;
+        let price = price_of(conn, c.rules, client.faction, &types).await?;
+        purchase_done_in(conn, c, client.xuid, price).await?;
     }
     Ok(tx)
 }
 
 /// Book a purchase that went through.
 pub async fn purchase_done(pool: &PgPool, c: &ServerChecks, player: Uuid, price: i64) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    purchase_done_in(&mut conn, c, player, price).await
+}
+
+/// [`purchase_done`] on a connection.
+pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, price: i64) -> Result<(), sqlx::Error> {
     if c.mode == Mode::Off {
         return Ok(());
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     if let Some(mut a) = account(&mut tx, player).await? {
         a.bound = a.bound.max(FLOOR_SP) - price;
         if a.pending_reported.is_some() {

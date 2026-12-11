@@ -258,17 +258,24 @@ pub async fn settle_due(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>) -> 
 
 /// [`settle_due`] for the battles of one round only (`Some(round)`).
 pub async fn settle_due_in(pool: &PgPool, c: &ServerChecks, now: DateTime<Utc>, round: Option<i16>) -> Result<usize, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    settle_due_on(&mut conn, c, now, round).await
+}
+
+/// [`settle_due_in`] on a connection; every battle in its own transaction (a
+/// savepoint when the connection is in one, W829 time-lapse test).
+pub async fn settle_due_on(conn: &mut PgConnection, c: &ServerChecks, now: DateTime<Utc>, round: Option<i16>) -> Result<usize, sqlx::Error> {
     let due: Vec<i64> = sqlx::query_scalar(
         "SELECT battle_id FROM battle WHERE settled_at IS NULL AND opened_at <= $1 AND ($2::smallint IS NULL OR round = $2)
          ORDER BY opened_at, battle_id",
     )
     .bind(now - Duration::seconds(MATCH_WINDOW_SECS + SETTLE_GRACE_SECS))
     .bind(round)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     let mut settled = 0;
     for id in due {
-        if settle_one(pool, c, id, now).await? {
+        if settle_one(conn, c, id, now).await? {
             settled += 1;
         }
     }
@@ -353,11 +360,21 @@ pub async fn rate_due(
     core: &PgPool,
     table: &super::bot_strength::StrengthTable,
 ) -> Result<usize, super::rating::RatingError> {
+    let mut conn = campaign.acquire().await?;
+    rate_due_on(&mut conn, core, table).await
+}
+
+/// [`rate_due`] with the campaign side on a connection.
+pub async fn rate_due_on(
+    campaign: &mut PgConnection,
+    core: &PgPool,
+    table: &super::bot_strength::StrengthTable,
+) -> Result<usize, super::rating::RatingError> {
     use super::rating::{self, RatingError};
     let due: Vec<(i64, DateTime<Utc>, Option<String>, bool)> = sqlx::query_as(
         "SELECT battle_id, opened_at, winner::text, draw FROM battle WHERE elo = 'due' ORDER BY opened_at, battle_id",
     )
-    .fetch_all(campaign)
+    .fetch_all(&mut *campaign)
     .await?;
     let mut rated = 0;
     for (battle_id, fought_at, winner, draw) in due {
@@ -365,7 +382,7 @@ pub async fn rate_due(
             "SELECT player_id, side::text, vt_type FROM battle_scored_pilot WHERE battle_id = $1 ORDER BY result_id",
         )
         .bind(battle_id)
-        .fetch_all(campaign)
+        .fetch_all(&mut *campaign)
         .await?;
         let pilots: Vec<ScoredPilot> =
             rows.into_iter().map(|(player_id, side, vt_type)| ScoredPilot { player_id, side, vt_type }).collect();
@@ -381,16 +398,15 @@ pub async fn rate_due(
                 Err(e) => return Err(e),
             },
         };
-        let mut conn = campaign.acquire().await?;
         if let Some(why) = skip {
-            audit(&mut conn, "elo_skipped", None, None, format!("battle {battle_id} {why}")).await?;
+            audit(&mut *campaign, "elo_skipped", None, None, format!("battle {battle_id} {why}")).await?;
         } else {
             rated += 1;
         }
         sqlx::query("UPDATE battle SET elo = $2 WHERE battle_id = $1")
             .bind(battle_id)
             .bind(if skip.is_some() { "skipped" } else { "done" })
-            .execute(&mut *conn)
+            .execute(&mut *campaign)
             .await?;
     }
     Ok(rated)
@@ -452,8 +468,8 @@ async fn add_war_points(conn: &mut PgConnection, round: i16, turn: i16, map: i16
     Ok(())
 }
 
-async fn settle_one(pool: &PgPool, c: &ServerChecks, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let Some((round, turn, map)): Option<(i16, i16, i16)> = sqlx::query_as(
         "SELECT round, turn, \"map\" FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
     )

@@ -24,7 +24,9 @@ rank_per_player = true
 
 # Steelbound campaign rules (FORK.md "Steelbound campaign rules"): turn change
 # Monday 06:00 UTC, Capcom prices and release by turn, purchase limits,
-# underdog. Default false (upstream). Switch on only with a new season.
+# underdog. Default false (upstream). Switch on only with a new season
+# (also the shop_drop fix, the Elo of scored battles and the bot plan's
+# catalog by turn, W829).
 # steelbound_rules = true
 
 round_end_points = 100000
@@ -180,3 +182,10 @@ burst = 40
 # Not part of the repository; without it the pay of battles with kills is
 # not bounded (audit sp_pay_unknown, no correction).
 #vt = { "0" = [10, 1] }
+# The full line comes from tools/server_checks_vt.py (W829); all sections of
+# the campaign rules together: deploy/config/steelbound-rules.toml.example.
+
+# W823/W829 (K18): bot strength table. Without the key the copy built into the
+# release is used; a broken file stops the start.
+#[bots]
+#strength_table = "/etc/steelcore/bot_strength_table.toml"

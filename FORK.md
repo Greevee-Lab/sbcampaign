@@ -69,9 +69,12 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W820 battles and pairing (#205): every gateway result is assigned to a battle (same round, turn and map within 120 s, the W529 grouping), settled after the window: paired only when two parties reported, conflicts by majority of the reports, a tie annuls the battle (audit row); with `[server_checks] paired_results` war points (AddMissionPoint) wait for their battle and count only for scored battles and agreeing reporters; views `battle_scored` / `battle_scored_pilot` for the meta map and Elo; annulment subtracts only applied war points | `sql/fork/w820_fundament.sql`, `sql/fork/gateway_annul.sql`, `src/campaign_core/battle.rs`, `src/campaign_core/battle_tests.rs`, `src/campaign_core/gateway.rs`, `src/core_api/gateway.rs` (`ResultRecord.applied`), `src/gateway_steelbound/session.rs`, `src/main.rs` (settle loop) | no |
 | W820 server checks (#207), `[server_checks] mode = observe/enforce`: supply point account (`sp_account`, upper bound of `Pilot+0x464` from start value, game mission pay per battle, awards, round bonus, purchases; a save above it is corrected and audited), new pilots start with 5 000, purchases checked against catalog, campaign rules (`checks::purchase_rules`, filled by W821) and the account, captures only of enemy VTs sortied in the same battle | `src/campaign_core/checks.rs`, `src/campaign_core/checks_tests.rs`, `src/campaign_core/mod.rs` (hooks), `deploy/config/*.example` | no |
 | W820 JAR war points: with `[server_checks] jar_war_points` the gateway accepts AddMissionPoint for JAR, the points count for the side the mercenary fought for (named by the game, or the side of his team mates in the pairing) | `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/battle.rs` | no |
-| Fix: `shop_drop` got `1 / drops` instead of the number of drops (original C server: `CALL shop_drop(turn, DROP_COUNT)`), so `random() * 1/28 < missing` was always true and every drop refilled a missing VT; now a missing VT comes back with chance missing / 28 per drop | `src/service.rs`, test in `src/campaign_core/battle_tests.rs` | **yes** (upstream bug of the Rust port) |
+| Fix: `shop_drop` got `1 / drops` instead of the number of drops (original C server: `CALL shop_drop(turn, DROP_COUNT)`), so `random() * 1/28 < missing` was always true and every drop refilled a missing VT; now a missing VT comes back with chance missing / 28 per drop (W829: only with `[campaign] steelbound_rules`, the running season keeps the upstream argument) | `src/service.rs`, test in `src/campaign_core/battle_tests.rs` | **yes** (upstream bug of the Rust port) |
 | Steelbound campaign rules (W821, K05–K07, K13), switch `[campaign] steelbound_rules` (default `false` = upstream): clock Season → Round → Turn (turn change Monday 06:00 UTC, 8 turns, 5 rounds per season, tables `season`, `round`), idempotent turn-change job with a journal (`takt_step`) and named hooks (turn awards, carry-over, hall of fame, round awards, meta map); catalog classes and Capcom prices (`shop.class`, `shop.capcom_cost`), release by turn, round prizes never sold; purchase limits weak Gen 2 / Jaralaccs N per pilot, side and turn (`purchase_count`), VtAdd refuses with status 2; underdog factor per side and turn (`underdog`), JAR underdog bonus, farm brake. Test fix: `trade_tests` buys a PRF VT without a stock limit (it raced with the stock check of `shop_tests`) | `src/campaign_core/takt.rs`, `src/campaign_core/economy.rs`, `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/trade_tests.rs`, `src/campaign_core/mod.rs`, `src/service.rs` (`steelbound_inner`), `src/command.rs` (`vt_add`, `shop_list`), `src/main.rs` (config field), `sql/fork/k05_takt.sql`, `sql/fork/k06_economy.sql`, `deploy/config/*.example` | no (Steelbound rules) |
 | Internal Elo and bot plans (K15, K16, K18, K19): internal Elo per player in the core (`core.rating`, `core.rating_event`, never public), bot strength table as versioned data loaded at start (`data/bot_strength_table.toml`, `[bots] strength_table`), bot plan per battle (bot VTs and bot strength per side, plan id, stored in `battle_plan`, recomputable), weekly calibration report for admins (`--calibration-report`, unit `steelcore-calibration`) | `src/campaign_core/rating.rs`, `src/campaign_core/bot_strength.rs`, `src/campaign_core/bot_plan.rs`, `src/campaign_core/calibration.rs`, `src/campaign_core/rating_tests.rs`, `src/campaign_core/bot_plan_tests.rs`, `src/campaign_core/mod.rs` (modules, `SbCampaignCore::bot_plan`), `src/main.rs` (load the table, switch), `sql/fork/k15_rating.sql`, `sql/fork/k16_battle_plan.sql`, `sql/fork/migrations.list`, `data/bot_strength_table.toml`, `deploy/units/steelcore-calibration.*` | no |
+| W829 integration of W820, W821 and W823 (wiring): the purchase check asks the campaign rules (`checks::purchase_rules` -> `economy::preview_purchase`, the decision of `economy::authorize_purchase` without booking; refusals audited as `purchase_refused`, Capcom prices); rated battles, underdog activity and farm brake numbers read the scored battles (`battle_scored_pilot`); a scored battle is marked for the Elo (`battle.elo = 'due'`) and `battle::rate_due` applies it on the core pool after the settlement (`rating::apply_rated_battle`, once per battle, in time order; battles that cannot be rated are `skipped` with an audit row); the bot plan's catalog uses the release by turn (`economy::release_turn`); the turn change settles the due battles first and runs `takt::CHANGE_DELAY_SECS` (130 s) after the end of the turn, so the underdog step and the round-end hooks see every battle of the turn. All of it only with `[campaign] steelbound_rules` (copied into `ServerChecks::rules`) | `src/campaign_core/checks.rs`, `src/campaign_core/economy.rs`, `src/campaign_core/battle.rs`, `src/campaign_core/bot_plan.rs`, `src/campaign_core/takt.rs`, `src/campaign_core/mod.rs` (`add_vts`, test module), `src/service.rs`, `src/main.rs` (settle loop with the core pool), `sql/fork/w829_battle_elo.sql`, `src/campaign_core/integration_tests.rs`, `src/campaign_core/economy_tests.rs` (rated battles are scored battles) | no |
+| W829 fixes in the integration: a purchase refused by the server checks in `enforce` is answered with VtAdd status 2 and an empty list (the game refunds and stays in the campaign) instead of an error that signed the player out; prices of the server check in supply points (`shop.cost` x 100, the game charges ShopList cost x 100; W820 compared hundreds with supply points); every purchase that went through is taken off the account (also in `observe`); the `shop_drop` fix (W820 K03) only with `[campaign] steelbound_rules`, the running season keeps the upstream argument | `src/campaign_core/checks.rs` (`add_vts`, `check_purchase_in`, `price_of`), `src/service.rs` (`shop_drop_interval_arg`), `src/campaign_core/checks_tests.rs`, `src/campaign_core/battle_tests.rs` | no |
+| W829 configuration: complete example of the campaign rule sections (`[campaign] steelbound_rules`, `[server_checks]` with `mode = "observe"`, `[bots] strength_table`), and a tool that prints the `[server_checks] vt` line from the VT table of the Steelbound documentation (game data stay out of the repository) | `deploy/config/steelbound-rules.toml.example`, `deploy/config/*.toml.example`, `tools/server_checks_vt.py` | no |
 
 ## Players, identities and the core boundary
 
@@ -553,3 +556,50 @@ the database; no cross-schema keys; Elo not in the export) and
 §12.2 table; the seven lobbies of the §2.1 table; catalog rules; the weights
 of §12.3; determinism from the plan id; refused requests; storage and
 recomputation; calibration summary and report file).
+
+## Integration of the campaign rules (W829)
+
+One switch, `[campaign] steelbound_rules`, turns on the rules of W821 and the
+parts of W820/W823 that change a season; `[server_checks]` stays the switch of
+the pairing and of the checks (`off` / `observe` / `enforce`). Complete
+example: `deploy/config/steelbound-rules.toml.example`.
+
+- **Purchase (VtAdd).** `checks::add_vts`: the server check
+  (`check_purchase_in`) asks the campaign rules without booking
+  (`economy::preview_purchase`), audits every refused VT (`purchase_refused`,
+  `not_released` / `limit` / `round_prize` / `no_stock` / `not_in_catalog`)
+  and prices the rest at the Capcom price; then `economy::buy` decides again
+  and books in the transaction of the garage rows. A VT the rules refuse is
+  never handed out (status 2, shorter list), in every mode. `enforce` also
+  refuses a purchase the supply point account cannot cover: status 2 with an
+  empty list, never an error (an error signs the player out, W821 RE §9.2).
+- **Rated battles.** Purchase limits, underdog activity and the farm brake
+  number count the scored battles of the pairing (`battle_scored_pilot`),
+  on the side the pilot played.
+- **Elo.** The settlement marks a scored battle `elo = 'due'`
+  (`sql/fork/w829_battle_elo.sql`); the settle loop then applies it on the
+  core pool (`battle::rate_due`): two sides with players in the order HSD,
+  PRF, RB, a JAR pilot on the side he fought for (without a known side left
+  out), `fought_at` = the battle's first report, no bots and no plan id (the
+  results do not carry the bot plan yet). Once per battle; a battle with not
+  exactly two sides is `skipped` with an audit row `elo_skipped`.
+- **Bot plan.** `bot_plan::load_catalog` takes the release by turn of the
+  rules (`economy::release_turn`; round prizes never), otherwise `shop.turn`.
+- **Turn change and settlement.** A battle is settled 130 s after its first
+  report (window 120 s + grace 10 s). The service settles the due battles
+  and runs the turn change `takt::CHANGE_DELAY_SECS` (130 s) after the end of
+  the turn, so the underdog step and the round-end hooks (meta map) see every
+  battle that began in the turn. Reports that come later with the old turn
+  (`limits.turn_grace`) still count for the war tide and the Elo, not for the
+  underdog factor of the next turn.
+- **shop_drop.** The fix of the argument (W820 K03) belongs to the rules: the
+  running season keeps the upstream argument.
+- **VT values** for the pay bound are game data: `tools/server_checks_vt.py`
+  prints the `[server_checks] vt` line from the VT table of the Steelbound
+  documentation.
+
+Tests: `campaign_core::integration_tests` (paired battle -> war points and
+Elo, and none with the rules off; purchases refused with status 2 and audited;
+the bot plan's catalog by turn; VtAdd upstream with everything off; the
+examples parse; one round in time lapse with purchases, pairing, Elo and the
+turn change).

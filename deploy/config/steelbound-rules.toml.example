@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Steelbound campaign rules (0.10): the sections a new season needs, as one
+# complete example. Not a config of its own: merge these keys into
+# /etc/steelcore/steelcore.toml (or the test instance's file) when the new
+# season starts, not during a running season (W829, FORK.md).
+#
+# Order of the rollout (#207): one to two turns with mode = "observe", read
+# the audit (source server-checks), calibrate pay_margin_*, then "enforce".
+
+[campaign]
+# Clock (Monday 06:00 UTC, 8 turns, 5 rounds), Capcom prices, release by turn,
+# purchase limits, underdog, the shop_drop fix (K03), Elo of scored battles
+# (K15) and the bot plan's catalog by the release of the turn (K16).
+steelbound_rules = true
+
+[server_checks]
+# Results are paired into battles (#205); war points only for scored battles.
+paired_results = true
+# JAR war points count for the side the mercenary fought for (needs paired_results).
+jar_war_points = true
+# Supply points, purchases, captures (#207): "off" | "observe" | "enforce".
+# observe: audit only. Refusals of the campaign rules (release, limits,
+# round prizes) are status 2 in every mode; enforce also refuses a purchase
+# the supply point account cannot cover (status 2, never a sign-out).
+mode = "observe"
+# Headroom on the computed mission pay (the damage share and the item bonuses
+# of the game are not resolved yet).
+pay_margin_pct = 0
+pay_margin_abs = 0
+# VT value (eng_data +0xA0) and generation per VT type. Game data: not in the
+# repository. Generate the line on the admin machine and paste it here:
+#   python3 tools/server_checks_vt.py <path>/LOC_BOTS_VT_WAFFEN_DATEN.md
+# Without it the pay of battles with kills is not bounded (audit sp_pay_unknown).
+#vt = { "0" = [10, 1], "1" = [10, 1] }
+
+[bots]
+# Bot strength table (K18). Without the key the copy built into the release
+# (data/bot_strength_table.toml of the source tree) is used; a broken file
+# stops the start. Set it only to try a newer table before a release.
+#strength_table = "/etc/steelcore/bot_strength_table.toml"

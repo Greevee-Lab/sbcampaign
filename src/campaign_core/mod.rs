@@ -53,6 +53,8 @@ mod economy_tests;
 mod rating_tests;
 #[cfg(test)]
 mod bot_plan_tests;
+#[cfg(test)]
+mod integration_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},
@@ -240,7 +242,8 @@ impl CampaignCore for SbCampaignCore {
     async fn add_vts(&self, client: &mut Client, vt_list: VTIDList) -> CommandResult {
         // W820 K02 + W821 K06/K07 (W829): catalog, campaign rules, price;
         // a refusal is status 2, never a sign-out.
-        checks::add_vts(&self.pool, checks::config(), client, vt_list, chrono::Utc::now()).await
+        let mut conn = self.pool.acquire().await?;
+        checks::add_vts(&mut conn, checks::config(), client, vt_list, chrono::Utc::now()).await
     }
     async fn remove_vts(&self, client: &mut Client, vt_list: VTEntryList) -> CommandResult {
         command::vt_del(client, vt_list).await
