@@ -67,6 +67,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Fix: rank awards could not be claimed. `AwardAvailable` took the best place with `Option::min` over the four categories, which is `None` as soon as one category has no place (`None` orders before `Some`), so the game got an empty list ("No top-rank player awards can be received.") unless a pilot was placed in all four categories; now the best set place counts, like the original C server. `AwardRanks` reports the kill-points place as category 3 (kill points, as ranked by `give_turn_award`) instead of 2 (kill count) and answers an empty list instead of a database error when the award is gone; `AwardClaim` hands out nothing (status 1) without an open award or for a VT the award does not offer (the game claims with an empty list or exactly the offered VT) | `src/command.rs` (`best_award_rank`, `award_vt`, `award_available`, `award_ranks`, `award_claim`), `src/command/tx.rs` (log text), `src/campaign_core/award_tests.rs` | **yes** (the first two are upstream bugs of the Rust port) |
 | Trades in the chat room: the token is bound to the identity that asked for it and to the named partner pilot, expires, is used once per command and is never 0; exactly the issuer and the partner meet; VTs move only if both report the same swap and the giver owns every VT, both sides in one transaction (upstream paired the commands with a barrier only) | `src/command.rs`, `src/campaign_core/trade_tests.rs` | yes, after review (see "Trades") |
 | Steelbound campaign rules (W821, K05–K07, K13), switch `[campaign] steelbound_rules` (default `false` = upstream): clock Season → Round → Turn (turn change Monday 06:00 UTC, 8 turns, 5 rounds per season, tables `season`, `round`), idempotent turn-change job with a journal (`takt_step`) and named hooks (turn awards, carry-over, hall of fame, round awards, meta map); catalog classes and Capcom prices (`shop.class`, `shop.capcom_cost`), release by turn, round prizes never sold; purchase limits weak Gen 2 / Jaralaccs N per pilot, side and turn (`purchase_count`), VtAdd refuses with status 2; underdog factor per side and turn (`underdog`), JAR underdog bonus, farm brake. Test fix: `trade_tests` buys a PRF VT without a stock limit (it raced with the stock check of `shop_tests`) | `src/campaign_core/takt.rs`, `src/campaign_core/economy.rs`, `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/trade_tests.rs`, `src/campaign_core/mod.rs`, `src/service.rs` (`steelbound_inner`), `src/command.rs` (`vt_add`, `shop_list`), `src/main.rs` (config field), `sql/fork/k05_takt.sql`, `sql/fork/k06_economy.sql`, `deploy/config/*.example` | no (Steelbound rules) |
+| Steelbound supply, hangar and trade (W830, K08–K10), behind `[campaign] steelbound_rules`: circulation limit per side and tier (rate x active pilots x turn factor x underdog, fraction carried), claims per pilot/side/tier (+1 per active turn, split by battles, x underdog), vouchers to the highest claim (valid >= 72 h, moved on after 96 h, a purchase sets the claim to 0; strong Gen 2 / Gen 3 only with a voucher, the upstream stock is no longer used for them), 2–3 convoys per turn at secret, deterministic times, Time of Death (a destroyed strong Gen 2 / Gen 3 returns as a voucher 24 h later at the full hour, not when captured), hangar 600 per pilot and side (place = VT value from `[server_checks] vt`), trade VT for VT with values at most 30 % apart (offer/acceptance, and the game's TradeVT), capture only with hangar place. Turn-change step `supply`. Test fix: `isolate` locks `accounts` before `shop` (deadlock with the award claim) | `src/campaign_core/supply.rs`, `src/campaign_core/hangar.rs`, `src/campaign_core/supply_tests.rs`, `src/campaign_core/hangar_tests.rs`, `src/campaign_core/economy.rs` (`authorize_purchase`, `shop_offer`, `buy`, `rated_battles_by_pilot`), `src/campaign_core/economy_tests.rs`, `src/campaign_core/takt.rs` (step `supply`), `src/campaign_core/takt_tests.rs`, `src/campaign_core/mod.rs`, `src/command.rs` (`vt_del`, `vt_capture`, `trade_vt`), `src/service.rs` (`steelbound_inner`), `src/main.rs` (`hangar::init`), `sql/fork/k08_supply.sql`, `sql/fork/k10_hangar.sql`, `deploy/config/*.example` | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -384,7 +385,8 @@ the night from Sunday to Monday and the next round starts at once. With
 season has 5 rounds. `settings` stays the clock of the game; `season` and
 `round` (number, start, end, status) are created by the service, also after
 a season reset. The service runs the turn change when the latest turn has
-ended. Steps, in order: `restock`, `turn_awards`, `underdog`, at a round end
+ended. Steps, in order: `restock`, `turn_awards`, `underdog`, `supply`
+(W830), at a round end
 `carryover`, `hall_of_fame`, `round_awards`, `meta_map`, `round_close`, then
 `faction_reset` (turns 3 and 5 and a new round, as upstream) and
 `next_turn`. Each step runs in its own transaction together with its row in
@@ -409,8 +411,8 @@ Shaker never.
 2` per turn ("battles" = rated battles of the pilot on that side in the
 turn, counted like the simulation). Counters per pilot, side, turn
 (`purchase_count`), booked in the purchase transaction. Gen 1 is unlimited;
-strong Gen 2, Gen 3 and Jaralaccs C/NS-R/Macabre keep the upstream stock
-until claims and vouchers (K08) replace it. ShopList shows each pilot what
+strong Gen 2, Gen 3 and Jaralaccs C/NS-R/Macabre are sold only with a
+voucher (W830, below). ShopList shows each pilot what
 is left for them (limit 0 = not listed). `authorize_purchase` is the one
 purchase check (also for the server check of K02).
 
@@ -435,6 +437,61 @@ module provides the numbers.
 "Rated battles" come from the result pairing (K01). Until it exists,
 `rated_battles`/`rated_battles_by_side`/`farm_battle_number` count
 non-annulled `user_points` results.
+
+## Steelbound supply, hangar and trade (W830)
+
+Also behind `[campaign] steelbound_rules` (orchestra `KONZEPT_KAMPAGNE.md`
+§3.3, §3.4, §8; simulation `econ_sim.py`). Code: `src/campaign_core/supply.rs`
+(K08, K09), `src/campaign_core/hangar.rs` (K10); tables in
+`sql/fork/k08_supply.sql` and `sql/fork/k10_hangar.sql`.
+
+**Tiers and vouchers.** Strong Gen 2 (with Jaralaccs C and NS-R) and Gen 3
+(with Jaralaccs Macabre) are bought only with a voucher of the tier and side
+(`shop.claim_tier`); the holder chooses the model from the released catalog.
+`authorize_purchase` uses the voucher up and sets the pilot's claim of that
+tier to 0. ShopList lists a claim model only for a voucher holder.
+
+**Circulation.** Limit per side and tier = rate x active pilots x turn
+factor x underdog (rates strong Gen 2 0.25, Gen 3 0.16, RB strong Gen 2
+0.40; turn factor strong Gen 2 0.8/1.0/1.1/1.2 in turns 5–8, Gen 3 0.8/1.0
+in turns 7–8). In circulation: the tier's VTs in the side's garages, open
+vouchers and pending Time of Death returns. A top-up issues
+`floor(limit + carry - circulation)` vouchers and keeps the fraction in
+`circulation.carry`. Active pilots: pilots with a rated battle on the side,
+the larger number of the previous and the running turn.
+
+**Claims.** The turn-change step `supply` credits +1 per active turn, split
+by the pilot's rated battles per side, x the side's underdog factor (`claim`,
+per round). A new voucher goes to the highest claim of the side and tier
+among pilots without an open voucher of that tier (tie: fixed lot). It is
+valid until the end of the turn, at least 3/7 of a turn (72 h); after 4/7
+(96 h) unused it moves on to the next pilot, never back to an earlier one;
+with nobody left it lapses. Open vouchers and returns of an earlier round are
+closed when the next round starts.
+
+**Convoys and Time of Death.** The step `supply` also rolls the 2–3 convoy
+times of the next turn (>= 12 h apart, not in the last hour), deterministic
+from the round's secret (`convoy_seed`, never exported) and the turn. They
+stay on the server until they arrive (`arrived_convoys` is the only reader
+for anything public; `published_turn_seed` gives the turn's seed after the
+turn). VtDel notes a destroyed strong Gen 2 / Gen 3; 24 h later at the full
+hour it returns and the side is topped up. A capture before that cancels the
+return. All periods scale with the turn length (`turn_minutes`). The service
+runs `supply::tick` before the turn change and wakes at the next due time.
+
+**Hangar.** 600 per pilot and side; a VT takes its value from the game's VT
+table (`+0xA0`). Game data stays out of the repository: the values come from
+`[server_checks] vt = { "<type>" = [value, generation] }` (the table of the
+server check, W820). Without the table the hangar is not checked and trades
+are refused. Checked for purchases, captures (a VT without place is lost; a
+strong Gen 2 / Gen 3 goes back by Time of Death) and trades.
+
+**Trade.** Only VT for VT, value sums at most 30 % apart (on the larger
+value), both hangars within 600 afterwards. Offers (`trade_offer`) are made
+and accepted at different times (`hangar::offer`, `accept`, `withdraw`,
+`open_offers`, 7 days or until the round ends) and checked again at the
+acceptance; the game's own `TradeVT` follows the same rule. The launcher
+frames for offers come with the launcher package.
 
 ## Note for upstream: unlimited VT stock
 

@@ -24,7 +24,9 @@ rank_per_player = true
 
 # Steelbound campaign rules (FORK.md "Steelbound campaign rules"): turn change
 # Monday 06:00 UTC, Capcom prices and release by turn, purchase limits,
-# underdog. Default false (upstream). Switch on only with a new season.
+# underdog, claims/vouchers/convoys, hangar 600 and trade (W830). Hangar places
+# come from [server_checks] vt (VT value +0xA0, game data, not in the
+# repository). Default false (upstream). Switch on only with a new season.
 # steelbound_rules = true
 
 round_end_points = 100000
