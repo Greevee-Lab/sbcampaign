@@ -95,6 +95,18 @@ async fn db_core_survives_season_reset() {
     assert_eq!(count(&pool, "SELECT count(*) FROM accounts WHERE xuid = $1", ia.player_id).await, 1);
 
     let before = core_fingerprint(&pool).await;
+    // W822: the meta war (schema meta) does not depend on the season: a running war with a decided turn.
+    super::meta_store::open_war(&mut *pool.acquire().await.unwrap(), chrono::Utc::now()).await.unwrap();
+    let meta_rows = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM meta.war) + (SELECT count(*) FROM meta.region) + (SELECT count(*) FROM meta.turn)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let meta_before = meta_rows(pool.clone()).await;
+    assert!(meta_before >= 12);
 
     // Dry run: reports, changes nothing.
     let report: Vec<(String, String, i64)> =
@@ -137,6 +149,8 @@ async fn db_core_survives_season_reset() {
 
     // The core is unchanged, row for row.
     assert_eq!(core_fingerprint(&pool).await, before);
+    // The meta war goes on (W822, KONZEPT 11.5).
+    assert_eq!(meta_rows(pool.clone()).await, meta_before);
 
     // Same players, same names, same rules.
     let again = core.resolve(Provider::Steelbound, &a.to_string(), "test").await.unwrap();

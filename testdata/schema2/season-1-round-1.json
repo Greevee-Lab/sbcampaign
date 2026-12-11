@@ -1,0 +1,1174 @@
+{
+  "campaign": {
+    "id": "steelcore",
+    "name": "Steelcore Campaign"
+  },
+  "generated_at": "2027-03-01T06:06:00Z",
+  "kind": "round",
+  "leaderboards": {
+    "hsd": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 9,
+        "pilot": "Ace One",
+        "points": 900,
+        "rank": 1,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 3,
+        "pilot": "Dee",
+        "points": 900,
+        "rank": 2,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 1,
+        "pilot": "Eve",
+        "points": 10,
+        "rank": 3,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ],
+    "overall": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 9,
+        "pilot": "Ace One",
+        "points": 900,
+        "rank": 1,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 3,
+        "pilot": "Dee",
+        "points": 900,
+        "rank": 2,
+        "shots": 20,
+        "side": "hsd",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      },
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 8,
+        "pilot": "Pilot #2997",
+        "points": 800,
+        "rank": 3,
+        "shots": 20,
+        "side": "prf",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ],
+    "prf": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 8,
+        "pilot": "Pilot #2997",
+        "points": 800,
+        "rank": 1,
+        "shots": 20,
+        "side": "prf",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ],
+    "rb": [
+      {
+        "base_captures": 0,
+        "capture_count": 0,
+        "captures": 0,
+        "deaths": 1,
+        "hits": 10,
+        "kills": 7,
+        "pilot": "Pilot #4431",
+        "points": 700,
+        "rank": 1,
+        "shots": 20,
+        "side": "rb",
+        "sorties": 3,
+        "tippings": 0,
+        "wins": 2
+      }
+    ]
+  },
+  "matches": [],
+  "round": 1,
+  "schema": 2,
+  "season": 1,
+  "sectors": [
+    {
+      "battles": 0,
+      "index": 0,
+      "leader": "hsd",
+      "name": "Sector 1-A",
+      "played": true,
+      "points": {
+        "hsd": 500,
+        "prf": 100,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 67,
+        "prf": 33,
+        "rb": 0
+      },
+      "slot": 1,
+      "turn": 1
+    },
+    {
+      "battles": 0,
+      "index": 1,
+      "leader": "prf",
+      "name": "Sector 1-B",
+      "played": true,
+      "points": {
+        "hsd": 100,
+        "prf": 400,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 37,
+        "prf": 63,
+        "rb": 0
+      },
+      "slot": 2,
+      "turn": 1
+    },
+    {
+      "battles": 0,
+      "index": 2,
+      "leader": null,
+      "name": "Sector 1-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 3,
+      "turn": 1
+    },
+    {
+      "battles": 0,
+      "index": 3,
+      "leader": null,
+      "name": "Sector 2-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 1,
+      "turn": 2
+    },
+    {
+      "battles": 0,
+      "index": 4,
+      "leader": null,
+      "name": "Sector 2-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 2,
+      "turn": 2
+    },
+    {
+      "battles": 0,
+      "index": 5,
+      "leader": null,
+      "name": "Sector 2-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 50,
+        "prf": 50,
+        "rb": 0
+      },
+      "slot": 3,
+      "turn": 2
+    },
+    {
+      "battles": 0,
+      "index": 6,
+      "leader": null,
+      "name": "Sector 3-A",
+      "played": true,
+      "points": {
+        "hsd": 10,
+        "prf": 10,
+        "rb": 10
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 3
+    },
+    {
+      "battles": 0,
+      "index": 7,
+      "leader": "rb",
+      "name": "Sector 3-B",
+      "played": true,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 90
+      },
+      "share": {
+        "hsd": 31,
+        "prf": 30,
+        "rb": 39
+      },
+      "slot": 2,
+      "turn": 3
+    },
+    {
+      "battles": 0,
+      "index": 8,
+      "leader": null,
+      "name": "Sector 3-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 3
+    },
+    {
+      "battles": 0,
+      "index": 9,
+      "leader": null,
+      "name": "Sector 4-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 4
+    },
+    {
+      "battles": 0,
+      "index": 10,
+      "leader": null,
+      "name": "Sector 4-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 4
+    },
+    {
+      "battles": 0,
+      "index": 11,
+      "leader": null,
+      "name": "Sector 4-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 4
+    },
+    {
+      "battles": 0,
+      "index": 12,
+      "leader": null,
+      "name": "Sector 5-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 5
+    },
+    {
+      "battles": 0,
+      "index": 13,
+      "leader": null,
+      "name": "Sector 5-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 5
+    },
+    {
+      "battles": 0,
+      "index": 14,
+      "leader": null,
+      "name": "Sector 5-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 5
+    },
+    {
+      "battles": 0,
+      "index": 15,
+      "leader": null,
+      "name": "Sector 6-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 6
+    },
+    {
+      "battles": 0,
+      "index": 16,
+      "leader": null,
+      "name": "Sector 6-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 6
+    },
+    {
+      "battles": 0,
+      "index": 17,
+      "leader": null,
+      "name": "Sector 6-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 6
+    },
+    {
+      "battles": 0,
+      "index": 18,
+      "leader": null,
+      "name": "Sector 7-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 7
+    },
+    {
+      "battles": 0,
+      "index": 19,
+      "leader": null,
+      "name": "Sector 7-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 7
+    },
+    {
+      "battles": 0,
+      "index": 20,
+      "leader": null,
+      "name": "Sector 7-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 7
+    },
+    {
+      "battles": 0,
+      "index": 21,
+      "leader": null,
+      "name": "Sector 8-A",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 1,
+      "turn": 8
+    },
+    {
+      "battles": 0,
+      "index": 22,
+      "leader": null,
+      "name": "Sector 8-B",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 2,
+      "turn": 8
+    },
+    {
+      "battles": 0,
+      "index": 23,
+      "leader": null,
+      "name": "Sector 8-C",
+      "played": false,
+      "points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      },
+      "share": {
+        "hsd": 34,
+        "prf": 33,
+        "rb": 33
+      },
+      "slot": 3,
+      "turn": 8
+    }
+  ],
+  "totals": {
+    "battles": 17,
+    "pilots": 6
+  },
+  "turns": [
+    {
+      "battles": 0,
+      "meta": {
+        "change": {
+          "from": null,
+          "hq": false,
+          "region": "zhong-huan-plains",
+          "to": "hsd"
+        },
+        "decided_at": "2027-01-11T06:01:00Z",
+        "event": "neutral_taken",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "prf",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "prf",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": null
+        },
+        "placement": [
+          "hsd",
+          "prf"
+        ],
+        "points": [
+          600,
+          500,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          0
+        ],
+        "war": 1,
+        "week": 1,
+        "won": [
+          1,
+          1,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        1,
+        1,
+        0
+      ],
+      "turn": 1,
+      "war_points": {
+        "hsd": 600,
+        "prf": 500,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": null,
+        "decided_at": "2027-01-18T06:01:00Z",
+        "event": "no_change",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "prf",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "prf",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "hsd",
+          "prf"
+        ],
+        "points": [
+          0,
+          0,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          0
+        ],
+        "war": 1,
+        "week": 2,
+        "won": [
+          0,
+          0,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        0
+      ],
+      "turn": 2,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": {
+          "from": "prf",
+          "hq": false,
+          "region": "ji-feng-basin",
+          "to": "rb"
+        },
+        "decided_at": "2027-01-25T06:01:00Z",
+        "event": "region_taken",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "prf",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "rb",
+          "hsd",
+          "prf"
+        ],
+        "points": [
+          10,
+          10,
+          100
+        ],
+        "possible": [
+          3,
+          3,
+          3
+        ],
+        "war": 1,
+        "week": 3,
+        "won": [
+          0,
+          0,
+          1
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        1
+      ],
+      "turn": 3,
+      "war_points": {
+        "hsd": 10,
+        "prf": 10,
+        "rb": 100
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": null,
+        "decided_at": "2027-02-01T06:01:00Z",
+        "event": "no_change",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "hsd",
+          "prf",
+          "rb"
+        ],
+        "points": [
+          0,
+          0,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          3
+        ],
+        "war": 1,
+        "week": 4,
+        "won": [
+          0,
+          0,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        0
+      ],
+      "turn": 4,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": null,
+        "decided_at": "2027-02-08T06:01:00Z",
+        "event": "no_change",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "hsd",
+          "prf",
+          "rb"
+        ],
+        "points": [
+          0,
+          0,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          3
+        ],
+        "war": 1,
+        "week": 5,
+        "won": [
+          0,
+          0,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        0
+      ],
+      "turn": 5,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": null,
+        "decided_at": "2027-02-15T06:01:00Z",
+        "event": "no_change",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "hsd",
+          "prf",
+          "rb"
+        ],
+        "points": [
+          0,
+          0,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          3
+        ],
+        "war": 1,
+        "week": 6,
+        "won": [
+          0,
+          0,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        0
+      ],
+      "turn": 6,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": null,
+        "decided_at": "2027-02-22T06:01:00Z",
+        "event": "no_change",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "hsd",
+          "prf",
+          "rb"
+        ],
+        "points": [
+          0,
+          0,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          3
+        ],
+        "war": 1,
+        "week": 7,
+        "won": [
+          0,
+          0,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        0
+      ],
+      "turn": 7,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    },
+    {
+      "battles": 0,
+      "meta": {
+        "change": null,
+        "decided_at": "2027-03-01T06:01:00Z",
+        "event": "no_change",
+        "owners_after": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "owners_before": {
+          "com-dang": "rb",
+          "er-ting-highlands": "rb",
+          "hong-shan": null,
+          "ji-feng-basin": "rb",
+          "jian-da": "hsd",
+          "lo-gui": "prf",
+          "sha-wan-hills": "prf",
+          "tisho-rin": "rb",
+          "wei-gu-pass": "hsd",
+          "xin-feng-tian": "hsd",
+          "zhong-huan-plains": "hsd"
+        },
+        "placement": [
+          "hsd",
+          "prf",
+          "rb"
+        ],
+        "points": [
+          0,
+          0,
+          0
+        ],
+        "possible": [
+          3,
+          3,
+          3
+        ],
+        "war": 1,
+        "week": 8,
+        "won": [
+          0,
+          0,
+          0
+        ]
+      },
+      "pilot": null,
+      "sector_wins": [
+        0,
+        0,
+        0
+      ],
+      "turn": 8,
+      "war_points": {
+        "hsd": 0,
+        "prf": 0,
+        "rb": 0
+      }
+    }
+  ],
+  "vt_mix": {
+    "hsd": [],
+    "prf": [],
+    "rb": []
+  },
+  "wars": [
+    1
+  ]
+}

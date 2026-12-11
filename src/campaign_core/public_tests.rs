@@ -12,7 +12,7 @@ use std::{
 };
 use uuid::Uuid;
 
-fn cfg() -> PublicConfig {
+pub(super) fn cfg() -> PublicConfig {
     let root: toml::Table = r#"
         [campaign]
         turn_days = 7
@@ -35,7 +35,7 @@ fn uid(n: u128) -> Uuid {
 }
 
 /// Every key that may appear anywhere in the document (whitelist).
-const KEYS: &[&str] = &[
+pub(super) const KEYS: &[&str] = &[
     "schema", "generated_at", "campaign", "id", "name", "season", "period", "round", "turn", "turns_per_round",
     "turn_minutes", "turn_started_at", "turn_ends_at", "sides", "joins_turn", "enlisted", "active", "pilot_points",
     "war_points", "sectors_held", "influence", "trend", "last_24h", "prev_24h", "sectors", "index", "slot", "state",
@@ -75,7 +75,7 @@ fn keys(v: &Value, out: &mut BTreeSet<String>) {
 }
 
 /// Fails if any form of a player id shows up in the text.
-fn assert_no_ids(text: &str, players: &[Uuid]) {
+pub(super) fn assert_no_ids(text: &str, players: &[Uuid]) {
     let lower = text.to_lowercase();
     for p in players {
         for form in [p.hyphenated().to_string(), p.simple().to_string(), format!("{:016x}", p.as_u128() as u64)] {
@@ -87,7 +87,7 @@ fn assert_no_ids(text: &str, players: &[Uuid]) {
     }
 }
 
-fn snapshot() -> Snapshot {
+pub(super) fn snapshot() -> Snapshot {
     let s = |n: u128, name: Option<&str>, f: &str, kp: i64, kills: i64| Standing {
         player: uid(n),
         name: name.map(str::to_owned),
@@ -1067,13 +1067,13 @@ fn public_write_is_atomic() {
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn fresh() -> u64 {
+pub(super) fn fresh() -> u64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
     (t ^ (std::process::id() as u64) << 20).wrapping_add(SEQ.fetch_add(1, Ordering::Relaxed) * 7919)
 }
 
 /// A synthetic player: account, core player, Steelbound identity, optional display name.
-async fn player(pool: &sqlx::PgPool, faction: &str, name: Option<&str>, banned: bool, suspended: bool) -> (Uuid, Uuid) {
+pub(super) async fn player(pool: &sqlx::PgPool, faction: &str, name: Option<&str>, banned: bool, suspended: bool) -> (Uuid, Uuid) {
     let account = (fresh() % 4_000_000_000) as u32 | 1;
     let player = Uuid::from_u64_pair(0, 0x5342_4C01_0000_0000 | u64::from(account));
     sqlx::query("INSERT INTO accounts (xuid, xname, faction, banned) VALUES ($1, 'SbcPublicTest', $2::faction, $3)")
@@ -1107,7 +1107,7 @@ async fn player(pool: &sqlx::PgPool, faction: &str, name: Option<&str>, banned: 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn result(
+pub(super) async fn result(
     pool: &sqlx::PgPool,
     who: (Uuid, Uuid),
     round: i16,

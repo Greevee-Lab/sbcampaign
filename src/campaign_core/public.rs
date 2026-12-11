@@ -318,7 +318,7 @@ pub struct Snapshot {
 }
 
 /// Players that never appear: banned accounts and players with a suspended identity.
-const HIDDEN: &str = "(SELECT xuid FROM public.accounts WHERE banned \
+pub(crate) const HIDDEN: &str = "(SELECT xuid FROM public.accounts WHERE banned \
      UNION SELECT player_id FROM core.identity WHERE suspended)";
 
 /// Read the snapshot in one read-only transaction.
@@ -600,8 +600,18 @@ fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// W531: VT name by type (shop name, cut to `MAX_VT_CHARS`; a type without a
+/// shop entry gets "VT <type>"). W822: shared with the schema 2 export.
+pub(crate) fn vt_display_name(names: &HashMap<i16, String>, t: i16) -> String {
+    names
+        .get(&t)
+        .map(|n| n.trim().chars().take(MAX_VT_CHARS).collect::<String>())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("VT {t}"))
+}
+
 /// Shown name, or `None` when the stored name is unusable.
-fn clean_name(name: Option<&str>) -> Option<String> {
+pub(crate) fn clean_name(name: Option<&str>) -> Option<String> {
     let n = name?.trim();
     let ok = !n.is_empty()
         && n.chars().count() <= MAX_NAME_CHARS
@@ -975,13 +985,7 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     let names: &Placeholders = names;
     let shown = |player: &Uuid, name: Option<&str>| clean_name(name).unwrap_or_else(|| names.label(player));
     // W531: VT name by type (shop name; a type without a shop entry gets "VT <type>").
-    let vt_name = |t: i16| -> String {
-        snap.vt_names
-            .get(&t)
-            .map(|n| n.trim().chars().take(MAX_VT_CHARS).collect::<String>())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("VT {t}"))
-    };
+    let vt_name = |t: i16| vt_display_name(&snap.vt_names, t);
     let vt_of = |b: &Battle| b.vt.map(vt_name);
 
     // Sectors of the round.
@@ -1672,7 +1676,8 @@ pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::e
     let cfg = PublicConfig::from_toml(root)?;
     let key = load_or_create_key(&cfg.name_key)?;
     let snap = collect(pool, cfg.battles, None).await?;
-    let (doc, pilots) = build_all(&cfg, &snap, &mut Placeholders::new(&key, &cfg.season));
+    let mut names = Placeholders::new(&key, &cfg.season);
+    let (doc, pilots) = build_all(&cfg, &snap, &mut names);
     let bytes = render(&doc)?;
     let pilot_files = render_pilots(&pilots)?;
     // Pilot files first, so every slug in the new document has its file; old
@@ -1695,5 +1700,13 @@ pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::e
         written,
         removed
     );
+    // W822: schema 2 (war map, open war) next to it; see docs/SCHEMA2.md.
+    let meta = super::meta_export::run(pool, &cfg, &mut names, snap.now).await?;
+    if meta.wars > 0 {
+        eprintln!(
+            "public export schema 2: {} wars, {} round archives written, largest war file {} bytes",
+            meta.wars, meta.archives_written, meta.war_bytes
+        );
+    }
     Ok(())
 }

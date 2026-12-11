@@ -11,10 +11,11 @@
 #   2. for the production database also requires RESTORE_DIR/CONFIRM_PRODUCTION,
 #   3. restores the campaign only (schema public: drop, recreate,
 #      pg_restore --schema=public) and keeps the core (schema core: players,
-#      identities, display names) as it is; this is the normal case, e.g.
+#      identities, display names) and the meta war (schema meta, W822: a war
+#      outlasts the season) as they are; this is the normal case, e.g.
 #      the campaign of yesterday with today's players and names,
 #   4. or, only if RESTORE_DIR/RESTORE_CORE exists, restores everything
-#      (drops schemas public and core, restores the whole dump): disaster
+#      (drops schemas public, core and meta, restores the whole dump): disaster
 #      recovery, or the way back to the state before the core split. A dump
 #      from before the split (players still in public) can only be restored
 #      this way,
@@ -60,6 +61,7 @@ if [ -f "$dir/RESTORE_CORE" ]; then
   echo "restoring $(basename "$dump") into $db: everything (campaign and core)"
   psql -X -q -v ON_ERROR_STOP=1 -d "$db" <<'SQL'
 DROP SCHEMA IF EXISTS core CASCADE;
+DROP SCHEMA IF EXISTS meta CASCADE;
 DROP SCHEMA public CASCADE;
 CREATE SCHEMA public;
 SQL

@@ -37,3 +37,4 @@ once        fork/w829_battle_elo.sql
 once        fork/k08_supply.sql
 once        fork/k10_hangar.sql
 once        fork/w832_awards.sql
+once        fork/w822_meta_map.sql

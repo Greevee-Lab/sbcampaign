@@ -1,0 +1,30 @@
+{
+  "campaign": {
+    "id": "steelcore",
+    "name": "Steelcore Campaign"
+  },
+  "current": 2,
+  "generated_at": "2027-07-23T06:00:00Z",
+  "kind": "war_index",
+  "schema": 2,
+  "wars": [
+    {
+      "ended_at": "2027-04-19T06:00:00Z",
+      "path": "1/war.json",
+      "started_at": "2027-01-04T06:00:00Z",
+      "status": "ended",
+      "war": 1,
+      "weeks": 15,
+      "winner": "hsd"
+    },
+    {
+      "ended_at": null,
+      "path": "2/war.json",
+      "started_at": "2027-04-19T06:00:00Z",
+      "status": "running",
+      "war": 2,
+      "weeks": 13,
+      "winner": null
+    }
+  ]
+}
