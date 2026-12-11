@@ -9,9 +9,11 @@
 # the audit (source server-checks), calibrate pay_margin_*, then "enforce".
 
 [campaign]
-# Clock (Monday 06:00 UTC, 8 turns, 5 rounds), Capcom prices, release by turn,
-# purchase limits, underdog, the shop_drop fix (K03), Elo of scored battles
-# (K15) and the bot plan's catalog by the release of the turn (K16).
+# Clock (Monday 06:00 UTC, 8 turns a round; the season ends only with the
+# wipe), the open war decided after every turn (W835, KONZEPT 11.5), Capcom
+# prices, release by turn, purchase limits, underdog, the shop_drop fix (K03),
+# Elo of scored battles (K15), bot plans over the extension channel (K16) and
+# bot results (K17).
 steelbound_rules = true
 
 [server_checks]
@@ -33,6 +35,9 @@ pay_margin_abs = 0
 #   python3 tools/server_checks_vt.py <path>/LOC_BOTS_VT_WAFFEN_DATEN.md
 # Without it the pay of battles with kills is not bounded (audit sp_pay_unknown).
 #vt = { "0" = [10, 1], "1" = [10, 1] }
+# K17: war points of a winning bot when no human winner of the battle
+# reported any (a bot otherwise gets what the humans of its outcome reported).
+#bot_win_war_points = 60
 
 [bots]
 # Bot strength table (K18). Without the key the copy built into the release
