@@ -70,6 +70,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W820 server checks (#207), `[server_checks] mode = observe/enforce`: supply point account (`sp_account`, upper bound of `Pilot+0x464` from start value, game mission pay per battle, awards, round bonus, purchases; a save above it is corrected and audited), new pilots start with 5 000, purchases checked against catalog, campaign rules (`checks::purchase_rules`, filled by W821) and the account, captures only of enemy VTs sortied in the same battle | `src/campaign_core/checks.rs`, `src/campaign_core/checks_tests.rs`, `src/campaign_core/mod.rs` (hooks), `deploy/config/*.example` | no |
 | W820 JAR war points: with `[server_checks] jar_war_points` the gateway accepts AddMissionPoint for JAR, the points count for the side the mercenary fought for (named by the game, or the side of his team mates in the pairing) | `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/battle.rs` | no |
 | Fix: `shop_drop` got `1 / drops` instead of the number of drops (original C server: `CALL shop_drop(turn, DROP_COUNT)`), so `random() * 1/28 < missing` was always true and every drop refilled a missing VT; now a missing VT comes back with chance missing / 28 per drop | `src/service.rs`, test in `src/campaign_core/battle_tests.rs` | **yes** (upstream bug of the Rust port) |
+| Steelbound campaign rules (W821, K05–K07, K13), switch `[campaign] steelbound_rules` (default `false` = upstream): clock Season → Round → Turn (turn change Monday 06:00 UTC, 8 turns, 5 rounds per season, tables `season`, `round`), idempotent turn-change job with a journal (`takt_step`) and named hooks (turn awards, carry-over, hall of fame, round awards, meta map); catalog classes and Capcom prices (`shop.class`, `shop.capcom_cost`), release by turn, round prizes never sold; purchase limits weak Gen 2 / Jaralaccs N per pilot, side and turn (`purchase_count`), VtAdd refuses with status 2; underdog factor per side and turn (`underdog`), JAR underdog bonus, farm brake. Test fix: `trade_tests` buys a PRF VT without a stock limit (it raced with the stock check of `shop_tests`) | `src/campaign_core/takt.rs`, `src/campaign_core/economy.rs`, `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/trade_tests.rs`, `src/campaign_core/mod.rs`, `src/service.rs` (`steelbound_inner`), `src/command.rs` (`vt_add`, `shop_list`), `src/main.rs` (config field), `sql/fork/k05_takt.sql`, `sql/fork/k06_economy.sql`, `deploy/config/*.example` | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -371,6 +372,73 @@ with sign-out. Upstream answers 1 on purpose ("to kick the user out of
 Campaign so that their garage reloads correctly"). The tests in
 `src/campaign_core/faction_swap_tests.rs` check the garages per side over
 two transfers, the status, one statistic per player and the points per side.
+
+## Steelbound campaign rules (W821)
+
+`[campaign] steelbound_rules = true` switches the campaign to the rules of
+the Steelbound campaign (orchestra `KONZEPT_KAMPAGNE.md`). Without the key
+everything behaves like upstream; the running season keeps upstream rules
+until a new season starts with the switch.
+
+**Clock** (`src/campaign_core/takt.rs`, `sql/fork/k05_takt.sql`). A round
+has 8 turns; a turn ends on Monday 06:00 UTC (no daylight saving time in
+UTC: 07:00 CET, 08:00 CEST; Sunday evening in America), so a round ends in
+the night from Sunday to Monday and the next round starts at once. With
+`turn_minutes` a turn is that many minutes long instead (test campaign). A
+season has 5 rounds. `settings` stays the clock of the game; `season` and
+`round` (number, start, end, status) are created by the service, also after
+a season reset. The service runs the turn change when the latest turn has
+ended. Steps, in order: `restock`, `turn_awards`, `underdog`, at a round end
+`carryover`, `hall_of_fame`, `round_awards`, `meta_map`, `round_close`, then
+`faction_reset` (turns 3 and 5 and a new round, as upstream) and
+`next_turn`. Each step runs in its own transaction together with its row in
+`takt_step`, so a restart in the middle of a change runs only the missing
+steps. Hook points (`TaktHooks`): `turn_awards` and `round_awards` call the
+upstream procedures today; `carryover`, `hall_of_fame` and `meta_map` are
+empty until K11/K12/K20 fill them. A turn that ended off the grid is
+followed by the next Monday 06:00 UTC.
+
+**Catalog and release** (`src/campaign_core/economy.rs`,
+`sql/fork/k06_economy.sql`). `shop.class` (gen1, gen2_weak, gen2_strong,
+gen3, prize, jar_n, jar_claim) and `shop.capcom_cost`: the price from the
+game's own VT table (`eng_data.eng` +0xAC). `shop.cost` keeps the upstream
+catalog (QuantX), which is 2x or more for 20 types. ShopList sends
+`capcom_cost / 100` (the game charges cost x 100). A VT is sold from its
+catalog turn (`shop.turn`), never before its class (Gen 1 1, weak Gen 2 4,
+strong Gen 2 5, Gen 3 7) and its side (RB 3, JAR 5); Juggernaut and Earth
+Shaker never.
+
+**Purchase limits.** Weak Gen 2: at most 2 in the garage of a side and
+`max(2, (battles + 1) / 3)` purchases per turn; Jaralaccs N: `3 + battles /
+2` per turn ("battles" = rated battles of the pilot on that side in the
+turn, counted like the simulation). Counters per pilot, side, turn
+(`purchase_count`), booked in the purchase transaction. Gen 1 is unlimited;
+strong Gen 2, Gen 3 and Jaralaccs C/NS-R/Macabre keep the upstream stock
+until claims and vouchers (K08) replace it. ShopList shows each pilot what
+is left for them (limit 0 = not listed). `authorize_purchase` is the one
+purchase check (also for the server check of K02).
+
+**VtAdd status.** Read from the Line of Contact XBE (`FUN_001185a0`,
+`FUN_001204b0`): the game takes `count x price` off the pilot before it
+asks, accepts status 0 and 2, and when fewer VTs come back it books the
+missing ones back. Any other status signs the player out. A refused
+purchase is answered with status 2 and the VTs that were granted (possibly
+none); the game shows no message of its own.
+
+**Underdog and farm brake.** Underdog factor per side for the next turn
+from the rated battles of the turn that ended: `min(1.2, sqrt(biggest side
+/ own side))`, only HSD, PRF and RB (RB from turn 3), JAR always 1; stored
+in `underdog` by the turn change. JAR underdog bonus 2 000 SP for a won
+battle for a side with a factor above 1 (`jar_underdog_bonus`). Farm brake
+`farm_divisor`: battles 1–6 of a pilot in one sector and turn count fully,
+7–12 half, from 13 a quarter; only for war and ranking points, never for
+the mission pay. Underdog payout, bonus payout and the farm brake on the
+points are applied where results are paired and paid (K01/K02); this
+module provides the numbers.
+
+"Rated battles" come from the result pairing (K01). Until it exists,
+`rated_battles`/`rated_battles_by_side`/`farm_battle_number` count
+non-annulled `user_points` results.
 
 ## Note for upstream: unlimited VT stock
 

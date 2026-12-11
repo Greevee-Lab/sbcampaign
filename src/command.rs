@@ -772,6 +772,13 @@ pub async fn vt_owned(client: &mut Client) -> CommandResult {
 }
 
 pub async fn vt_add(client: &mut Client, vt_list_in: VTIDList) -> CommandResult {
+    if get_config().steelbound_rules.enabled {
+        let mut c = get_pool().acquire().await?;
+        let (status, bought) = crate::campaign_core::economy::buy(&mut c, client.xuid, client.faction, &vt_list_in).await?;
+        let vt_list = bought.into_iter().map(|(id, serial)| VTEntry { id, serial }).collect();
+        return Ok(TxCommand::VtAdd { status, vt_list });
+    }
+
     let mut vt_add_counts: HashMap<VTID, u16> = HashMap::with_capacity(35);
 
     // Count the number of each VT type to add
@@ -955,6 +962,13 @@ pub async fn vt_return(client: &mut Client, vt_list_in: VTEntryList) -> CommandR
 // Shop
 pub async fn shop_list(client: &mut Client) -> CommandResult {
     let pg = get_pool();
+
+    if get_config().steelbound_rules.enabled {
+        let mut c = pg.acquire().await?;
+        let offer = crate::campaign_core::economy::shop_offer(&mut c, client.xuid, client.faction).await?;
+        let shop_list = offer.into_iter().map(|(id, limit, cost)| ShopEntry { id, limit, cost }).collect();
+        return Ok(TxCommand::ShopList { status: 0, shop_list });
+    }
 
     #[derive(sqlx::FromRow)]
     struct ShopCostStock {

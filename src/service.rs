@@ -25,6 +25,10 @@ async fn main_inner() -> Result<Duration, sqlx::Error> {
     let pg = crate::get_pool();
     let cfg = crate::get_config();
 
+    if cfg.steelbound_rules.enabled {
+        return steelbound_inner(pg, cfg).await;
+    }
+
     let mut round_turn_time: RoundTurnTime = match sqlx::query_as("SELECT round, turn, EXTRACT(epoch FROM (period - now()))::int AS remaining, period FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(pg).await {
         Ok(rtt) => rtt,
         Err(sqlx::Error::RowNotFound) => {
@@ -120,6 +124,48 @@ async fn main_inner() -> Result<Duration, sqlx::Error> {
     .await?;
 
     return Ok(shop_drop_interval);
+}
+
+/// Service step under `[campaign] steelbound_rules`: shop drops as upstream,
+/// the turn change by the idempotent job of `campaign_core::takt` (Monday
+/// 06:00 UTC, or `turn_minutes`).
+async fn steelbound_inner(pg: &sqlx::PgPool, cfg: &crate::CampaignConfig) -> Result<Duration, sqlx::Error> {
+    use crate::campaign_core::takt::{self, ChangeOutcome};
+
+    let turn_length = crate::campaign_core::turn::turn_length(cfg.turn_minutes);
+    let shop_drop_interval = turn_length / cfg.shop_drop_count;
+    match takt::run_change_now(pg, cfg.turn_minutes).await? {
+        ChangeOutcome::NotStarted => {
+            let _ = systemd_log!(1, "Service Task: No round data found in settings table. Insert a new row to begin the campaign");
+            Ok(Duration::from_mins(1))
+        }
+        ChangeOutcome::NotDue { turn, ends, .. } => {
+            let remaining = (ends - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+            if remaining > shop_drop_interval {
+                sqlx::query("CALL shop_drop($1, $2)")
+                    .bind(turn)
+                    .bind(1.0 / cfg.shop_drop_count as f32)
+                    .execute(pg)
+                    .await?;
+                let _ = systemd_log!(7, "Service Task: Randomly adding VT drops to the shop");
+                return Ok(shop_drop_interval);
+            }
+            Ok(remaining + Duration::from_secs(1))
+        }
+        ChangeOutcome::Changed { from, to, ran } => {
+            let _ = systemd_log!(
+                5,
+                "Service Task: turn change Round {} Turn {} -> Round {} Turn {} ({})",
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                ran.join(", ")
+            );
+            // Another change may be due after an outage: check again at once.
+            Ok(Duration::from_secs(1))
+        }
+    }
 }
 
 pub async fn main(cancel_token: CancellationToken) {

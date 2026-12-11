@@ -10,11 +10,13 @@
 
 pub mod battle;
 pub mod checks;
+pub mod economy;
 pub mod faction_swap;
 pub mod gateway;
 pub mod identity;
 pub mod profile;
 pub mod public;
+pub mod takt;
 pub mod turn;
 
 #[cfg(test)]
@@ -39,6 +41,10 @@ mod award_tests;
 mod battle_tests;
 #[cfg(test)]
 mod checks_tests;
+#[cfg(test)]
+mod takt_tests;
+#[cfg(test)]
+mod economy_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},

@@ -22,6 +22,11 @@ turn_days = 7
 transfer_in_place = true
 rank_per_player = true
 
+# Steelbound campaign rules (FORK.md "Steelbound campaign rules"): turn change
+# Monday 06:00 UTC, Capcom prices and release by turn, purchase limits,
+# underdog. Default false (upstream). Switch on only with a new season.
+# steelbound_rules = true
+
 round_end_points = 100000
 
 turn_points = [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000]
