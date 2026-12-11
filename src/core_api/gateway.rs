@@ -46,6 +46,9 @@ pub struct ResultRecord {
     pub faction: Faction,
     /// User points: 10 values. Mission points: 1 value.
     pub points: Vec<u32>,
+    /// W820: the result was applied to the campaign when it arrived. False
+    /// for war points that wait for the pairing of their battle.
+    pub applied: bool,
 }
 
 /// One row of the write audit. Who (identity, player), which command, when
@@ -101,6 +104,8 @@ pub trait GatewayCore: Send + Sync + 'static {
     /// Remember a result that was applied, so it can be annulled later.
     /// W531: a user_points result is linked to the player's newest open
     /// sortie of the same side (if any, within `SORTIE_WINDOW_MINUTES`).
+    /// W820: every result is assigned to its battle; battles whose window is
+    /// over are settled (war points of scored battles, pay checks).
     fn record_result(&self, record: ResultRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// W531: remember the VTs of an accepted sortie (statistics only).

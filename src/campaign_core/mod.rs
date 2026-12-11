@@ -8,6 +8,8 @@
 
 #![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
+pub mod battle;
+pub mod checks;
 pub mod faction_swap;
 pub mod gateway;
 pub mod identity;
@@ -33,6 +35,10 @@ mod faction_swap_tests;
 mod public_tests;
 #[cfg(test)]
 mod award_tests;
+#[cfg(test)]
+mod battle_tests;
+#[cfg(test)]
+mod checks_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},
@@ -126,7 +132,12 @@ impl CampaignCore for SbCampaignCore {
         command::war_influence(client, round, turn).await
     }
     async fn round_points(&self, client: &mut Client, round: u16) -> CommandResult {
-        command::round_points(client, round).await
+        let tx = command::round_points(client, round).await?;
+        // W820 K02: the game adds the bonus once per round (Pilot+0x14).
+        if let crate::command::tx::TxCommand::RoundPoints { status: 0, points, .. } = &tx {
+            checks::credit_round_bonus(&self.pool, client.xuid, round as i16, i64::from(*points)).await?;
+        }
+        Ok(tx)
     }
 
     // Missions
@@ -181,10 +192,15 @@ impl CampaignCore for SbCampaignCore {
         faction: Faction,
         pilot_data: PilotData,
     ) -> CommandResult {
+        // W820 K02: a new pilot starts with the start value.
+        let pilot_data = checks::check_new_pilot(&self.pool, client.xuid, pilot_data).await?;
         command::new_user_info(client, pilot_name, xlive_name, faction, pilot_data).await
     }
     async fn update_pilot(&self, client: &mut Client, pilot_data: PilotData) -> CommandResult {
-        command::set_user_info(client, pilot_data).await
+        let tx = command::set_user_info(client, pilot_data).await?;
+        // W820 K02: supply points against the account (corrects the stored record).
+        checks::check_save(&self.pool, client.xuid, &pilot_data, chrono::Utc::now()).await?;
+        Ok(tx)
     }
     async fn delete_pilot(&self, client: &mut Client) -> CommandResult {
         command::del_user_info(client).await
@@ -198,12 +214,23 @@ impl CampaignCore for SbCampaignCore {
         command::vt_owned(client).await
     }
     async fn add_vts(&self, client: &mut Client, vt_list: VTIDList) -> CommandResult {
-        command::vt_add(client, vt_list).await
+        // W820 K02: catalog, campaign rules (W821), price.
+        let check = checks::check_purchase(&self.pool, client.xuid, client.faction, &vt_list, chrono::Utc::now()).await?;
+        if let checks::PurchaseCheck::Refused { refuse: true, reason } = check {
+            return Err(ClientError::Runtime(format!("vt_add refused: {reason}")));
+        }
+        let tx = command::vt_add(client, vt_list).await?;
+        if let checks::PurchaseCheck::Ok { price } = check {
+            checks::purchase_done(&self.pool, client.xuid, price).await?;
+        }
+        Ok(tx)
     }
     async fn remove_vts(&self, client: &mut Client, vt_list: VTEntryList) -> CommandResult {
         command::vt_del(client, vt_list).await
     }
     async fn capture_vts(&self, client: &mut Client, pilot_name: String, vt_list: VTEntryList) -> CommandResult {
+        // W820 K02: only enemy VTs of the same battle.
+        let vt_list = checks::check_capture(&self.pool, client.xuid, client.faction, vt_list, chrono::Utc::now()).await?;
         command::vt_capture(client, pilot_name, vt_list).await
     }
     async fn sortie_vts(&self, client: &mut Client, vt_list: VTEntryList) -> CommandResult {
@@ -275,7 +302,14 @@ impl CampaignCore for SbCampaignCore {
         vt_list: VTIDList,
         pilot_data: PilotData,
     ) -> CommandResult {
-        command::award_claim(client, round, turn, vt_list, pilot_data).await
+        let categories = checks::award_categories(&self.pool, client.xuid, round as i16, turn as i16).await?;
+        let tx = command::award_claim(client, round, turn, vt_list, pilot_data).await?;
+        // W820 K02: credit the award, then check the stored record.
+        if let crate::command::tx::TxCommand::AwardClaim { status: 0, .. } = &tx {
+            checks::credit_award(&self.pool, client.xuid, categories, turn != 0).await?;
+            checks::check_save(&self.pool, client.xuid, &pilot_data, chrono::Utc::now()).await?;
+        }
+        Ok(tx)
     }
 
     // Trading

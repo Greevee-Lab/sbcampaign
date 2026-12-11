@@ -160,6 +160,7 @@ async fn command<C: CampaignCore + GatewayCore>(
         return Ok(not_applied_answer(&rx).expect("results have an answer"));
     }
 
+    let paired = crate::campaign_core::checks::config().paired_results;
     // What the ledger needs, taken before the command is moved.
     let record = match &rx {
         RxCommand::AddUserPoint { round, turn, map, points } => Some(ResultRecord {
@@ -171,6 +172,7 @@ async fn command<C: CampaignCore + GatewayCore>(
             map: *map,
             faction: client.faction,
             points: points.to_vec(),
+            applied: true,
         }),
         RxCommand::AddMissionPoint { round, turn, map, points, faction } => Some(ResultRecord {
             identity_id: identity.identity_id,
@@ -181,6 +183,8 @@ async fn command<C: CampaignCore + GatewayCore>(
             map: *map,
             faction: *faction,
             points: vec![*points],
+            // W820 K01: war points wait for the pairing of their battle.
+            applied: !paired,
         }),
         _ => None,
     };
@@ -206,7 +210,11 @@ async fn command<C: CampaignCore + GatewayCore>(
         other => other,
     };
 
-    let result = dispatch(core, client, rx).await;
+    // W820 K01: war points are applied when their battle is settled.
+    let result = match rx {
+        RxCommand::AddMissionPoint { .. } if paired => Ok(TxCommand::AddMissionPoint { status: 0 }),
+        rx => dispatch(core, client, rx).await,
+    };
     match &result {
         Ok(_) => {
             audit(gw, identity, write, "ok").await;

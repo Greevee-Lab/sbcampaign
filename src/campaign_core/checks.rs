@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! W820 K02: the server checks what has value in the campaign (#207,
+//! Konzept §3.4, §7): supply points, purchases and captured VTs.
+//!
+//! Configuration `[server_checks]` (all off by default, so a running season
+//! is not changed; the campaign release switches them on):
+//!
+//! ```toml
+//! [server_checks]
+//! paired_results = true   # K01: war points only for scored battles (battle.rs)
+//! jar_war_points = true   # K03: accept JAR war point reports (needs paired_results)
+//! mode = "observe"        # K02: "off" | "observe" (audit only) | "enforce"
+//! pay_margin_pct = 0      # K02: headroom on the computed mission pay (calibration)
+//! pay_margin_abs = 0
+//! # VT value (eng_data +0xA0) and generation (1..3) per VT type. Game data:
+//! # kept in the server configuration, not in the repository.
+//! vt = { "0" = [10, 1], "3" = [90, 3] }
+//! ```
+//!
+//! **Supply point account** (`sp_account`): the server keeps an upper
+//! bound of each pilot's supply points (`Pilot+0x464`, u32 LE): start value,
+//! plus the highest mission pay the game can have paid for each battle,
+//! plus awards and the round-end bonus, minus purchases, never below the
+//! game's minimum of 5 000. The game computes the pay itself and saves the
+//! pilot (0x5024) before it reports the battle (0x5026); a save while a
+//! battle of the pilot is not settled yet waits for the settlement. A
+//! stored value above the bound is corrected to the bound and audited
+//! (`enforce`) or only audited (`observe`, rollout step 1 of #207).
+//!
+//! **Purchases**: the VT must be in the shop catalog of the pilot's side and
+//! released for the current turn; [`purchase_rules`] (release and purchase
+//! limits, W821) must allow it; the price must be covered.
+//!
+//! **Captures**: only enemy VTs that were sortied in the same battle (a
+//! sortie of the owner within the window of the capturer's own sortie,
+//! `battle_vt`), lost there, and not captured yet.
+
+use super::battle::SettledPilot;
+use crate::client::Faction;
+use crate::command::VTEntryList;
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, PgPool};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+/// Supply points of a new pilot (game code, KONZEPT_KAMPAGNE_VERLAUF §4.6a).
+pub const START_SP: i64 = 5_000;
+/// The game raises supply points below this (game code `0x117F36`).
+pub const FLOOR_SP: i64 = 5_000;
+/// Offset of the supply points in the pilot record.
+pub const SP_OFFSET: usize = 0x464;
+/// The game caps supply points here (`0xEEB20`).
+pub const SP_CAP: i64 = 999_999_999;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Off,
+    Observe,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerChecks {
+    pub paired_results: bool,
+    pub jar_war_points: bool,
+    pub mode: Mode,
+    pub pay_margin_pct: i64,
+    pub pay_margin_abs: i64,
+    /// VT type -> (value, generation).
+    pub vt: HashMap<i16, (i64, i64)>,
+}
+
+impl ServerChecks {
+    pub fn from_toml(root: &toml::Table) -> Result<Self, String> {
+        let mut c = ServerChecks::default();
+        let Some(t) = root.get("server_checks") else { return Ok(c) };
+        let t = t.as_table().ok_or("server_checks: not a table")?;
+        let flag = |name: &str| -> Result<bool, String> {
+            match t.get(name) {
+                None => Ok(false),
+                Some(v) => v.as_bool().ok_or_else(|| format!("server_checks.{name} must be true or false")),
+            }
+        };
+        let int = |name: &str| -> Result<i64, String> {
+            match t.get(name) {
+                None => Ok(0),
+                Some(v) => v
+                    .as_integer()
+                    .filter(|i| (0..=1_000_000).contains(i))
+                    .ok_or_else(|| format!("server_checks.{name} must be an integer 0..1000000")),
+            }
+        };
+        c.paired_results = flag("paired_results")?;
+        c.jar_war_points = flag("jar_war_points")?;
+        if c.jar_war_points && !c.paired_results {
+            return Err("server_checks.jar_war_points needs paired_results (the side of a JAR pilot comes from the pairing)".into());
+        }
+        c.mode = match t.get("mode").map(|v| v.as_str()) {
+            None | Some(Some("off")) => Mode::Off,
+            Some(Some("observe")) => Mode::Observe,
+            Some(Some("enforce")) => Mode::Enforce,
+            _ => return Err("server_checks.mode must be \"off\", \"observe\" or \"enforce\"".into()),
+        };
+        c.pay_margin_pct = int("pay_margin_pct")?;
+        c.pay_margin_abs = int("pay_margin_abs")?;
+        if let Some(vt) = t.get("vt") {
+            let vt = vt.as_table().ok_or("server_checks.vt: not a table")?;
+            for (k, v) in vt {
+                let ty: i16 = k.parse().map_err(|_| format!("server_checks.vt: bad VT type {k:?}"))?;
+                let pair = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a[0].as_integer()?, a[1].as_integer()?)));
+                match pair {
+                    Some((value, generation)) if (1..=1000).contains(&value) && (1..=3).contains(&generation) => {
+                        c.vt.insert(ty, (value, generation));
+                    }
+                    _ => return Err(format!("server_checks.vt.{k} must be [value 1..1000, generation 1..3]")),
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// The gateway accepts JAR war point reports (K03).
+    pub fn accept_jar_war_points(&self) -> bool {
+        self.paired_results && self.jar_war_points
+    }
+}
+
+static CHECKS: OnceLock<ServerChecks> = OnceLock::new();
+
+/// Read `[server_checks]` once at start.
+pub fn init(root: &toml::Table) -> Result<(), String> {
+    let c = ServerChecks::from_toml(root)?;
+    let _ = CHECKS.set(c);
+    Ok(())
+}
+
+/// The configuration (all off when [`init`] was not called).
+pub fn config() -> &'static ServerChecks {
+    CHECKS.get_or_init(ServerChecks::default)
+}
+
+// ---- Mission pay (pure) ------------------------------------------------------
+
+/// Highest mission pay the game can have credited for one battle, or None
+/// when it cannot be bounded (VT values missing, own or enemy VT unknown
+/// although the pilot reported kills).
+///
+/// Game formula (KONZEPT_KAMPAGNE_VERLAUF §4.6a, RE `0xF3AC0`/`0xFED73`):
+/// 5 000 base + 3 000 for a win (1 000 otherwise) + base captures × 500
+/// (win) or × 100 + per kill ⌊V_enemy² × k / V_own⌋ × g with k = 50 (win)
+/// or 10 and g = 1 + generation gap when the enemy is of a higher
+/// generation. Every kill is counted with the most valuable enemy VT of the
+/// battle. The damage share and the item bonuses of the game are not
+/// resolved yet (open RE questions); `pay_margin_*` covers them.
+pub fn mission_pay_max(c: &ServerChecks, p: &SettledPilot) -> Option<i64> {
+    let st = |i: usize| p.points.get(i).copied().unwrap_or(0).max(0);
+    let won = p.won.unwrap_or(false);
+    let kills = st(2);
+    let base_caps = st(7);
+    let mut pay = 5_000 + if won { 3_000 } else { 1_000 } + base_caps * if won { 500 } else { 100 };
+    if kills > 0 {
+        let (own_v, own_g) = *c.vt.get(&p.own_vt?)?;
+        let k = if won { 50 } else { 10 };
+        let mut best = None;
+        for t in &p.enemy_vts {
+            let (v, g) = *c.vt.get(t)?;
+            let gap = if g > own_g { 1 + g - own_g } else { 1 };
+            let per = v * v * k / own_v * gap;
+            best = best.max(Some(per));
+        }
+        pay += kills * best?;
+    }
+    Some(pay + pay * c.pay_margin_pct / 100 + c.pay_margin_abs)
+}
+
+/// Supply points in a pilot record.
+pub fn sp_of(pilot: &[u8]) -> Option<i64> {
+    let b = pilot.get(SP_OFFSET..SP_OFFSET + 4)?;
+    Some(i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+}
+
+/// Set the supply points in a pilot record.
+pub fn set_sp(pilot: &mut [u8], sp: i64) {
+    let v = sp.clamp(0, SP_CAP) as u32;
+    if let Some(b) = pilot.get_mut(SP_OFFSET..SP_OFFSET + 4) {
+        b.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+// ---- W821 hook -----------------------------------------------------------------
+
+/// A purchase refused by the campaign rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurchaseRefusal {
+    /// Short reason code for the audit, e.g. "not_released", "limit".
+    pub reason: &'static str,
+}
+
+/// W821: release (Freigabe) and purchase limits (Kaufgrenzen) of the
+/// campaign rules (Konzept §3.2, §4). Called for every purchase before the
+/// stock is taken, after the catalog check, in the purchase's transaction.
+/// `vts` = (type, count). Today: everything is allowed; W821 fills this in.
+pub async fn purchase_rules(
+    _conn: &mut PgConnection,
+    _player: Uuid,
+    _faction: &str,
+    _period: (i16, i16),
+    _vts: &[(i16, i64)],
+) -> Result<(), PurchaseRefusal> {
+    Ok(())
+}
+
+// ---- Database ------------------------------------------------------------------
+
+async fn audit(conn: &mut PgConnection, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO audit_log (source, action, player_id, detail, outcome) VALUES ('server-checks', $1, $2, $3, $4)")
+        .bind(action)
+        .bind(player)
+        .bind(detail)
+        .bind(match config().mode {
+            Mode::Enforce => "enforce",
+            _ => "observe",
+        })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow, Debug, Clone)]
+struct Account {
+    bound: i64,
+    pending_reported: Option<i64>,
+    pending_spent: i64,
+    bonus_round: Option<i16>,
+}
+
+async fn account(conn: &mut PgConnection, player: Uuid) -> Result<Option<Account>, sqlx::Error> {
+    sqlx::query_as("SELECT bound, pending_reported, pending_spent, bonus_round FROM sp_account WHERE player_id = $1 FOR UPDATE")
+        .bind(player)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO sp_account (player_id, bound, pending_reported, pending_spent, bonus_round)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (player_id) DO UPDATE SET bound = excluded.bound, pending_reported = excluded.pending_reported,
+             pending_spent = excluded.pending_spent, bonus_round = excluded.bonus_round, updated_at = now()",
+    )
+    .bind(player)
+    .bind(a.bound.clamp(0, SP_CAP))
+    .bind(a.pending_reported)
+    .bind(a.pending_spent)
+    .bind(a.bonus_round)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The pilot has a battle the server has not settled yet: a result in an
+/// open battle, or a sortie without result within the sortie window.
+async fn battle_pending(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM gateway_result g JOIN battle b ON b.battle_id = g.battle_id
+                        WHERE g.player_id = $1 AND b.settled_at IS NULL)
+             OR EXISTS (SELECT 1 FROM battle_vt v WHERE v.player_id = $1 AND v.result_id IS NULL
+                        AND v.sortied_at > $2 - make_interval(mins => $3) AND v.sortied_at <= $2)",
+    )
+    .bind(player)
+    .bind(now)
+    .bind(crate::core_api::gateway::SORTIE_WINDOW_MINUTES)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Write the corrected supply points into the stored pilot record.
+async fn correct_stored(conn: &mut PgConnection, player: Uuid, sp: i64) -> Result<(), sqlx::Error> {
+    let v = sp.clamp(0, SP_CAP) as u32;
+    sqlx::query("UPDATE accounts SET pilot = overlay(pilot PLACING $2 FROM $3 FOR 4) WHERE xuid = $1 AND pilot IS NOT NULL")
+        .bind(player)
+        .bind(v.to_le_bytes().to_vec())
+        .bind(SP_OFFSET as i32 + 1)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// What a pilot save did to the supply points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveCheck {
+    Off,
+    /// First save the server sees: the value becomes the bound.
+    Baseline,
+    Ok,
+    /// Waits for the settlement of a battle.
+    Pending,
+    /// Above the bound: audited (observe) and corrected to this value (enforce).
+    OverBound { reported: i64, allowed: i64 },
+}
+
+/// Compare a stored value with the account; `spent` = purchases since the
+/// value was saved (already taken off the bound).
+async fn compare(conn: &mut PgConnection, player: Uuid, a: &mut Account, reported: i64, spent: i64) -> Result<SaveCheck, sqlx::Error> {
+    let allowed = (a.bound + spent).max(FLOOR_SP);
+    a.pending_reported = None;
+    a.pending_spent = 0;
+    if reported <= allowed {
+        a.bound = reported - spent;
+        return Ok(SaveCheck::Ok);
+    }
+    audit(conn, "sp_over_bound", player, format!("reported {reported} allowed {allowed}")).await?;
+    if config().mode == Mode::Enforce {
+        correct_stored(conn, player, allowed).await?;
+        a.bound = allowed - spent;
+    } else {
+        // Observe: measure every save on its own (calibration).
+        a.bound = reported - spent;
+    }
+    Ok(SaveCheck::OverBound { reported, allowed })
+}
+
+/// A pilot record was stored (SetUserInfo, AwardClaim): check its supply
+/// points against the account. Run after the record is stored.
+pub async fn check_save(pool: &PgPool, player: Uuid, pilot: &[u8], now: DateTime<Utc>) -> Result<SaveCheck, sqlx::Error> {
+    if config().mode == Mode::Off {
+        return Ok(SaveCheck::Off);
+    }
+    let Some(reported) = sp_of(pilot) else { return Ok(SaveCheck::Off) };
+    let mut tx = pool.begin().await?;
+    let r = match account(&mut tx, player).await? {
+        None => {
+            let a = Account { bound: reported, pending_reported: None, pending_spent: 0, bonus_round: None };
+            store(&mut tx, player, &a).await?;
+            audit(&mut tx, "sp_baseline", player, format!("reported {reported}")).await?;
+            SaveCheck::Baseline
+        }
+        Some(mut a) => {
+            let r = if battle_pending(&mut tx, player, now).await? {
+                a.pending_reported = Some(reported);
+                a.pending_spent = 0;
+                SaveCheck::Pending
+            } else {
+                compare(&mut tx, player, &mut a, reported, 0).await?
+            };
+            store(&mut tx, player, &a).await?;
+            r
+        }
+    };
+    tx.commit().await?;
+    Ok(r)
+}
+
+/// A new pilot (NewUserInfo): supply points must be the start value.
+/// Returns the record to store (corrected in `enforce`).
+pub async fn check_new_pilot(pool: &PgPool, player: Uuid, mut pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
+    let c = config();
+    if c.mode == Mode::Off {
+        return Ok(pilot);
+    }
+    let reported = sp_of(&pilot).unwrap_or(0);
+    let mut tx = pool.begin().await?;
+    if reported != START_SP {
+        audit(&mut tx, "sp_new_pilot", player, format!("reported {reported} start {START_SP}")).await?;
+        if c.mode == Mode::Enforce {
+            set_sp(&mut pilot, START_SP);
+        }
+    }
+    let bound = if c.mode == Mode::Enforce { START_SP } else { reported };
+    store(&mut tx, player, &Account { bound, pending_reported: None, pending_spent: 0, bonus_round: None }).await?;
+    tx.commit().await?;
+    Ok(pilot)
+}
+
+/// Credit something the server knows the game adds (award, round bonus).
+async fn credit(conn: &mut PgConnection, player: Uuid, amount: i64) -> Result<(), sqlx::Error> {
+    if let Some(mut a) = account(conn, player).await? {
+        a.bound = (a.bound + amount).min(SP_CAP);
+        store(conn, player, &a).await?;
+    }
+    Ok(())
+}
+
+/// AwardClaim: credit the award's supply points before the stored record is
+/// checked. Upper bound: every ranked category with the highest amount of
+/// the list (turn awards `turn_points`, round awards `round_points`).
+pub async fn credit_award(pool: &PgPool, player: Uuid, ranked_categories: i64, is_turn: bool) -> Result<(), sqlx::Error> {
+    if config().mode == Mode::Off {
+        return Ok(());
+    }
+    let cfg = crate::get_config();
+    let list = if is_turn { &cfg.turn_points } else { &cfg.round_points };
+    let amount = ranked_categories * i64::from(list.iter().copied().max().unwrap_or(0));
+    let mut tx = pool.begin().await?;
+    credit(&mut tx, player, amount).await?;
+    tx.commit().await
+}
+
+/// Ranked categories of the open award of a pilot (before the claim).
+pub async fn award_categories(pool: &PgPool, player: Uuid, round: i16, turn: i16) -> Result<i64, sqlx::Error> {
+    let ranks: Option<(Option<i32>, Option<i32>, Option<i32>, Option<i32>)> =
+        sqlx::query_as("SELECT rank1, rank2, rank3, rank4 FROM awards WHERE xuid = $1 AND round = $2 AND turn = $3")
+            .bind(player)
+            .bind(round)
+            .bind(turn)
+            .fetch_optional(pool)
+            .await?;
+    Ok(ranks.map_or(0, |(a, b, c, d)| [a, b, c, d].iter().filter(|r| r.is_some()).count() as i64))
+}
+
+/// RoundPoints (SupplyPoint 0x1028): the game adds the bonus once per round
+/// and pilot (`Pilot+0x14`); the account credits it once per round.
+pub async fn credit_round_bonus(pool: &PgPool, player: Uuid, round: i16, amount: i64) -> Result<(), sqlx::Error> {
+    if config().mode == Mode::Off {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    if let Some(mut a) = account(&mut tx, player).await?
+        && a.bonus_round.is_none_or(|r| r < round)
+    {
+        a.bound = (a.bound + amount).min(SP_CAP);
+        a.bonus_round = Some(round);
+        store(&mut tx, player, &a).await?;
+    }
+    tx.commit().await
+}
+
+/// A settled battle (battle.rs): add each pilot's highest mission pay to his
+/// account, then check a save that waited for it.
+pub async fn credit_battle(conn: &mut PgConnection, battle_id: i64, pilots: &[SettledPilot], now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let c = config();
+    if c.mode == Mode::Off {
+        return Ok(());
+    }
+    for p in pilots {
+        let Some(mut a) = account(conn, p.player_id).await? else { continue };
+        match mission_pay_max(c, p) {
+            Some(pay) => a.bound = (a.bound.max(FLOOR_SP) + pay).min(SP_CAP),
+            None => {
+                // Cannot be bounded: accept the next value as it comes.
+                audit(conn, "sp_pay_unknown", p.player_id, format!("battle {battle_id}")).await?;
+                a.bound = SP_CAP;
+            }
+        }
+        // The battle itself is settled in this transaction already.
+        if let Some(reported) = a.pending_reported
+            && !battle_pending(conn, p.player_id, now).await?
+        {
+            let spent = a.pending_spent;
+            compare(conn, p.player_id, &mut a, reported, spent).await?;
+        }
+        store(conn, p.player_id, &a).await?;
+    }
+    Ok(())
+}
+
+/// Why a purchase was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurchaseCheck {
+    Off,
+    Ok { price: i64 },
+    /// Refused (enforce) or only audited (observe, `refuse = false`).
+    Refused { reason: &'static str, refuse: bool },
+}
+
+/// VtAdd: catalog, campaign rules (W821), price against the account. Run
+/// before the purchase; [`purchase_done`] books it afterwards.
+pub async fn check_purchase(pool: &PgPool, player: Uuid, faction: Faction, types: &[u16], now: DateTime<Utc>) -> Result<PurchaseCheck, sqlx::Error> {
+    let c = config();
+    if c.mode == Mode::Off || types.is_empty() {
+        return Ok(PurchaseCheck::Off);
+    }
+    let faction = faction_text(faction);
+    let mut counts: Vec<(i16, i64)> = Vec::new();
+    for &t in types {
+        match counts.iter_mut().find(|e| e.0 == t as i16) {
+            Some(e) => e.1 += 1,
+            None => counts.push((t as i16, 1)),
+        }
+    }
+    let mut tx = pool.begin().await?;
+    let period: (i16, i16) = sqlx::query_as("SELECT round, turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1")
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or((0, 0));
+    let refuse = c.mode == Mode::Enforce;
+    let mut price = 0i64;
+    let mut reason = None;
+    for &(t, n) in &counts {
+        let cost: Option<i32> = sqlx::query_scalar("SELECT cost FROM shop WHERE \"type\" = $1 AND faction::text = $2 AND turn <= $3")
+            .bind(t)
+            .bind(faction)
+            .bind(period.1)
+            .fetch_optional(&mut *tx)
+            .await?;
+        match cost {
+            Some(cost) => price += i64::from(cost) * n,
+            None => reason = reason.or(Some("not_in_catalog")),
+        }
+    }
+    if reason.is_none()
+        && let Err(r) = purchase_rules(&mut tx, player, faction, period, &counts).await
+    {
+        reason = Some(r.reason);
+    }
+    if reason.is_none() {
+        let available = match account(&mut tx, player).await? {
+            None => None, // no save seen yet: nothing to compare with
+            Some(a) => Some(match a.pending_reported {
+                // The pay of an unsettled battle is not known yet: the
+                // game's own value, checked at the settlement.
+                Some(r) if battle_pending(&mut tx, player, now).await? => (r - a.pending_spent).max(FLOOR_SP),
+                _ => a.bound.max(FLOOR_SP),
+            }),
+        };
+        if available.is_some_and(|av| price > av) {
+            reason = Some("price_not_covered");
+        }
+    }
+    let r = match reason {
+        None => PurchaseCheck::Ok { price },
+        Some(reason) => {
+            audit(&mut tx, "purchase_refused", player, format!("{reason} price {price}")).await?;
+            PurchaseCheck::Refused { reason, refuse }
+        }
+    };
+    tx.commit().await?;
+    Ok(r)
+}
+
+/// Book a purchase that went through.
+pub async fn purchase_done(pool: &PgPool, player: Uuid, price: i64) -> Result<(), sqlx::Error> {
+    if config().mode == Mode::Off {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    if let Some(mut a) = account(&mut tx, player).await? {
+        a.bound = a.bound.max(FLOOR_SP) - price;
+        if a.pending_reported.is_some() {
+            a.pending_spent += price;
+        }
+        store(&mut tx, player, &a).await?;
+    }
+    tx.commit().await
+}
+
+/// VtCapture: the VTs of the list that may be captured. Observe returns the
+/// whole list (refusals audited); enforce only the allowed ones.
+pub async fn check_capture(pool: &PgPool, player: Uuid, faction: Faction, vts: VTEntryList, now: DateTime<Utc>) -> Result<VTEntryList, sqlx::Error> {
+    let c = config();
+    if c.mode == Mode::Off || vts.is_empty() {
+        return Ok(vts);
+    }
+    let faction = faction_text(faction);
+    let total = vts.len();
+    let mut tx = pool.begin().await?;
+    let mut allowed = Vec::with_capacity(total);
+    let mut refused = 0;
+    for vt in vts {
+        // Lost by an enemy (other side, other player, still out on the
+        // sortie) whose sortie with this VT type started within the window
+        // of the capturer's own open sortie: the same battle.
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM garage g
+                 JOIN battle_vt v ON v.player_id = g.xuid AND v.faction = g.faction AND g.\"type\" = ANY (v.vt_types)
+                 JOIN battle_vt me ON me.player_id = $3 AND me.faction::text = $4
+                                  AND me.sortied_at > $5 - make_interval(mins => $6) AND me.sortied_at <= $5
+                 WHERE g.\"type\" = $1 AND g.\"serial\" = $2 AND g.sortied
+                   AND g.xuid <> $3 AND g.faction::text <> $4
+                   AND abs(extract(epoch FROM v.sortied_at - me.sortied_at)) <= $7)",
+        )
+        .bind(vt.id() as i16)
+        .bind(i64::from(vt.serial()))
+        .bind(player)
+        .bind(faction)
+        .bind(now)
+        .bind(crate::core_api::gateway::SORTIE_WINDOW_MINUTES)
+        .bind(super::public::MATCH_WINDOW_SECS as f64)
+        .fetch_one(&mut *tx)
+        .await?;
+        if ok || c.mode != Mode::Enforce {
+            allowed.push(vt);
+        }
+        if !ok {
+            refused += 1;
+        }
+    }
+    if refused > 0 {
+        audit(&mut tx, "capture_refused", player, format!("{refused} of {total}")).await?;
+    }
+    tx.commit().await?;
+    Ok(allowed)
+}
+
+pub fn faction_text(f: Faction) -> &'static str {
+    match f {
+        Faction::None => "none",
+        Faction::Hsd => "hsd",
+        Faction::Prf => "prf",
+        Faction::Rb => "rb",
+        Faction::Jar => "jar",
+    }
+}

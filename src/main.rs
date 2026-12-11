@@ -197,6 +197,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_owned();
 
     CONFIG.set(CampaignConfig::new(&campaign_config)).unwrap();
+    // Fork (W820): [server_checks] (pairing, supply point account, JAR war points).
+    campaign_core::checks::init(&root_config)?;
 
     let database_config = root_config["database"]
         .as_table()
@@ -221,6 +223,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Launch the service task
     let service_handle = tokio::spawn(service::main(cancel_token.clone()));
+    // Fork (W820): settle the battles of the gateway.
+    let battle_handle = tokio::spawn(campaign_core::battle::settle_loop(get_pool().clone(), cancel_token.clone()));
 
     // Launch the listener task to accept new clients
     let client_listener_handle = tokio::spawn(client::listener(listener, cancel_token.clone()));
@@ -258,7 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     cancel_token.cancel();
 
-    let _ = join!(service_handle, client_listener_handle);
+    let _ = join!(service_handle, client_listener_handle, battle_handle);
     if let Some(handle) = core_api_handle {
         let _ = handle.await;
     }

@@ -89,11 +89,14 @@ pub struct Plausibility {
     pub turn_grace: u16,
     /// Entries in a VT list (VtAdd, VtDel, VtSortie, ...).
     pub max_vt_list: usize,
+    /// W820 K03: AddMissionPoint for JAR is accepted (the pairing gives the
+    /// side the mercenary fought for). From `[server_checks]`.
+    pub jar_mission_points: bool,
 }
 
 impl Default for Plausibility {
     fn default() -> Self {
-        Plausibility { max_user_stat: 100_000, max_mission_points: 10_000, max_map: 3, turn_grace: 1, max_vt_list: 64 }
+        Plausibility { max_user_stat: 100_000, max_mission_points: 10_000, max_map: 3, turn_grace: 1, max_vt_list: 64, jar_mission_points: false }
     }
 }
 
@@ -335,7 +338,8 @@ pub fn check(p: &Plausibility, rx: &RxCommand, period: Option<(u16, u16)>, facti
             Ok(())
         }
         RxCommand::AddMissionPoint { round, turn, map, points, faction: for_faction } => {
-            if !matches!(for_faction, Faction::Hsd | Faction::Prf | Faction::Rb) {
+            let jar = p.jar_mission_points && matches!(for_faction, Faction::Jar);
+            if !jar && !matches!(for_faction, Faction::Hsd | Faction::Prf | Faction::Rb) {
                 return Err("bad_faction");
             }
             if !in_period(*round, *turn) {

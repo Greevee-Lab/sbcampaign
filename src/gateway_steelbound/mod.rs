@@ -97,8 +97,11 @@ impl GatewayConfig {
             "1.3" => true,
             other => return Err(format!("gateway_steelbound.tls_min: {other:?} (use \"1.2\" or \"1.3\")")),
         };
-        let limits = Limits::from_toml(t.get("limits").and_then(|v| v.as_table()))
+        let mut limits = Limits::from_toml(t.get("limits").and_then(|v| v.as_table()))
             .map_err(|e| format!("gateway_steelbound.{e}"))?;
+        // W820 K03: JAR war points, see [server_checks].
+        limits.plausibility.jar_mission_points =
+            crate::campaign_core::checks::ServerChecks::from_toml(root)?.accept_jar_war_points();
 
         let upstream_ip = root
             .get("network")
