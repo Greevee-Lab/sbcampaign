@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Tests of the bot plan (K16), the strength table (K18) and the calibration
+//! report (K19): the tables of the Steelbound campaign concept §2.1 and §12.2
+//! come out exactly. Synthetic data only; database tests as in `tests.rs`.
+
+use super::{
+    bot_plan::*,
+    bot_strength::{BUILTIN_TABLE, StrengthTable, StrengthTableError, table},
+    calibration::{self, PlanOutcome, PlayerWindow},
+    tests::{core_pool, test_pool},
+};
+use chrono::{Duration, TimeZone, Utc};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+// ---- Data ------------------------------------------------------------------
+
+/// The shop catalog of the migration (type, side, turn of release, name).
+fn shop() -> Vec<(u16, String, u16, String)> {
+    let sql = include_str!("../../sql/fork/shop_catalog.sql");
+    let mut out = Vec::new();
+    for line in sql.lines().map(str::trim).filter(|l| l.starts_with('(')) {
+        let f: Vec<String> =
+            line.trim_start_matches('(').trim_end_matches([',', ')']).split(',').map(|x| x.trim().trim_matches('\'').to_owned()).collect();
+        out.push((f[0].parse().unwrap(), f[1].clone(), f[6].parse().unwrap(), f[7].clone()));
+    }
+    out
+}
+
+fn catalog() -> Vec<CatalogEntry> {
+    shop()
+        .into_iter()
+        .filter_map(|(t, f, r, _)| Some(CatalogEntry { vt_type: t, side: PlanSide::parse(&f)?, release_turn: r }))
+        .collect()
+}
+
+fn vt(name: &str) -> u16 {
+    shop().into_iter().find(|s| s.3 == name).unwrap_or_else(|| panic!("VT {name}")).0
+}
+
+fn name(t: u16) -> String {
+    shop().into_iter().find(|s| s.0 == t).unwrap().3
+}
+
+fn value(t: u16) -> i32 {
+    vt_data(t).unwrap().value
+}
+
+fn pid(n: u64) -> Uuid {
+    Uuid::from_u64_pair(0x7E57, n)
+}
+
+/// A lobby side: players with their VT names and Elo, number of bots.
+fn side(s: PlanSide, humans: &[(&str, f64)], bots: u8, base: u64) -> (PlanSideRequest, Vec<(Uuid, f64)>) {
+    let hs: Vec<PlanHuman> =
+        humans.iter().enumerate().map(|(i, (v, _))| PlanHuman { player_id: pid(base + i as u64), vt_type: vt(v) }).collect();
+    let elo = humans.iter().enumerate().map(|(i, (_, e))| (pid(base + i as u64), *e)).collect();
+    (PlanSideRequest { side: s, humans: hs, bot_slots: bots }, elo)
+}
+
+fn input(turn: u16, a: (PlanSideRequest, Vec<(Uuid, f64)>), b: (PlanSideRequest, Vec<(Uuid, f64)>)) -> PlanInput {
+    let elo = a.1.iter().chain(b.1.iter()).copied().collect();
+    PlanInput {
+        request: BotPlanRequest { turn, sides: [a.0, b.0] },
+        elo,
+        catalog: catalog(),
+        sorties: [HashMap::new(), HashMap::new()],
+    }
+}
+
+// ---- K18 strength table ----------------------------------------------------
+
+#[test]
+fn strength_table_is_the_w738_curve() {
+    let t = StrengthTable::parse(BUILTIN_TABLE).unwrap();
+    assert_eq!(t.version, "w738-pw8-2026-12-09");
+    assert_eq!(t.vt_factor, 0.0);
+    // §12.1: recruit 1000, veteran 1379, ace 1465, godlike 1475.
+    for (s, e) in [(0, 1000.0), (50, 1088.0), (100, 1379.0), (150, 1465.0), (200, 1465.0), (300, 1475.0)] {
+        assert_eq!(t.elo(s), e, "strength {s}");
+    }
+    // Linear between the points.
+    assert!((t.elo(60) - 1146.2).abs() < 1e-9);
+    assert!((t.elo(120) - 1413.4).abs() < 1e-9);
+    assert_eq!(t.elo(999), 1475.0, "clamped to 300");
+    assert_eq!(StrengthTable::grid().count(), 31);
+    assert_eq!(table().version, t.version, "loaded table = built-in table");
+}
+
+#[test]
+fn strength_table_refuses_broken_files() {
+    let ok = "version = \"v1\"\nbase = 1000\npoints = [[0, 0, 1], [300, 400, 1]]\n";
+    assert!(StrengthTable::parse(ok).is_ok());
+    for (bad, why) in [
+        ("base = 1000\npoints = [[0, 0], [300, 400]]", "no version"),
+        ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [200, 400]]", "no 300"),
+        ("version = \"v1\"\nbase = 1000\npoints = [[10, 0], [300, 400]]", "no 0"),
+        ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [100, 300], [300, 200]]", "falls"),
+        ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [100, 300], [100, 350], [300, 400]]", "repeats"),
+        ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [301, 400]]", "above 300"),
+        ("version = \"v 1\"\nbase = 1000\npoints = [[0, 0], [300, 400]]", "bad version"),
+        ("not toml [", "not TOML"),
+    ] {
+        assert!(matches!(StrengthTable::parse(bad), Err(StrengthTableError::Invalid(_))), "{why}");
+    }
+}
+
+// ---- §12.2 bot strength ----------------------------------------------------
+
+/// One player per entry on side 0 (HSD) / side 1 (PRF), Gen-1 VTs, bots fill
+/// up to 3 per side.
+fn strength_case(a: &[f64], b: &[f64]) -> BotPlan {
+    let ha: Vec<(&str, f64)> = a.iter().map(|&e| ("Vitzh", e)).collect();
+    let hb: Vec<(&str, f64)> = b.iter().map(|&e| ("Falchion", e)).collect();
+    let inp = input(
+        8,
+        side(PlanSide::Hsd, &ha, 3 - a.len() as u8, 1),
+        side(PlanSide::Prf, &hb, 3 - b.len() as u8, 10),
+    );
+    compute_plan(&inp, table(), pid(99)).unwrap()
+}
+
+#[test]
+fn bot_strength_table_of_the_concept() {
+    // §12.2: lobby, own bots, opposing bots, win chance 50 %.
+    let cases: [(&[f64], &[f64], Option<u16>, Option<u16>); 6] = [
+        (&[1379.0], &[], Some(100), Some(100)),
+        (&[1150.0], &[], Some(60), Some(60)),
+        (&[1600.0], &[], Some(120), Some(300)),
+        (&[1500.0], &[1300.0], Some(100), Some(300)),
+        (&[1500.0, 1300.0], &[1400.0], Some(110), Some(110)),
+        (&[1550.0, 1550.0], &[], Some(50), Some(110)),
+    ];
+    for (a, b, sa, sb) in cases {
+        let p = strength_case(a, b);
+        assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (sa, sb), "{a:?} vs {b:?}");
+        assert!((p.win_chance - 0.5).abs() < 0.005, "{a:?} vs {b:?}: {}", p.win_chance);
+    }
+    // Without bots nothing to set, the chance is the players' (§12.1 example: 1450 vs 1350 = 64 %).
+    let inp = input(
+        8,
+        side(PlanSide::Hsd, &[("Vitzh", 1450.0), ("Vitzh", 1450.0), ("Vitzh", 1450.0)], 0, 1),
+        side(PlanSide::Prf, &[("Falchion", 1350.0), ("Falchion", 1350.0), ("Falchion", 1350.0)], 0, 10),
+    );
+    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (None, None));
+    assert!((p.win_chance - 0.64).abs() < 0.001);
+    assert!(!p.at_limit);
+}
+
+#[test]
+fn plan_at_the_limit() {
+    // A strong player alone: the opposing bots reach godlike (300).
+    assert!(strength_case(&[1600.0], &[]).at_limit);
+    assert!(!strength_case(&[1379.0], &[]).at_limit);
+    // A weak player (900): the opposing bots reach the recruit end (0).
+    let weak = strength_case(&[900.0], &[]);
+    assert_eq!((weak.sides[0].bot_strength, weak.sides[1].bot_strength), (Some(30), Some(0)));
+    assert!(weak.at_limit, "{weak:?}");
+    // Players without a rating count as veteran.
+    let mut inp = input(8, side(PlanSide::Hsd, &[("Vitzh", 0.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
+    inp.elo.clear();
+    let p = compute_plan(&inp, table(), pid(3)).unwrap();
+    assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (Some(100), Some(100)));
+}
+
+// ---- §2.1 / §12.3 bot VTs ----------------------------------------------------
+
+fn vts_case(turn: u16, a: (PlanSide, &[&str], u8), b: (PlanSide, &[&str], u8), plan_id: Uuid) -> BotPlan {
+    let ha: Vec<(&str, f64)> = a.1.iter().map(|v| (*v, 1379.0)).collect();
+    let hb: Vec<(&str, f64)> = b.1.iter().map(|v| (*v, 1379.0)).collect();
+    compute_plan(&input(turn, side(a.0, &ha, a.2, 1), side(b.0, &hb, b.2, 10)), table(), plan_id).unwrap()
+}
+
+/// The bots of a side have the VTs (by value, a name may be any type of the
+/// same value of the side) and the sums are as in the table.
+fn assert_bots(p: &BotPlan, i: usize, want: &[&str], sum: i32) {
+    let got: Vec<i32> = p.sides[i].bot_vts.iter().map(|&t| value(t)).collect();
+    let mut exp: Vec<i32> = want.iter().map(|n| value(vt(n))).collect();
+    exp.sort();
+    assert_eq!(got, exp, "side {i}: {:?}", p.sides[i].bot_vts.iter().map(|&t| name(t)).collect::<Vec<_>>());
+    assert_eq!(p.sides[i].vt_sum, sum, "side {i} sum");
+}
+
+#[test]
+fn bot_vt_table_of_the_concept() {
+    use PlanSide::*;
+    // §2.1 table (equal weights: no sorties yet).
+    let p = vts_case(8, (Hsd, &["Vitzh"], 2), (Prf, &[], 3), pid(1));
+    assert_bots(&p, 0, &["m-Vitzh", "m-Vitzh"], 30);
+    assert_bots(&p, 1, &["Decider Volcanic"; 3], 45);
+    let p = vts_case(8, (Prf, &["Quasar"], 2), (Hsd, &[], 3), pid(2));
+    assert_bots(&p, 0, &["Prominence M1", "Quasar"], 210);
+    assert_bots(&p, 1, &["Regal Dress A"; 3], 210);
+    let p = vts_case(8, (Hsd, &["Vitzh"], 2), (Prf, &["Quasar"], 2), pid(3));
+    assert_bots(&p, 0, &["Garpike", "Garpike"], 120);
+    assert_bots(&p, 1, &["Decider Volcanic", "Decider"], 120);
+    let p = vts_case(6, (Prf, &["Blade", "Prominence M1"], 1), (Hsd, &["Garpike"], 2), pid(4));
+    assert_bots(&p, 0, &["Prominence M1"], 115);
+    assert_bots(&p, 1, &["Scare Face A1", "Maelstrom"], 115);
+    let p = vts_case(7, (Rb, &["Colt"], 2), (Hsd, &["Regal Dress N"], 2), pid(5));
+    assert_bots(&p, 0, &["Sheepdog", "Siegeszug"], 119);
+    assert_bots(&p, 1, &["m-Vitzh", "Maelstrom"], 120);
+    let p = vts_case(5, (Prf, &["Jaralaccs N"], 2), (Hsd, &["Maelstrom", "Scare Face II"], 1), pid(6));
+    assert_bots(&p, 0, &["Blade", "Prominence M1"], 120);
+    assert_bots(&p, 1, &["Maelstrom"], 120);
+    let p = vts_case(1, (Hsd, &["Vitzh", "Vortex"], 1), (Prf, &["Falchion"], 2), pid(7));
+    assert_bots(&p, 0, &["Vortex"], 30);
+    assert_bots(&p, 1, &["Decider", "Decider"], 60);
+}
+
+#[test]
+fn bot_vts_follow_the_rules() {
+    use PlanSide::*;
+    for seed in 0..40 {
+        // Alone in a Vitzh = only Gen-1 bots, never above the strongest player VT.
+        let p = vts_case(8, (Hsd, &["Vitzh"], 2), (Prf, &[], 3), pid(seed));
+        for s in &p.sides {
+            for &t in &s.bot_vts {
+                assert_eq!(vt_data(t).unwrap().generation, 1, "{}", name(t));
+            }
+        }
+        // Only the side's own catalog, released, no prizes, no Jaralaccs.
+        let p = vts_case(8, (Rb, &["Colt"], 4), (Hsd, &["Regal Dress A"], 2), pid(seed));
+        let cat = catalog();
+        for (i, s) in [(0, Rb), (1, Hsd)] {
+            for &t in &p.sides[i].bot_vts {
+                let c = cat.iter().find(|c| c.vt_type == t).unwrap();
+                assert!(c.side == s && c.release_turn <= 8 && !ROUND_PRIZES.contains(&t), "{}", name(t));
+            }
+        }
+    }
+    // Turn 1: no Gen 2 at all.
+    let cands = candidates(&catalog(), Prf, 1, 85);
+    assert_eq!(cands.iter().map(|c| name(c.vt_type)).collect::<Vec<_>>(), ["Falchion", "Decider"]);
+    // RB before turn 3: nothing released.
+    assert!(candidates(&catalog(), Rb, 2, 20).is_empty());
+    let mut inp = input(2, side(Rb, &[("Colt", 1379.0)], 2, 1), side(Hsd, &[("Vitzh", 1379.0)], 2, 10));
+    inp.request.sides[0].humans[0].vt_type = vt("Colt");
+    assert_eq!(compute_plan(&inp, table(), pid(1)).unwrap_err(), BotPlanError::Invalid("a side with bots has no released VT"));
+}
+
+#[test]
+fn weights_of_the_campaign() {
+    let cands = candidates(&catalog(), PlanSide::Prf, 6, 65);
+    // No sorties: equal weights.
+    let w = weights(&cands, &HashMap::new());
+    assert!(w.values().all(|&x| (x - 1.0 / cands.len() as f64).abs() < 1e-12));
+    // §12.3 example (turn 6): PRF flies 40 % Blade, 25 % M1, 20 % Decider, rest spread.
+    let counts = HashMap::from([
+        (vt("Blade"), 40),
+        (vt("Prominence M1"), 25),
+        (vt("Decider"), 20),
+        (vt("Falchion"), 4),
+        (vt("Decider Volcanic"), 3),
+        (vt("Rapier"), 3),
+        (vt("Prominence M2"), 3),
+        (vt("Quasar"), 2), // not a candidate (turn 6), still part of the side's sorties
+    ]);
+    let w = weights(&cands, &counts);
+    assert!((w[&vt("Blade")] - 0.40).abs() < 1e-12);
+    assert!((w[&vt("Falchion")] - 0.05).abs() < 1e-12, "Gen 1 at least 5 %");
+    assert!((w[&vt("Decider Volcanic")] - 0.05).abs() < 1e-12, "Gen 1 at least 5 %");
+    assert!((w[&vt("Rapier")] - 0.03).abs() < 1e-12);
+    assert!((w[&vt("Prominence M3")] - MIN_WEIGHT_OTHER).abs() < 1e-12, "never flown");
+
+    // A PRF bot next to a player in a Blade gets Blade or M1 rather than a
+    // Decider Volcanic or a Rapier, with the same balance.
+    let lobby = |counts: HashMap<u16, u32>, opp: &str| {
+        let mut inp = input(6, side(PlanSide::Prf, &[("Blade", 1379.0)], 2, 1), side(PlanSide::Hsd, &[(opp, 1379.0)], 2, 10));
+        inp.sorties[0] = counts;
+        compute_plan(&inp, table(), pid(5)).unwrap()
+    };
+    let flat = lobby(HashMap::new(), "Scare Face");
+    assert_eq!(flat.sides[0].bot_vts, [vt("Decider Volcanic"); 2]);
+    let real = lobby(counts.clone(), "Scare Face");
+    assert_eq!(real.sides[0].bot_vts, [vt("Decider"); 2], "what PRF flies, 15 -> 20 each");
+    let flat = lobby(HashMap::new(), "Garpike");
+    assert_eq!(flat.sides[0].bot_vts, [vt("Rapier"); 2]);
+    let real = lobby(counts, "Garpike");
+    assert_eq!(real.sides[0].bot_vts, [vt("Prominence M1"); 2]);
+    assert_eq!(real.sides[0].vt_sum, real.sides[1].vt_sum, "balance kept: {real:?}");
+
+    // Window: 7 days back, not before the turn began.
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+    assert_eq!(weight_since(now, None), now - Duration::days(7));
+    let monday = Utc.with_ymd_and_hms(2026, 12, 7, 6, 0, 0).unwrap();
+    assert_eq!(weight_since(now, Some(monday)), monday);
+    assert_eq!(weight_since(now, Some(monday - Duration::days(14))), now - Duration::days(7));
+}
+
+// ---- Determinism, checks ---------------------------------------------------
+
+#[test]
+fn plan_is_deterministic_from_its_id() {
+    use PlanSide::*;
+    let inp = input(8, side(Hsd, &[("Vitzh", 1420.0)], 2, 1), side(Prf, &[("Falchion", 1300.0)], 2, 10));
+    let mut seen = std::collections::HashSet::new();
+    for n in 0..64 {
+        let a = compute_plan(&inp, table(), pid(n)).unwrap();
+        let b = compute_plan(&inp, table(), pid(n)).unwrap();
+        assert_eq!(a, b, "same input and plan id = same plan");
+        assert_eq!(a.plan_id, pid(n));
+        assert_eq!(a.table_version, table().version);
+        // Only the type between VTs of the same value may differ.
+        assert_eq!(a.sides[0].vt_sum, compute_plan(&inp, table(), pid(0)).unwrap().sides[0].vt_sum);
+        seen.insert(a.sides[0].bot_vts.clone());
+    }
+    // Vitzh, m-Vitzh and Vortex have the same value: the plan id draws between them.
+    assert!(seen.len() > 1, "{seen:?}");
+    // The stored input gives the same plan back.
+    let back = input_from_json(&serde_json::from_str(&input_to_json(&inp).to_string()).unwrap()).unwrap();
+    assert_eq!(compute_plan(&back, table(), pid(7)).unwrap(), compute_plan(&inp, table(), pid(7)).unwrap());
+}
+
+#[test]
+fn bad_requests_are_refused() {
+    use PlanSide::*;
+    let ok = input(8, side(Hsd, &[("Vitzh", 1379.0)], 2, 1), side(Prf, &[], 3, 10)).request;
+    assert!(check_request(&ok).is_ok());
+    let mut r = ok.clone();
+    r.sides[1].side = Hsd;
+    assert!(check_request(&r).is_err(), "same side twice");
+    let mut r = ok.clone();
+    r.sides[0].bot_slots = 1;
+    assert!(check_request(&r).is_err(), "2 members");
+    let mut r = ok.clone();
+    r.sides[1].bot_slots = 6;
+    assert!(check_request(&r).is_err(), "6 members");
+    let mut r = ok.clone();
+    r.sides[0].humans.clear();
+    r.sides[0].bot_slots = 3;
+    assert!(check_request(&r).is_err(), "only bots");
+    let mut r = ok.clone();
+    r.sides[1].humans.push(r.sides[0].humans[0]);
+    r.sides[1].bot_slots = 2;
+    assert!(check_request(&r).is_err(), "player twice");
+    let mut r = ok.clone();
+    r.sides[0].humans[0].vt_type = 4;
+    assert!(check_request(&r).is_err(), "unknown VT (Dammy)");
+    let mut r = ok;
+    r.turn = 0;
+    assert!(check_request(&r).is_err(), "turn 0");
+}
+
+// ---- K19 calibration ---------------------------------------------------------
+
+#[test]
+fn calibration_summary() {
+    let plans = [
+        PlanOutcome { win_chance: 0.42, at_limit: false, outcome: Some(1.0) },
+        PlanOutcome { win_chance: 0.44, at_limit: true, outcome: Some(0.0) },
+        PlanOutcome { win_chance: 0.50, at_limit: false, outcome: Some(0.5) },
+        PlanOutcome { win_chance: 0.53, at_limit: false, outcome: Some(1.0) },
+        PlanOutcome { win_chance: 0.51, at_limit: true, outcome: None },
+    ];
+    let players: Vec<PlayerWindow> =
+        (0..11).map(|i| PlayerWindow { rating: 1000.0 + 50.0 * f64::from(i), wins: f64::from(i % 3), games: 2 }).collect();
+    let s = calibration::summarize(&plans, &players);
+    assert_eq!((s.plans, s.rated_plans, s.at_limit), (5, 4, 2));
+    assert_eq!(s.bands.iter().map(|b| (b.from_pct, b.plans)).collect::<Vec<_>>(), [(40, 2), (50, 2)]);
+    assert!((s.bands[0].predicted - 0.43).abs() < 1e-12 && (s.bands[0].actual - 0.5).abs() < 1e-12);
+    assert!((s.bands[1].actual - 0.75).abs() < 1e-12);
+    // 11 players: 2, 2, 2, 2, 3 (the rest in the strongest fifth), weakest first.
+    let f: Vec<_> = s.fifths.iter().map(|f| f.unwrap()).collect();
+    assert_eq!(f.iter().map(|f| f.players).collect::<Vec<_>>(), [2, 2, 2, 2, 3]);
+    assert_eq!((f[0].elo_min, f[4].elo_max), (1000.0, 1500.0));
+    assert!((f[0].win_rate - 0.25).abs() < 1e-12, "wins 0 + 1 of 4 battles");
+    // Few players: empty fifths stay empty.
+    let s = calibration::summarize(&[], &players[..3]);
+    assert_eq!(s.fifths.iter().filter(|f| f.is_some()).count(), 3);
+    assert!(s.bands.is_empty());
+    assert_eq!(calibration::band_of(1.0), 19);
+    assert_eq!(calibration::band_of(0.0), 0);
+
+    // The week runs from Monday 06:00 UTC (turn change) to the next.
+    let thu = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+    let (from, to) = calibration::last_week(thu);
+    assert_eq!((from, to), (Utc.with_ymd_and_hms(2026, 11, 30, 6, 0, 0).unwrap(), Utc.with_ymd_and_hms(2026, 12, 7, 6, 0, 0).unwrap()));
+    let early = Utc.with_ymd_and_hms(2026, 12, 7, 5, 59, 0).unwrap();
+    assert_eq!(calibration::last_week(early).1, Utc.with_ymd_and_hms(2026, 11, 30, 6, 0, 0).unwrap());
+    let text = calibration::render(from, to, "v1", &s, &s);
+    assert!(text.contains("admin only") && text.contains("| Elo fifth"));
+}
+
+// ---- Database ----------------------------------------------------------------
+
+#[tokio::test]
+async fn db_bot_plan_is_stored_and_recomputed() {
+    let Some(pool) = test_pool().await else { return };
+    let core = core_pool(&pool).await;
+    let (_, turn, _) = current_turn(&pool).await.unwrap();
+    let turn = u16::try_from(turn).unwrap();
+    let tag = unique();
+    let a = PlanHuman { player_id: Uuid::from_u64_pair(0x7E57_0001, tag), vt_type: vt("Vitzh") };
+    let b = PlanHuman { player_id: Uuid::from_u64_pair(0x7E57_0002, tag), vt_type: vt("Falchion") };
+    let req = BotPlanRequest {
+        turn,
+        sides: [
+            PlanSideRequest { side: PlanSide::Hsd, humans: vec![a], bot_slots: 2 },
+            PlanSideRequest { side: PlanSide::Prf, humans: vec![b], bot_slots: 2 },
+        ],
+    };
+    let plan = bot_plan(&pool, &core, table(), Some(a.player_id), &req).await.unwrap();
+    assert_eq!(plan.turn, turn);
+    assert_eq!(plan.table_version, table().version);
+    let (n, version, chance, limit, host): (i64, String, f64, bool, Option<Uuid>) = sqlx::query_as(
+        "SELECT count(*) OVER (), table_version, win_chance, at_limit, host_player_id FROM battle_plan WHERE plan_id = $1",
+    )
+    .bind(plan.plan_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((n, version.as_str(), limit, host), (1, table().version.as_str(), plan.at_limit, Some(a.player_id)));
+    assert!((chance - plan.win_chance).abs() < 1e-12);
+    // Two veterans without a rating, Gen 1 against Gen 1: 50 %, veteran bots.
+    assert_eq!((plan.sides[0].bot_strength, plan.sides[1].bot_strength), (Some(100), Some(100)));
+
+    // Recompute from the stored input: the same plan.
+    let (stored, again) = recompute_stored_plan(&pool, table(), plan.plan_id).await.unwrap();
+    for k in ["plan_id", "table_version", "turn", "at_limit", "sides"] {
+        if k == "sides" {
+            for i in 0..2 {
+                assert_eq!(stored[k][i]["bot_vts"], again[k][i]["bot_vts"]);
+                assert_eq!(stored[k][i]["bot_strength"], again[k][i]["bot_strength"]);
+            }
+        } else {
+            assert_eq!(stored[k], again[k], "{k}");
+        }
+    }
+    assert!((stored["win_chance"].as_f64().unwrap() - again["win_chance"].as_f64().unwrap()).abs() < 1e-12);
+    let other = StrengthTable { version: "other".into(), ..table().clone() };
+    assert!(matches!(recompute_stored_plan(&pool, &other, plan.plan_id).await, Err(BotPlanError::TableVersion(..))));
+    assert_eq!(recompute_stored_plan(&pool, table(), Uuid::nil()).await.unwrap_err(), BotPlanError::NotFound);
+
+    // The host's turn must be the campaign turn.
+    let mut stale = req.clone();
+    stale.turn = turn + 1;
+    assert!(matches!(bot_plan(&pool, &core, table(), None, &stale).await, Err(BotPlanError::TurnMismatch(..))));
+
+    // Sorties of a side since a time (far in the future, so only this test's rows count).
+    let since = Utc::now() + Duration::days(36_500);
+    for (t, f) in [(vt("Blade"), "prf"), (vt("Blade"), "prf"), (vt("Decider"), "prf"), (vt("Vitzh"), "hsd")] {
+        sqlx::query(
+            "INSERT INTO battle_vt (sortied_at, identity_id, player_id, faction, vt_type, vt_types)
+             VALUES ($1, $2, $3, $4::faction, $5, ARRAY[$5])",
+        )
+        .bind(since + Duration::seconds(1))
+        .bind(Uuid::from_u64_pair(0x7E57_0003, tag))
+        .bind(Uuid::from_u64_pair(0x7E57_0004, tag))
+        .bind(f)
+        .bind(t as i16)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let prf = load_sorties(&pool, PlanSide::Prf, since).await.unwrap();
+    assert_eq!(prf, HashMap::from([(vt("Blade"), 2), (vt("Decider"), 1)]));
+    sqlx::query("DELETE FROM battle_vt WHERE sortied_at > $1").bind(since).execute(&pool).await.unwrap();
+
+    // The catalog of the campaign is the shop: no Jaralaccs side, prizes are filtered by the plan.
+    let cat = load_catalog(&pool).await.unwrap();
+    assert!(cat.len() >= 25 && cat.iter().all(|c| c.vt_type != 16 && c.vt_type != 18));
+}
+
+/// A unique number per test run (no random generator in the dependencies).
+fn unique() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    t ^ (u64::from(std::process::id()) << 40)
+}
+
+#[tokio::test]
+async fn db_calibration_report_is_written_for_admins() {
+    let Some(pool) = test_pool().await else { return };
+    let core = core_pool(&pool).await;
+    let (_, turn, _) = current_turn(&pool).await.unwrap();
+    let tag = unique();
+    let a = Uuid::from_u64_pair(0x7E57_0011, tag);
+    let req = BotPlanRequest {
+        turn: u16::try_from(turn).unwrap(),
+        sides: [
+            PlanSideRequest { side: PlanSide::Hsd, humans: vec![PlanHuman { player_id: a, vt_type: vt("Vitzh") }], bot_slots: 2 },
+            PlanSideRequest { side: PlanSide::Prf, humans: vec![], bot_slots: 3 },
+        ],
+    };
+    let plan = bot_plan(&pool, &core, table(), Some(a), &req).await.unwrap();
+    // The rated battle of the plan: side 0 won.
+    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(a).execute(&core).await.unwrap();
+    let battle = super::rating::RatedBattle {
+        battle_id: (tag & 0x7FFF_FFFF_FFFF) as i64,
+        fought_at: Utc::now(),
+        plan_id: Some(plan.plan_id),
+        sides: [
+            super::rating::RatedSide { humans: vec![a], bots: 2, bot_strength: plan.sides[0].bot_strength, vt_sum: plan.sides[0].vt_sum },
+            super::rating::RatedSide { humans: vec![], bots: 3, bot_strength: plan.sides[1].bot_strength, vt_sum: plan.sides[1].vt_sum },
+        ],
+        outcome: super::rating::Outcome::Won(0),
+    };
+    super::rating::apply_rated_battle(&core, table(), &battle).await.unwrap();
+
+    // The week that holds now (report run a week later).
+    let dir = std::env::temp_dir().join(format!("sbcampaign-w823-calibration-{tag}"));
+    let now = Utc::now() + Duration::days(7);
+    let path = calibration::write_report(&pool, &core, &dir, now).await.unwrap();
+    assert_eq!(path, calibration::report_path(&dir, calibration::last_week(now).0));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("admin only, never public") && text.contains(&table().version));
+    let week = text.split("## Since the start").next().unwrap();
+    assert!(week.contains("| 50-55 % |") || week.contains("| 45-50 % |"), "{week}");
+    assert!(!text.contains(&a.to_string()), "no player ids in the report");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    sqlx::query("DELETE FROM core.rating_event WHERE player_id = $1").bind(a).execute(&core).await.unwrap();
+    sqlx::query("DELETE FROM core.rating WHERE player_id = $1").bind(a).execute(&core).await.unwrap();
+}

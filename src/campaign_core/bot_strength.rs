@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Bot strength table (Steelbound campaign concept §12, package K18).
+//!
+//! The Steelbound bots have a strength slider 0..300 (recruit 0, veteran 100,
+//! ace 200, godlike 300). The bot lab measured an Elo for each strength
+//! (W738, Bradley-Terry over mirrored bot-against-bot runs, smoothed to a
+//! monotone curve). The table maps strength to Elo; between the measured points
+//! it is linear. The internal Elo of the players uses the same scale, with the
+//! bots as fixed anchors (§12.1), and the bot plan picks the strength for a
+//! fair battle (§12.2).
+//!
+//! The table is data with a version: `data/bot_strength_table.toml`, written
+//! by `w738_lab.py elo --table` in the Steelbound repository. It is measured
+//! again whenever the bot AI changes. The server loads it once at start
+//! ([`init`]): the file named in `[bots] strength_table`, or the copy built
+//! into the binary. Every bot plan records the version it was computed with.
+
+use std::sync::OnceLock;
+
+/// The table built into the binary (the versioned file of this repository).
+pub const BUILTIN_TABLE: &str = include_str!("../../data/bot_strength_table.toml");
+
+/// Lowest and highest strength of the slider.
+pub const STRENGTH_MIN: u16 = 0;
+pub const STRENGTH_MAX: u16 = 300;
+/// The bot plan picks strengths on this grid (§12.2: steps of 10).
+pub const STRENGTH_STEP: u16 = 10;
+
+/// Strength 0..300 -> Elo, with version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrengthTable {
+    /// Version of the measurement (recorded in every bot plan).
+    pub version: String,
+    /// Elo of strength 0 (recruit); the curve is relative to it.
+    pub base: f64,
+    /// Factor `c` of the VT difference in the expectation (§12.1); 0 until
+    /// the bot lab measures it (K83).
+    pub vt_factor: f64,
+    /// Measured points (strength, Elo above `base`), strictly increasing in
+    /// strength, non-decreasing in Elo, from 0 to 300.
+    pub points: Vec<(u16, f64)>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum StrengthTableError {
+    #[error("bot strength table: {0}")]
+    Invalid(String),
+}
+
+fn invalid(msg: impl Into<String>) -> StrengthTableError {
+    StrengthTableError::Invalid(msg.into())
+}
+
+impl StrengthTable {
+    /// Parse and check a table (TOML: `version`, `base`, `vt_factor`,
+    /// `points = [[strength, elo, runs], ...]`).
+    pub fn parse(text: &str) -> Result<Self, StrengthTableError> {
+        let root: toml::Table = text.parse().map_err(|e| invalid(format!("not TOML: {e}")))?;
+        let version = root
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_graphic()))
+            .ok_or_else(|| invalid("version missing or not 1..64 printable ASCII characters"))?
+            .to_owned();
+        let num = |v: &toml::Value| v.as_float().or_else(|| v.as_integer().map(|i| i as f64));
+        let base = root.get("base").and_then(num).ok_or_else(|| invalid("base missing"))?;
+        let vt_factor = match root.get("vt_factor") {
+            Some(v) => num(v).ok_or_else(|| invalid("vt_factor is not a number"))?,
+            None => 0.0,
+        };
+        let raw = root.get("points").and_then(|v| v.as_array()).ok_or_else(|| invalid("points missing"))?;
+        let mut points = Vec::with_capacity(raw.len());
+        for p in raw {
+            let row = p.as_array().filter(|r| r.len() >= 2).ok_or_else(|| invalid("a point is not [strength, elo, ...]"))?;
+            let s = row[0]
+                .as_integer()
+                .and_then(|s| u16::try_from(s).ok())
+                .filter(|&s| s <= STRENGTH_MAX)
+                .ok_or_else(|| invalid("strength outside 0..300"))?;
+            let e = num(&row[1]).ok_or_else(|| invalid("elo is not a number"))?;
+            points.push((s, e));
+        }
+        let t = Self { version, base, vt_factor, points };
+        t.check()?;
+        Ok(t)
+    }
+
+    fn check(&self) -> Result<(), StrengthTableError> {
+        let finite = self.base.is_finite() && self.vt_factor.is_finite() && self.points.iter().all(|p| p.1.is_finite());
+        if !finite {
+            return Err(invalid("numbers must be finite"));
+        }
+        if self.points.first().map(|p| p.0) != Some(STRENGTH_MIN) || self.points.last().map(|p| p.0) != Some(STRENGTH_MAX) {
+            return Err(invalid("points must start at strength 0 and end at 300"));
+        }
+        for w in self.points.windows(2) {
+            if w[1].0 <= w[0].0 {
+                return Err(invalid("strengths must increase"));
+            }
+            if w[1].1 < w[0].1 {
+                return Err(invalid("the curve must not fall (isotonic)"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Elo of a bot of this strength (linear between the measured points,
+    /// clamped to 0..300).
+    pub fn elo(&self, strength: u16) -> f64 {
+        let s = strength.min(STRENGTH_MAX);
+        for w in self.points.windows(2) {
+            let ((s0, e0), (s1, e1)) = (w[0], w[1]);
+            if s <= s1 {
+                return self.base + e0 + (e1 - e0) * f64::from(s - s0) / f64::from(s1 - s0);
+            }
+        }
+        self.base + self.points.last().map_or(0.0, |p| p.1)
+    }
+
+    /// Elo of a veteran (strength 100): the start value of every player (§12.1).
+    pub fn veteran(&self) -> f64 {
+        self.elo(100)
+    }
+
+    /// The strength grid of the bot plan: 0, 10, ..., 300.
+    pub fn grid() -> impl Iterator<Item = u16> + Clone {
+        (STRENGTH_MIN..=STRENGTH_MAX).step_by(usize::from(STRENGTH_STEP))
+    }
+}
+
+/// Chance that a team with Elo advantage `d` wins: 1 / (1 + 10^(-d/400)).
+pub fn win_chance(d: f64) -> f64 {
+    1.0 / (1.0 + 10f64.powf(-d / 400.0))
+}
+
+static TABLE: OnceLock<StrengthTable> = OnceLock::new();
+
+/// Load the table once at server start: `[bots] strength_table` (path) if
+/// set, otherwise the built-in copy. A broken table stops the start.
+pub fn init(root: &toml::Table) -> Result<&'static StrengthTable, Box<dyn std::error::Error>> {
+    let path = root.get("bots").and_then(|b| b.get("strength_table")).and_then(|p| p.as_str());
+    let table = match path {
+        Some(p) => StrengthTable::parse(&std::fs::read_to_string(p).map_err(|e| format!("bots.strength_table {p}: {e}"))?)?,
+        None => StrengthTable::parse(BUILTIN_TABLE)?,
+    };
+    Ok(TABLE.get_or_init(|| table))
+}
+
+/// The table loaded at start (the built-in copy if [`init`] did not run, e.g.
+/// in one-shot tools and tests).
+pub fn table() -> &'static StrengthTable {
+    TABLE.get_or_init(|| StrengthTable::parse(BUILTIN_TABLE).expect("built-in bot strength table"))
+}

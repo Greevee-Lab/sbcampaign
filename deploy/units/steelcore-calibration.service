@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Installed by the host admin tool from /opt/steelcore/units (deploy/README.md).
+# No User=/Group=/Slice= lines: the host sets them (user steelcore, steelcore.slice).
+#
+# Oneshot (timer, weekly after the turn change): calibration report of the bot
+# plans of the production database (K19) -> /var/lib/steelcore/status/
+# calibration-<week>.md (mode 0640, admin only, never public; FORK.md
+# "Internal Elo and bot plans"). Read only on the database.
+[Unit]
+Description=steelcore bot plan calibration report (admin only)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/steelcore/releases/current/sbcampaign /etc/steelcore/steelcore.toml --calibration-report
+# Database over the local Unix socket only; no network at all.
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=64M
+TimeoutStartSec=60
+Nice=15
+
+# Sandbox (the host adds User, Group, Slice, ProtectSystem=strict,
+# ProtectHome, PrivateTmp, NoNewPrivileges and ReadWritePaths on top)
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation
+SystemCallErrorNumber=EPERM
+# Admin only: the report is written 0640 into the status directory.
+UMask=0027

@@ -8,11 +8,15 @@
 
 #![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
+pub mod bot_plan;
+pub mod bot_strength;
+pub mod calibration;
 pub mod faction_swap;
 pub mod gateway;
 pub mod identity;
 pub mod profile;
 pub mod public;
+pub mod rating;
 pub mod turn;
 
 #[cfg(test)]
@@ -33,6 +37,10 @@ mod faction_swap_tests;
 mod public_tests;
 #[cfg(test)]
 mod award_tests;
+#[cfg(test)]
+mod rating_tests;
+#[cfg(test)]
+mod bot_plan_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},
@@ -82,6 +90,16 @@ impl SbCampaignCore {
     /// The core pool (schema [`CORE_SCHEMA`]).
     pub fn core_pool(&self) -> &PgPool {
         &self.core
+    }
+
+    /// Bot plan of a campaign battle (K16, `bot_plan_req`), with the strength
+    /// table loaded at start; see [`bot_plan::bot_plan`].
+    pub async fn bot_plan(
+        &self,
+        host: Option<uuid::Uuid>,
+        req: &bot_plan::BotPlanRequest,
+    ) -> Result<bot_plan::BotPlan, bot_plan::BotPlanError> {
+        bot_plan::bot_plan(&self.pool, &self.core, bot_strength::table(), host, req).await
     }
 }
 
