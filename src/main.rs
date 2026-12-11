@@ -200,6 +200,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_owned();
 
     CONFIG.set(CampaignConfig::new(&campaign_config)).unwrap();
+    // Fork (W830): hangar places = VT values of [server_checks] vt (game data, not in the repository).
+    campaign_core::hangar::init(&root_config)?;
 
     let database_config = root_config["database"]
         .as_table()

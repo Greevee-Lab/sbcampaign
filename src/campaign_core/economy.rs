@@ -107,8 +107,8 @@ impl VtClass {
         }
     }
 
-    /// Classes that are handed out by claim and voucher (K08). Until K08 is
-    /// built they keep the upstream stock (`shop.vtstock`).
+    /// Classes that are handed out by claim and voucher (K08,
+    /// [`super::supply`]); the upstream stock (`shop.vtstock`) is not used.
     pub fn by_claim(self) -> bool {
         matches!(self, Self::Gen2Strong | Self::Gen3 | Self::JarClaim)
     }
@@ -195,8 +195,10 @@ pub enum Refusal {
     NotReleased,
     /// Weak Gen 2 / Jaralaccs N limit of the turn or of the garage reached.
     Limit,
-    /// Claim class without stock.
-    NoStock,
+    /// Claim class (strong Gen 2, Gen 3) without a voucher of the pilot (K08).
+    NoVoucher,
+    /// No place left in the pilot's hangar on this side (K10).
+    Hangar,
 }
 
 /// Status byte of the VtAdd answer when not every VT was handed out.
@@ -256,8 +258,9 @@ pub async fn current_turn(c: &mut PgConnection) -> Result<(i16, i16), sqlx::Erro
 ///
 /// **The one entry point for the purchase check** (also for the server check
 /// of W820/K02): catalog of the pilot's side, release by turn, never a round
-/// prize, weak Gen 2 and Jaralaccs N limits, stock of claim classes. The
-/// counters of the granted VTs are booked in `tx`, so call it in the
+/// prize, weak Gen 2 and Jaralaccs N limits, place in the hangar (K10), a
+/// voucher for claim classes (K08; it is used up and the claim goes to 0).
+/// The counters and vouchers of the granted VTs are booked in `tx`, so call it in the
 /// transaction that also writes the garage rows; on rollback nothing counts.
 /// Locks the catalog rows of the requested types (like upstream `vt_add`) and
 /// the pilot's counter rows, so two purchases of one pilot cannot both use
@@ -296,8 +299,12 @@ pub async fn authorize_purchase(
         let s = limit_state(tx, player, faction, round, turn, VtClass::JarN, true).await?;
         left_jar_n = remaining(VtClass::JarN, s);
     }
-    let mut stock: std::collections::HashMap<i16, Option<i16>> =
-        rows.iter().map(|r| (r.vt_type, r.vtstock)).collect();
+    // Hangar place on this side (K10), serialised per pilot.
+    let mut taken = 0u32;
+    if !matches!(faction, Faction::None) {
+        super::hangar::lock_pilot(tx, player).await?;
+        taken = super::hangar::used(tx, player, faction).await?;
+    }
     let mut booked_weak = 0u32;
     let mut booked_jar_n = 0u32;
 
@@ -319,6 +326,11 @@ pub async fn authorize_purchase(
             check.refused.push((t, Refusal::NotReleased));
             continue;
         }
+        let need = super::hangar::space(row.vt_type).unwrap_or(0);
+        if !super::hangar::fits(taken, need) {
+            check.refused.push((t, Refusal::Hangar));
+            continue;
+        }
         let left = match class {
             VtClass::Gen2Weak => left_weak.as_mut(),
             VtClass::JarN => left_jar_n.as_mut(),
@@ -335,17 +347,11 @@ pub async fn authorize_purchase(
                 _ => booked_jar_n += 1,
             }
         }
-        if class.by_claim() {
-            let s = stock.get_mut(&row.vt_type).expect("row of this type");
-            match s {
-                Some(0) => {
-                    check.refused.push((t, Refusal::NoStock));
-                    continue;
-                }
-                Some(n) => *n -= 1,
-                None => {}
-            }
+        if class.by_claim() && !super::supply::redeem_voucher(tx, round, player, faction, row.vt_type).await? {
+            check.refused.push((t, Refusal::NoVoucher));
+            continue;
         }
+        taken += need;
         check.granted.push(t);
     }
 
@@ -357,8 +363,9 @@ pub async fn authorize_purchase(
 /// ShopList of a pilot under the campaign rules: `(type, limit, cost)` per VT
 /// the pilot can buy now. Released VTs of the pilot's side at the Capcom
 /// price; Gen 1 without a limit, weak Gen 2 and Jaralaccs N with what is left
-/// of the pilot's limits, claim classes with the stock (until K08). VTs the
-/// pilot cannot buy (limit 0) are left out; the game would hide them anyway.
+/// of the pilot's limits, claim classes with the pilot's vouchers (K08), all
+/// at most what still fits into the hangar (K10). VTs the pilot cannot buy
+/// (limit 0) are left out; the game would hide them anyway.
 pub async fn shop_offer(c: &mut PgConnection, player: Uuid, faction: Faction) -> Result<Vec<(u16, u32, u16)>, sqlx::Error> {
     if matches!(faction, Faction::None) {
         return Ok(Vec::new());
@@ -372,6 +379,7 @@ pub async fn shop_offer(c: &mut PgConnection, player: Uuid, faction: Faction) ->
     .fetch_all(&mut *c)
     .await?;
     let mut left: std::collections::HashMap<&'static str, Option<u32>> = std::collections::HashMap::new();
+    let free = super::hangar::CAPACITY.saturating_sub(super::hangar::used(c, player, faction).await?);
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let Some(class) = VtClass::from_db(&row.class) else { continue };
@@ -391,8 +399,12 @@ pub async fn shop_offer(c: &mut PgConnection, player: Uuid, faction: Faction) ->
                 };
                 l.unwrap_or(u32::MAX)
             }
-            _ if class.by_claim() => row.vtstock.map(|v| v.max(0) as u32).unwrap_or(u32::MAX),
+            _ if class.by_claim() => super::supply::held_for_type(c, round, player, faction, row.vt_type).await?,
             _ => u32::MAX,
+        };
+        let limit = match super::hangar::space(row.vt_type) {
+            Some(need) if super::hangar::configured() => limit.min(free / need),
+            _ => limit,
         };
         if limit > 0 {
             out.push((row.vt_type as u16, limit, shop_cost(row.capcom_cost)));
@@ -404,8 +416,8 @@ pub async fn shop_offer(c: &mut PgConnection, player: Uuid, faction: Faction) ->
 /// VtAdd under the campaign rules: [`authorize_purchase`], then serial numbers
 /// and garage rows for the granted VTs, all in one transaction. Returns the
 /// status byte (0, or [`VT_ADD_REFUSED`] when something was not handed out)
-/// and `(type, serial)` of every new VT. The stock goes down only for claim
-/// classes; Gen 1, weak Gen 2 and Jaralaccs N are limited per pilot.
+/// and `(type, serial)` of every new VT. The upstream stock is not used:
+/// claim classes need a voucher, the others are limited per pilot.
 pub async fn buy(c: &mut PgConnection, player: Uuid, faction: Faction, request: &[u16]) -> Result<(u8, Vec<(u16, u32)>), sqlx::Error> {
     let mut tx = sqlx::Connection::begin(c).await?;
     let check = authorize_purchase(&mut tx, player, faction, request).await?;
@@ -419,9 +431,7 @@ pub async fn buy(c: &mut PgConnection, player: Uuid, faction: Faction, request: 
     let mut out = Vec::with_capacity(check.granted.len());
     for (t, n) in counts {
         let first: i64 = sqlx::query_scalar(
-            "UPDATE shop SET \"serial\" = \"serial\" + $2,
-                    vtstock = CASE WHEN class IN ('gen2_strong', 'gen3', 'jar_claim') THEN vtstock - LEAST(vtstock, $2::smallint) ELSE vtstock END
-             WHERE \"type\" = $1 RETURNING \"serial\" - $2",
+            "UPDATE shop SET \"serial\" = \"serial\" + $2 WHERE \"type\" = $1 RETURNING \"serial\" - $2",
         )
         .bind(t as i16)
         .bind(n)
@@ -559,6 +569,26 @@ pub async fn rated_battles(
     .fetch_one(c)
     .await?;
     Ok(n as u32)
+}
+
+/// Rated battles per pilot and side in (round, turn): `(pilot, side,
+/// battles)`, for the claims and active pilots of K08 ([`super::supply`]).
+/// Same interface note as [`rated_battles`].
+pub async fn rated_battles_by_pilot(
+    c: &mut PgConnection,
+    round: i16,
+    turn: i16,
+) -> Result<Vec<(Uuid, Faction, u32)>, sqlx::Error> {
+    let rows: Vec<(Uuid, Faction, i64)> = sqlx::query_as(
+        "SELECT player_id, faction, count(*) FROM gateway_result
+         WHERE round = $1 AND turn = $2 AND kind = 'user_points' AND annulled_at IS NULL
+         GROUP BY player_id, faction ORDER BY player_id, faction",
+    )
+    .bind(round)
+    .bind(turn)
+    .fetch_all(c)
+    .await?;
+    Ok(rows.into_iter().map(|(p, f, n)| (p, f, n as u32)).collect())
 }
 
 /// Rated battles per side in (round, turn) (pilot battles, the activity of

@@ -857,6 +857,14 @@ pub async fn vt_add(client: &mut Client, vt_list_in: VTIDList) -> CommandResult 
 pub async fn vt_del(client: &mut Client, vt_list_in: VTEntryList) -> CommandResult {
     let pg = get_pool();
 
+    if get_config().steelbound_rules.enabled {
+        // Fork (W830, K09): a destroyed strong Gen 2 / Gen 3 comes back by Time of Death.
+        let vts: Vec<(u16, u32)> = vt_list_in.iter().map(|vt| (vt.id, vt.serial)).collect();
+        let mut c = pg.acquire().await?;
+        crate::campaign_core::supply::vt_destroyed(&mut c, client.xuid, client.faction, &vts, chrono::Utc::now(), get_config().turn_minutes).await?;
+        return Ok(TxCommand::VtDel { status: 0, vt_list: Vec::new() });
+    }
+
     // Execute all queries in parallel. We want all of them to execute even if one fails
     let mut query_futures = Vec::with_capacity(vt_list_in.len());
     for vt in vt_list_in {
@@ -882,6 +890,15 @@ pub async fn vt_capture(
     vt_list_in: VTEntryList,
 ) -> CommandResult {
     let pg = get_pool();
+
+    if get_config().steelbound_rules.enabled {
+        // Fork (W830, K10): only what fits into the hangar; without place the VT is lost.
+        let vts: Vec<(u16, u32)> = vt_list_in.iter().map(|vt| (vt.id, vt.serial)).collect();
+        let mut c = pg.acquire().await?;
+        let got = crate::campaign_core::hangar::capture(&mut c, client.xuid, client.faction, &vts, chrono::Utc::now(), get_config().turn_minutes).await?;
+        let vt_list = got.into_iter().map(|(id, serial)| VTEntry { id, serial }).collect();
+        return Ok(TxCommand::VtCapture { status: 0, pilot_name, vt_list });
+    }
 
     // Execute all queries in parallel. We want all of them to execute even if one fails
     let mut query_futures = Vec::with_capacity(vt_list_in.len());
@@ -1831,6 +1848,10 @@ pub async fn trade_vt(
         trade_vt_swap_ok(&a, &b)?;
         let pg = get_pool();
         let mut transaction = pg.begin().await.map_err(|_| "database")?;
+        if get_config().steelbound_rules.enabled {
+            // Fork (W830, K10): VT for VT, values at most 30 % apart, hangars within 600.
+            crate::campaign_core::hangar::trade_allowed(&mut transaction, (a.xuid, a.faction, &a.tx), (b.xuid, b.faction, &b.tx)).await?;
+        }
         for (giver, receiver) in [(&a, &b), (&b, &a)] {
             for &(id, serial) in giver.tx.iter() {
                 let moved = sqlx::query(

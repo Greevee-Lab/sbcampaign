@@ -245,6 +245,21 @@ async fn db_release_table_per_turn_and_side() {
     isolate(c).await;
     sqlx::query("UPDATE shop SET vtstock = vtlimit").execute(&mut *c).await.unwrap();
     let pilot = uid();
+    // Strong Gen 2 and Gen 3 only with a voucher (W830, K08): the pilot holds
+    // one of every side and tier, so the whole released catalog shows.
+    for side in [Faction::Hsd, Faction::Prf, Faction::Rb, Faction::Jar] {
+        for tier in super::supply::Tier::ALL {
+            super::supply_tests::give_voucher(c, 9201, pilot, side, tier).await;
+        }
+    }
+    let other = uid();
+    begin_turn(c, 9201, 8).await;
+    let claim_types = [11, 12, 15, 16, 17, 19, 20, 21, 24, 25, 28];
+    for side in [Faction::Hsd, Faction::Prf, Faction::Rb, Faction::Jar] {
+        let offer = shop_offer(c, other, side).await.unwrap();
+        assert!(!types(&offer).iter().any(|t| claim_types.contains(t)), "{side} without a voucher: {offer:?}");
+    }
+    sqlx::query("DELETE FROM settings WHERE round = 9201").execute(&mut *c).await.unwrap();
 
     // New types per turn (Capcom catalog, KONZEPT §1/§3.2); prizes never.
     let new: [(Faction, [&[u16]; 8]); 4] = [
@@ -264,8 +279,10 @@ async fn db_release_table_per_turn_and_side() {
         }
     }
     // Prices in the offer: Capcom / 100; Gen 1 and weak Gen 2 per pilot.
+    // Gen 1 is limited only by the hangar (W830: 600 / 15 with the test values).
+    super::hangar::init_with(super::hangar_tests::test_values());
     let hsd = shop_offer(c, pilot, Faction::Hsd).await.unwrap();
-    assert!(hsd.contains(&(0, u32::MAX, 12)), "{hsd:?}");
+    assert!(hsd.contains(&(0, 40, 12)), "{hsd:?}");
     assert!(hsd.contains(&(13, 2, 60)), "{hsd:?}");
     let jar = shop_offer(c, pilot, Faction::Jar).await.unwrap();
     assert!(jar.contains(&(18, 3, 80)), "{jar:?}");

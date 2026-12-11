@@ -118,10 +118,24 @@ async fn main_inner() -> Result<Duration, sqlx::Error> {
     return Ok(shop_drop_interval);
 }
 
-/// Service step under `[campaign] steelbound_rules`: shop drops as upstream,
-/// the turn change by the idempotent job of `campaign_core::takt` (Monday
-/// 06:00 UTC, or `turn_minutes`).
+/// Service step under `[campaign] steelbound_rules`: the supply that is due
+/// (W830: convoys, Time of Death, voucher expiry), then the turn change; the
+/// next step comes no later than the next supply time.
 async fn steelbound_inner(pg: &sqlx::PgPool, cfg: &crate::CampaignConfig) -> Result<Duration, sqlx::Error> {
+    let supply_due = {
+        let mut c = pg.acquire().await?;
+        crate::campaign_core::supply::tick(&mut c, Utc::now(), cfg.turn_minutes).await?.next_due
+    };
+    let wait = steelbound_takt(pg, cfg).await?;
+    Ok(match supply_due {
+        Some(t) => wait.min((t - Utc::now()).to_std().unwrap_or(Duration::ZERO) + Duration::from_secs(1)),
+        None => wait,
+    })
+}
+
+/// Shop drops as upstream, the turn change by the idempotent job of
+/// `campaign_core::takt` (Monday 06:00 UTC, or `turn_minutes`).
+async fn steelbound_takt(pg: &sqlx::PgPool, cfg: &crate::CampaignConfig) -> Result<Duration, sqlx::Error> {
     use crate::campaign_core::takt::{self, ChangeOutcome};
 
     let turn_length = crate::campaign_core::turn::turn_length(cfg.turn_minutes);

@@ -30,3 +30,5 @@ repeatable  fork/season_reset.sql
 once        fork/battle_vt.sql
 once        fork/k05_takt.sql
 once        fork/k06_economy.sql
+once        fork/k08_supply.sql
+once        fork/k10_hangar.sql
