@@ -15,6 +15,13 @@
 # Elo of scored battles (K15), bot plans over the extension channel (K16) and
 # bot results (K17).
 steelbound_rules = true
+# K17 bot results (defaults shown): fixed war points per bot (win / loss or
+# draw), shortest time from bot plan to result in seconds, bot-only battles
+# per host and turn that count fully (above: Elo only).
+#bot_win_war_points = 60
+#bot_loss_war_points = 0
+#bot_min_battle_secs = 300
+#bot_only_battles_per_turn = 6
 
 [server_checks]
 # Results are paired into battles (#205); war points only for scored battles.
@@ -35,9 +42,6 @@ pay_margin_abs = 0
 #   python3 tools/server_checks_vt.py <path>/LOC_BOTS_VT_WAFFEN_DATEN.md
 # Without it the pay of battles with kills is not bounded (audit sp_pay_unknown).
 #vt = { "0" = [10, 1], "1" = [10, 1] }
-# K17: war points of a winning bot when no human winner of the battle
-# reported any (a bot otherwise gets what the humans of its outcome reported).
-#bot_win_war_points = 60
 
 [bots]
 # Bot strength table (K18). Without the key the copy built into the release

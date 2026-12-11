@@ -11,9 +11,11 @@
 //!    one result (UNIQUE). Round, turn, map and sides come from the stored
 //!    plan: the report must name the same turn, map and sides, and the bots
 //!    of each side must be exactly the VTs of the plan. The report must come
-//!    within [`RESULT_WINDOW_SECS`] of the plan. Refusals answer "not
-//!    counted" and write an audit row (`bot_result_refused`). Taken results
-//!    wait as `pending`.
+//!    no sooner than a plausible mission ([`BotRules::min_battle_secs`],
+//!    default 5 min) and within [`RESULT_WINDOW_SECS`] after the plan, for the
+//!    host's open plan (not superseded). Refusals answer "not counted" and
+//!    write an audit row (`bot_result_refused`). Taken results wait as
+//!    `pending`.
 //! 2. **Settlement** (`battle.rs`, when the battle of the host's own report
 //!    is settled, W820 pairing). A pending result belongs to the battle that
 //!    has the host's report in the same round and turn, within the battle
@@ -26,29 +28,42 @@
 //!    - the humans' reports alone decide a scored battle: the bots' winner
 //!      must agree (otherwise rejected);
 //!    - only one side reported (typically one human with bots against bots):
-//!      every plan side without a human report but with bots becomes a party
-//!      of the pairing with the bots' result, one report per side (the host
-//!      cannot outvote humans with his bots);
+//!      a plan side **the plan had no human on** and with bots becomes a
+//!      party of the pairing with the bots' result, one report per side (the
+//!      host cannot outvote humans with his bots). A side the plan had humans
+//!      on stays silent when they do not report: the battle stays unpaired
+//!      (the host cannot turn an abort into a win);
 //!    - an annulled battle stays annulled.
 //!
 //!    A counted result: the battle is scored with the bots (so it counts
 //!    for the meta map, awards and Elo like any scored battle); each bot gets
-//!    war points as if a pilot had reported ([`bot_war_points`]), with the
-//!    farm brake of the host's battle number (the same factor for both
-//!    sides, concept §2 "immer symmetrisch"); the bots' VTs are the enemy VTs
-//!    of the pay check (K02); the Elo update gets the bots of each side with
-//!    the strength of the plan as fixed anchors (§12.1). A rejected result
-//!    writes an audit row and the battle is settled as without it.
+//!    fixed war points ([`bot_war_points`]: `[campaign] bot_win_war_points`,
+//!    default 60, otherwise `bot_loss_war_points`, default 0; never derived
+//!    from the host's own report), with the farm brake of the host's battle
+//!    number (the same factor for both sides, concept §2 "immer
+//!    symmetrisch"); the bots' VTs are the enemy VTs of the pay check (K02);
+//!    the Elo update gets the bots of each side with the strength of the
+//!    plan as fixed anchors (§12.1). A rejected result writes an audit row
+//!    and the battle is settled as without it.
+//!
+//!    **Cap of bot-only battles** (no human opponent reported): per host and
+//!    turn the first [`BotRules::bot_only_per_turn`] (default 6) count fully;
+//!    above it the battle is scored for the Elo only (`battle.ranked =
+//!    false`: no war points at all, no ranking points, no awards, claims or
+//!    underdog activity), in addition to the farm brake.
 //!
 //! **Assumptions (to confirm):**
 //! - The time end (end code 6) is a draw (`winner = 0`, W824 K32): both
 //!   sides score 0.5 in the Elo, no side wins the battle, bots get the war
 //!   points of a losing pilot.
-//! - War points of a bot: the mean of what the agreeing human pilots of the
-//!   same outcome in this battle reported (AddMissionPoint); a winning bot
-//!   without a human winner's report gets `[server_checks]
-//!   bot_win_war_points` (default 60: live data 26.11.2026, every won match
-//!   brought its side 60), a losing bot without a loser's report 0.
+//! - War points of a bot (decision of the coordinator 12.12.): fixed, a win
+//!   60 (live data 26.11.2026: every won match brought its side 60), a loss
+//!   or draw 0; configurable.
+//! - Minimum time between plan and result 5 min (decision of the
+//!   coordinator): a mission needs a few minutes at least (approach, three
+//!   or more VTs destroyed or a base taken; the rules menu offers 10 min
+//!   and more of play time, default 60 min); live data 26.11.2026: matches
+//!   11 to 16 minutes apart, lobby included.
 //! - Bases captured by bots are stored, but do not count yet (the host sends
 //!   0, the game has no source yet, W824).
 //!
@@ -70,14 +85,52 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// A result is taken at most this long after its plan (longest LoC battle 60
-/// minutes, plus lobby and margin).
+/// minutes, plus lobby and margin); a plan stays open this long.
 pub const RESULT_WINDOW_SECS: i64 = 3 * 3600;
 /// Plans without a result are deleted after this many days (review M2; the
 /// weekly calibration report reads the last 7 days).
 pub const PLAN_KEEP_DAYS: i64 = 35;
-/// War points of a winning bot when no human winner of the battle reported
-/// any (live data 26.11.2026: every won match brought its side 60).
-pub const DEFAULT_BOT_WIN_WAR_POINTS: i64 = 60;
+/// How bot results count (`[campaign]` keys, decision of the coordinator
+/// 12.12.2026; safe defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotRules {
+    /// `bot_win_war_points`: war points of a winning bot (default 60, live
+    /// data 26.11.2026: every won match brought its side 60).
+    pub win_war_points: i64,
+    /// `bot_loss_war_points`: war points of a losing bot or a bot in a draw (default 0).
+    pub loss_war_points: i64,
+    /// `bot_min_battle_secs`: shortest plausible time from plan to result (default 300).
+    pub min_battle_secs: i64,
+    /// `bot_only_battles_per_turn`: bot-only battles of a host per turn that count fully (default 6).
+    pub bot_only_per_turn: i64,
+}
+
+impl Default for BotRules {
+    fn default() -> Self {
+        Self { win_war_points: 60, loss_war_points: 0, min_battle_secs: 300, bot_only_per_turn: 6 }
+    }
+}
+
+impl BotRules {
+    /// Read the `bot_*` keys of `[campaign]`.
+    pub fn from_campaign(t: &toml::Table) -> Result<Self, String> {
+        let mut r = Self::default();
+        let int = |name: &str, max: i64, into: &mut i64| -> Result<(), String> {
+            if let Some(v) = t.get(name) {
+                *into = v
+                    .as_integer()
+                    .filter(|i| (0..=max).contains(i))
+                    .ok_or_else(|| format!("campaign.{name} must be an integer 0..={max}"))?;
+            }
+            Ok(())
+        };
+        int("bot_win_war_points", 10_000, &mut r.win_war_points)?;
+        int("bot_loss_war_points", 10_000, &mut r.loss_war_points)?;
+        int("bot_min_battle_secs", RESULT_WINDOW_SECS - 60, &mut r.min_battle_secs)?;
+        int("bot_only_battles_per_turn", 1000, &mut r.bot_only_per_turn)?;
+        Ok(r)
+    }
+}
 
 /// Reason code of a refused or rejected result (audit detail, `note`).
 pub type Reason = &'static str;
@@ -119,6 +172,8 @@ pub struct PlanFacts {
     pub humans: [usize; 2],
     pub bot_vts: [Vec<u16>; 2],
     pub strength: [Option<u16>; 2],
+    /// A newer plan of the host for this turn replaced it.
+    pub superseded: bool,
 }
 
 /// Read the facts from the stored input and plan JSON.
@@ -156,16 +211,23 @@ pub fn plan_facts(
         humans: [a.1, b.1],
         bot_vts: [a.2, b.2],
         strength: [a.3, b.3],
+        superseded: false,
     })
 }
 
 /// Check a report against its plan (pure).
-pub fn check_report(plan: &PlanFacts, report: &BotResultReport, now: DateTime<Utc>) -> Result<(), Reason> {
+pub fn check_report(plan: &PlanFacts, report: &BotResultReport, now: DateTime<Utc>, rules: &BotRules) -> Result<(), Reason> {
     if report.fallback || report.plan_id == 0 {
         return Err("fallback");
     }
+    if plan.superseded {
+        return Err("superseded");
+    }
     if now < plan.created_at || now - plan.created_at > Duration::seconds(RESULT_WINDOW_SECS) {
         return Err("expired");
+    }
+    if now - plan.created_at < Duration::seconds(rules.min_battle_secs) {
+        return Err("too_soon");
     }
     if report.turn != plan.turn {
         return Err("turn");
@@ -204,45 +266,45 @@ async fn audit(c: &mut PgConnection, action: &str, identity: Option<Uuid>, playe
 
 /// The plan of the host with this wire id (never another host's plan).
 pub async fn load_plan(c: &mut PgConnection, wire_id: u64, host: Uuid) -> Result<Option<PlanFacts>, sqlx::Error> {
-    let row: Option<(Uuid, DateTime<Utc>, i16, Option<i16>, String, String)> = sqlx::query_as(
-        "SELECT plan_id, created_at, round, \"map\", input::text, plan::text FROM battle_plan
+    let row: Option<(Uuid, DateTime<Utc>, i16, Option<i16>, String, String, bool)> = sqlx::query_as(
+        "SELECT plan_id, created_at, round, \"map\", input::text, plan::text, superseded_at IS NOT NULL FROM battle_plan
          WHERE wire_id = $1 AND host_player_id = $2",
     )
     .bind(wire_id as i64)
     .bind(host)
     .fetch_optional(&mut *c)
     .await?;
-    Ok(row.and_then(|(plan_id, created_at, round, map, input, plan)| {
+    Ok(row.and_then(|(plan_id, created_at, round, map, input, plan, superseded)| {
         let input: Value = serde_json::from_str(&input).ok()?;
         let plan: Value = serde_json::from_str(&plan).ok()?;
-        plan_facts(plan_id, host, created_at, round, map, &input, &plan)
+        plan_facts(plan_id, host, created_at, round, map, &input, &plan).map(|f| PlanFacts { superseded, ..f })
     }))
 }
 
 /// Stage 1: take a report of `host` at `now`. `Ok(Ok(result_id))`: stored as
 /// pending; `Ok(Err(reason))`: refused (audit row written).
-pub async fn take(pool: &PgPool, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>) -> Result<Result<i64, Reason>, sqlx::Error> {
+pub async fn take(pool: &PgPool, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>, rules: &BotRules) -> Result<Result<i64, Reason>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let out = take_on(&mut tx, host, report, now).await?;
+    let out = take_on(&mut tx, host, report, now, rules).await?;
     tx.commit().await?;
     Ok(out)
 }
 
 /// [`take`] on a connection (inside the caller's transaction).
-pub async fn take_on(c: &mut PgConnection, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>) -> Result<Result<i64, Reason>, sqlx::Error> {
-    let out = take_in(c, host, report, now).await?;
+pub async fn take_on(c: &mut PgConnection, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>, rules: &BotRules) -> Result<Result<i64, Reason>, sqlx::Error> {
+    let out = take_in(c, host, report, now, rules).await?;
     if let Err(reason) = out {
         audit(c, "bot_result_refused", Some(host.identity_id), Some(host.player_id), format!("plan {:016x} {reason}", report.plan_id)).await?;
     }
     Ok(out)
 }
 
-async fn take_in(c: &mut PgConnection, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>) -> Result<Result<i64, Reason>, sqlx::Error> {
+async fn take_in(c: &mut PgConnection, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>, rules: &BotRules) -> Result<Result<i64, Reason>, sqlx::Error> {
     if report.fallback || report.plan_id == 0 {
         return Ok(Err("fallback"));
     }
     let Some(plan) = load_plan(c, report.plan_id, host.player_id).await? else { return Ok(Err("unknown_plan")) };
-    if let Err(r) = check_report(&plan, report, now) {
+    if let Err(r) = check_report(&plan, report, now, rules) {
         return Ok(Err(r));
     }
     let id: Option<i64> = sqlx::query_scalar(
@@ -392,7 +454,9 @@ pub fn settle_decision(bots: &PendingBots, reports: &[Report], humans: &[HumanFa
         Outcome::Scored if agrees(&d0) => Ok(BotDecision { decision: d0, bot_parties: Vec::new() }),
         Outcome::Scored => Err("disagrees"),
         Outcome::Unpaired => {
-            let parties: Vec<usize> = (0..2).filter(|&i| per_side[i] == 0 && bots.bots_of(i) > 0).collect();
+            // Only a side the PLAN had no human on (W835 review): humans of
+            // the plan who do not report leave the battle unpaired.
+            let parties: Vec<usize> = (0..2).filter(|&i| bots.humans[i] == 0 && bots.bots_of(i) > 0).collect();
             if parties.is_empty() {
                 return Err("unpaired");
             }
@@ -406,18 +470,27 @@ pub fn settle_decision(bots: &PendingBots, reports: &[Report], humans: &[HumanFa
     }
 }
 
-/// War points of each bot before the farm brake (pure). `missions`: the
-/// humans' war point reports of the battle as (reporter's result, the report
-/// agrees with the decision, points). A bot gets the mean of the agreeing
-/// reports of its outcome (win / not win); without one a winner gets
-/// `win_default`, a loser 0.
-pub fn bot_war_points(bots: &PendingBots, missions: &[(Option<bool>, bool, i64)], win_default: i64) -> Vec<i64> {
-    let mean = |won: bool| {
-        let v: Vec<i64> = missions.iter().filter(|m| m.1 && m.0 == Some(won)).map(|m| m.2.max(0)).collect();
-        (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64)
-    };
-    let (win, loss) = (mean(true).unwrap_or(win_default), mean(false).unwrap_or(0));
-    bots.bots.iter().map(|b| if bots.winner_side() == Some(bots.sides[b.side]) { win } else { loss }).collect()
+/// War points of each bot before the farm brake (pure): fixed values of the
+/// rules, a win or not; never derived from the host's own report (W835
+/// review: a host would set them with his AddMissionPoint).
+pub fn bot_war_points(bots: &PendingBots, rules: &BotRules) -> Vec<i64> {
+    bots.bots
+        .iter()
+        .map(|b| if bots.winner_side() == Some(bots.sides[b.side]) { rules.win_war_points } else { rules.loss_war_points })
+        .collect()
+}
+
+/// Ranked bot-only battles of `host` in (round, turn) so far (for the cap).
+pub async fn bot_only_count(c: &mut PgConnection, host: Uuid, round: i16, turn: i16) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM bot_result r JOIN battle b ON b.battle_id = r.battle_id
+         WHERE r.host_player_id = $1 AND r.round = $2 AND r.turn = $3 AND r.status = 'counted' AND r.bot_only AND b.ranked",
+    )
+    .bind(host)
+    .bind(round)
+    .bind(turn)
+    .fetch_one(c)
+    .await
 }
 
 /// The pending result of a host of this battle (locked), if any.
@@ -465,12 +538,15 @@ pub async fn pending_for(
     }))
 }
 
-/// Mark a pending result counted in `battle_id`.
-pub async fn mark_counted(c: &mut PgConnection, result_id: i64, battle_id: i64, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE bot_result SET status = 'counted', battle_id = $2, settled_at = $3 WHERE result_id = $1")
+/// Mark a pending result counted in `battle_id` (`bot_only`: no human
+/// opponent reported; `ranked = false`: over the cap, Elo only).
+pub async fn mark_counted(c: &mut PgConnection, result_id: i64, battle_id: i64, now: DateTime<Utc>, bot_only: bool, ranked: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bot_result SET status = 'counted', battle_id = $2, settled_at = $3, bot_only = $4, note = $5 WHERE result_id = $1")
         .bind(result_id)
         .bind(battle_id)
         .bind(now)
+        .bind(bot_only)
+        .bind((!ranked).then_some("over_cap"))
         .execute(&mut *c)
         .await?;
     Ok(())

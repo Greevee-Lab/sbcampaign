@@ -690,27 +690,32 @@ pub async fn bot_plan(
 
 /// W835: how a plan of the extension channel is found again (K17): wire id
 /// (low 64 bits of the random plan id, never 0), the key of the request (same
-/// host, same request -> same plan for [`REUSE_SECS`]) and the map.
+/// host, same lobby shape -> same plan while it is open, [`REUSE_SECS`]) and
+/// the map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanLink {
     pub request_key: String,
     pub map: i16,
 }
 
-/// W835 (review M2): a repeated request of the same host gets the stored plan
-/// for this long instead of a new computation and row.
-pub const REUSE_SECS: i64 = 300;
+/// W835 (review M2 and follow-up): a plan stays open this long (the window of
+/// its result, `bot_result::RESULT_WINDOW_SECS`); the same lobby shape of the
+/// same host in the same turn gets the stored plan again instead of a new
+/// draw.
+pub const REUSE_SECS: i64 = 3 * 3600;
 
 /// The wire id of a plan id: its low 64 bits (random in a v4 uuid).
 pub fn wire_id_of(plan_id: Uuid) -> u64 {
     plan_id.as_u64_pair().1
 }
 
-/// [`bot_plan`] with the link of the extension channel: a plan of the same
-/// host and request from the last [`REUSE_SECS`] without a result is
-/// recomputed from its stored input and plan id (same plan, same wire id);
-/// otherwise a new plan is computed and stored with wire id, request key and
-/// map.
+/// [`bot_plan`] with the link of the extension channel: an open plan of the
+/// same host, turn and lobby shape (request key) from the last
+/// [`REUSE_SECS`] without a result is recomputed from its stored input and
+/// plan id (same plan, same wire id); otherwise a new plan is computed and
+/// stored with wire id, request key and map. Either way it becomes the
+/// host's only open plan of the turn: the others are superseded (they take
+/// no result until their shape is asked again).
 pub async fn bot_plan_linked(
     campaign: &PgPool,
     core: &PgPool,
@@ -720,29 +725,33 @@ pub async fn bot_plan_linked(
     link: Option<&PlanLink>,
 ) -> Result<BotPlan, BotPlanError> {
     check_request(req)?;
+    let (round, turn, turn_start) = current_turn(campaign).await?;
+    if i32::from(req.turn) != i32::from(turn) {
+        return Err(BotPlanError::TurnMismatch(req.turn, u16::try_from(turn).unwrap_or(0)));
+    }
     if let (Some(h), Some(l)) = (host, link) {
-        let recent: Option<(Uuid, String, String)> = sqlx::query_as(
+        let open: Option<(Uuid, String, String)> = sqlx::query_as(
             "SELECT p.plan_id, p.table_version, p.input::text FROM battle_plan p
-             WHERE p.host_player_id = $1 AND p.request_key = $2 AND p.created_at > now() - make_interval(secs => $3)
+             WHERE p.host_player_id = $1 AND p.round = $2 AND p.turn = $3 AND p.request_key = $4
+               AND p.created_at > now() - make_interval(secs => $5)
                AND NOT EXISTS (SELECT 1 FROM bot_result r WHERE r.plan_id = p.plan_id)
              ORDER BY p.created_at DESC LIMIT 1",
         )
         .bind(h)
+        .bind(round)
+        .bind(turn)
         .bind(&l.request_key)
         .bind(REUSE_SECS as f64)
         .fetch_optional(campaign)
         .await?;
-        if let Some((plan_id, version, input)) = recent
+        if let Some((plan_id, version, input)) = open
             && version == table.version
             && let Some(input) = serde_json::from_str::<Value>(&input).ok().as_ref().and_then(input_from_json)
-            && input.request == *req
         {
-            return compute_plan(&input, table, plan_id);
+            let plan = compute_plan(&input, table, plan_id)?;
+            only_open_plan(campaign, h, round, turn, plan_id).await?;
+            return Ok(plan);
         }
-    }
-    let (round, turn, turn_start) = current_turn(campaign).await?;
-    if i32::from(req.turn) != i32::from(turn) {
-        return Err(BotPlanError::TurnMismatch(req.turn, u16::try_from(turn).unwrap_or(0)));
     }
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(campaign).await?;
     let since = weight_since(now, turn_start);
@@ -782,7 +791,30 @@ pub async fn bot_plan_linked(
     .bind(link.map(|l| l.map))
     .execute(campaign)
     .await?;
+    if let (Some(h), Some(_)) = (host, link) {
+        only_open_plan(campaign, h, round, turn, plan.plan_id).await?;
+    }
     Ok(plan)
+}
+
+/// Make `plan_id` the host's only open plan of (round, turn): the other open
+/// plans of the turn (no result yet) are superseded, `plan_id` is open again.
+async fn only_open_plan(campaign: &PgPool, host: Uuid, round: i16, turn: i16, plan_id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = campaign.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(835, hashtext($1::text))").bind(host).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE battle_plan p SET superseded_at = CASE WHEN p.plan_id = $4 THEN NULL ELSE now() END
+         WHERE p.host_player_id = $1 AND p.round = $2 AND p.turn = $3 AND p.wire_id IS NOT NULL
+           AND (p.plan_id = $4 OR p.superseded_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM bot_result r WHERE r.plan_id = p.plan_id)",
+    )
+    .bind(host)
+    .bind(round)
+    .bind(turn)
+    .bind(plan_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Recompute a stored plan from its stored input and plan id (needs the

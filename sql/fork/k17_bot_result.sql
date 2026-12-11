@@ -8,9 +8,14 @@
 --                the random (v4) plan_id, never 0, unique. The server always
 --                looks a plan up by wire_id AND host_player_id (the identity
 --                of the ticket), so a guessed id of another host finds nothing.
---   request_key  hash of host and request: the same request of the same host
---                within a few minutes gets the same plan (no new row).
+--   request_key  hash of the host and the lobby's shape (sides, slots, host's
+--                VT; the other humans are unconfirmed claims and do not
+--                count): the same shape gets the same plan while it is open
+--                (no re-rolling of bot VTs).
 --   map          the map of the request (the host's view; 0 = not known).
+--   superseded_at  at most ONE open plan per host and turn: a request for
+--                another shape supersedes the open one; a superseded plan
+--                takes no result (it comes back if its shape is asked again).
 --
 -- bot_result: one row per plan (UNIQUE plan_id: every result is taken once).
 -- Round, turn, sides and the plan's bot strength are copied from the plan,
@@ -27,10 +32,11 @@
 ALTER TABLE battle_plan
     ADD COLUMN wire_id     bigint CHECK (wire_id <> 0),
     ADD COLUMN request_key text   CHECK (char_length(request_key) BETWEEN 1 AND 64),
-    ADD COLUMN "map"       smallint;
+    ADD COLUMN "map"       smallint,
+    ADD COLUMN superseded_at timestamptz;
 
 CREATE UNIQUE INDEX battle_plan_wire_idx ON battle_plan (wire_id) WHERE wire_id IS NOT NULL;
-CREATE INDEX battle_plan_request_idx ON battle_plan (host_player_id, request_key, created_at) WHERE request_key IS NOT NULL;
+CREATE INDEX battle_plan_request_idx ON battle_plan (host_player_id, round, turn, request_key) WHERE request_key IS NOT NULL;
 
 CREATE TABLE bot_result (
     result_id       bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -50,6 +56,8 @@ CREATE TABLE bot_result (
     strength1       smallint,
     -- From the report: 0 draw (also the time end, code 6), 1 side 0, 2 side 1.
     winner          smallint    NOT NULL CHECK (winner IN (0, 1, 2)),
+    -- No human opponent reported (the bots were a party of the pairing).
+    bot_only        boolean     NOT NULL DEFAULT false,
     status          text        NOT NULL DEFAULT 'pending'
                                 CHECK (status IN ('pending', 'counted', 'rejected', 'unmatched')),
     battle_id       bigint      REFERENCES battle (battle_id) ON DELETE SET NULL,
@@ -74,6 +82,29 @@ CREATE TABLE bot_result_bot (
     war_points  integer,
     PRIMARY KEY (result_id, idx)
 );
+
+-- K17 cap (W835, decision of the coordinator): bot-only battles of a host
+-- count fully up to [campaign] bot_only_battles_per_turn per turn; above it
+-- the battle is still scored for the Elo (bot anchors), but not ranked: no
+-- war points, no ranking points, no awards, claims or underdog activity.
+-- The views of the scored battles (W820) show ranked battles only; the Elo
+-- reads the battle tables itself.
+ALTER TABLE battle ADD COLUMN ranked boolean NOT NULL DEFAULT true;
+
+CREATE OR REPLACE VIEW battle_scored AS
+SELECT b.battle_id, b.round, b.turn, b."map", b.opened_at, b.settled_at, b.winner, b.draw, b.note
+FROM battle b
+WHERE b.outcome = 'scored' AND b.ranked;
+
+CREATE OR REPLACE VIEW battle_scored_pilot AS
+SELECT b.battle_id, b.round, b.turn, b."map", b.settled_at,
+       g.result_id, g.player_id, g.identity_id, g.faction, g.side,
+       CASE WHEN b.draw THEN NULL ELSE g.side = b.winner END AS won,
+       v.vt_type, g.points
+FROM battle b
+JOIN gateway_result g ON g.battle_id = b.battle_id AND g.kind = 'user_points' AND g.annulled_at IS NULL
+LEFT JOIN battle_vt v ON v.result_id = g.result_id
+WHERE b.outcome = 'scored' AND b.ranked;
 
 -- W835 (review of the extension channel, M1): side_counts reads accepted game
 -- writes of the last day / turn; without this index every request scanned

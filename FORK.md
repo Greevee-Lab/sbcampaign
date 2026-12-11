@@ -80,7 +80,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Public export schema 2 (W822, K21): next to the schema 1 file `--public-export` writes `<campaign>/war/index.json`, `war/<n>/war.json` (regions, owners, sides in/out, chronicle per turn, rounds as sections, live turn with every possible placement, war leaderboards, VT mix) and an immutable `war/rounds/season-<s>-round-<r>.json` per finished round; 256 KiB limit and the privacy rules of schema 1; layout in `docs/SCHEMA2.md`, examples in `testdata/schema2/` | `src/campaign_core/meta_export.rs`, `src/campaign_core/public.rs` (`run` calls it; `HIDDEN`, `clean_name` crate-visible, `vt_display_name`), `src/campaign_core/public_tests.rs` (helpers crate-visible), `docs/SCHEMA2.md`, `testdata/schema2/` | no |
 | W824 (K04) extension channel: prelude flag bit 0 opens a separate connection with `SBXF` frames (`bot_plan_req/resp`, `bot_result`, `side_counts`) instead of the original protocol; version byte, payload limit 256 B checked on the header, strict fixed layouts, unknown types refused, rate limit per identity and frames per connection, audit row per write, switch `limits.ext_channel`; core trait `ExtCore` (side counts from the write audit; bot plan and bot result are stubs until W823/K16 and K17) | `src/gateway_steelbound/ext.rs`, `ext_session.rs`, `ext_tests.rs`, `prelude.rs`, `limits.rs`, `mod.rs`, `session.rs` (`current_period` visible), `src/core_api/ext.rs`, `src/core_api/mod.rs`, `src/campaign_core/ext.rs`, `ext_tests.rs`, `gateway_tests.rs` (helpers `pub(super)`), `src/campaign_core/mod.rs`, `deploy/README.md` | no |
 | W835 integration 2 (W822 open war + W824 extension channel into W829/W830/W832): the turn change decides the open war after **every** turn (step `war` -> `meta_store::turn_hook` with `[public] map_base`, idempotent in the step's transaction) and opens war 1 when the campaign starts (`TaktHooks::war_open`, one `EXISTS` read when a war exists); the 5-round season war of W821 (round-end step `meta_map`, season end after 5 rounds) is removed: KONZEPT 11.5 replaces it, the war runs across rounds and season resets (schema `meta`), and the campaign season (economy wipe) ends only with `campaign_reset`. Tests with the server hooks hold `META_DB` and empty schema `meta` in their transaction | `src/campaign_core/takt.rs`, `src/campaign_core/meta_store.rs` (`ensure_war`, `init`, `map_base`), `src/campaign_core/public.rs` (`parse_map_base`), `src/main.rs` (`meta_store::init`), `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/integration_tests.rs`, `src/campaign_core/w832_tests.rs`, `src/campaign_core/meta_export_tests.rs` (`META_DB`, `isolate_meta`), `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules) |
-| Bot results (W835, K17) and the wired extension channel: `ExtCore::bot_plan` -> `bot_plan::bot_plan_linked` (host's Elo only, other accounts as placeholders; wire id, table tag, reuse of the same request, cleanup of unused plans), `ExtCore::bot_result` -> `bot_result::take` (plan by wire id and host, once, turn/map/sides from the plan, bots = plan VTs, time window, never a fallback; audit `bot_result_refused`); settlement with the W820 pairing (bot side as a party, cross-check with the humans' reports, war points per bot with the host's farm brake, enemy bot VTs in the pay check, audit `bot_result_rejected`), Elo with the plan's bot anchors and plan id; `[server_checks] bot_win_war_points`. Review of the extension channel: side counts without `Ext*` audit rows, cached 45 s per gateway, partial index on `audit_log`; plan requests limited per identity (`identity_plan_rate`/`_burst`, 1/30 s, 3); 4 frames per connection; no audit row per throttled frame. All behind `[campaign] steelbound_rules` | `src/campaign_core/bot_result.rs`, `src/campaign_core/bot_result_tests.rs`, `src/campaign_core/ext.rs`, `src/campaign_core/ext_tests.rs`, `src/campaign_core/bot_plan.rs` (`bot_plan_linked`, `PlanLink`, `wire_id_of`), `src/campaign_core/battle.rs` (`settle_one`, `settle_due_on`, `rated_battle`, `rate_due_on`), `src/campaign_core/checks.rs` (`bot_win_war_points`), `src/campaign_core/mod.rs` (`SbCampaignCore::with_checks`, side counts cache, modules), `src/campaign_core/gateway_tests.rs` (`generous_limits`), `src/campaign_core/integration_tests.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `sql/fork/k17_bot_result.sql`, `sql/fork/migrations.list`, `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules) |
+| Bot results (W835, K17) and the wired extension channel: `ExtCore::bot_plan` -> `bot_plan::bot_plan_linked` (host's Elo only, other accounts as placeholders; wire id, table tag, reuse of the same request, cleanup of unused plans), `ExtCore::bot_result` -> `bot_result::take` (plan by wire id and host, once, turn/map/sides from the plan, bots = plan VTs, time window, never a fallback; audit `bot_result_refused`); settlement with the W820 pairing (bot side as a party, cross-check with the humans' reports, war points per bot with the host's farm brake, enemy bot VTs in the pay check, audit `bot_result_rejected`), Elo with the plan's bot anchors and plan id; `[campaign] bot_win_war_points` / `bot_loss_war_points` / `bot_min_battle_secs` / `bot_only_battles_per_turn` (follow-up review: fixed bot war points, minimum mission time, cap of bot-only battles per host and turn, bot side a party only when the plan had no human there; request key = lobby shape, one open plan per host and turn). Review of the extension channel: side counts without `Ext*` audit rows, cached 45 s per gateway, partial index on `audit_log`; plan requests limited per identity (`identity_plan_rate`/`_burst`, 1/30 s, 3); 4 frames per connection; no audit row per throttled frame. All behind `[campaign] steelbound_rules` | `src/campaign_core/bot_result.rs`, `src/campaign_core/bot_result_tests.rs`, `src/campaign_core/ext.rs`, `src/campaign_core/ext_tests.rs`, `src/campaign_core/bot_plan.rs` (`bot_plan_linked`, `PlanLink`, `wire_id_of`), `src/campaign_core/battle.rs` (`settle_one`, `settle_due_on`, `rated_battle`, `rate_due_on`), `src/campaign_core/checks.rs` (`bot_win_war_points`), `src/campaign_core/mod.rs` (`SbCampaignCore::with_checks`, side counts cache, modules), `src/campaign_core/gateway_tests.rs` (`generous_limits`), `src/campaign_core/integration_tests.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `sql/fork/k17_bot_result.sql`, `sql/fork/migrations.list`, `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -364,7 +364,8 @@ Core boundary: trait `ExtCore` (`src/core_api/ext.rs`), implemented in
 
 - `side_counts()`: distinct pilots with an accepted game write (audit rows,
   without the extension channel's own `Ext*` rows, W835) in the window, by
-  their current faction. Counts only. One answer per gateway for 45 s; a
+  their current faction. Counts only. One answer per gateway for 45 s, one
+  database read at a time (single flight); a
   partial index `audit_log (at) WHERE action = 'game_write' AND outcome =
   'ok'` (W835).
 - `bot_plan(host, request) -> Option<BotPlan>` (W835): without `[campaign]
@@ -373,13 +374,18 @@ Core boundary: trait `ExtCore` (`src/core_api/ext.rs`), implemented in
   (`bot_plan::bot_plan_linked`): **only the host** (the identity of the
   ticket, listed on side 0) enters with his player id and Elo; every other
   account of the lobby is an unconfirmed claim of the host and enters as a
-  placeholder (veteran), so the answer tells nothing about foreign accounts
-  (no Elo oracle, no existence check). Wire mapping: plan id = low 64 bits of
+  placeholder (veteran) flying the Gen-1 VT of its side, so the answer tells
+  nothing about foreign accounts (no Elo oracle, no existence check) and
+  their claimed VTs cannot steer the plan. Wire mapping: plan id = low 64 bits of
   the random (v4) plan uuid (`battle_plan.wire_id`, unique, never 0), table
   version = first 16 bits of SHA-256 of the version string (never 0), power
-  of a side without bots = 100. The same request of the same host within
-  5 minutes gets the same plan (no new row); plans without a result are
-  deleted after 35 days. A lobby the plan module does not plan (side size,
+  of a side without bots = 100. Request key = the lobby's shape (host, per
+  side faction, number of humans and bot slots, the host's VT; not the other
+  accounts, their VTs or the map): the same shape in the same turn gets the
+  same plan while it is open (3 h), so bot VTs cannot be re-rolled. At most
+  one open plan per host and turn: another shape supersedes it
+  (`battle_plan.superseded_at`, a superseded plan takes no result until its
+  shape is asked again). Plans without a result are deleted after 35 days. A lobby the plan module does not plan (side size,
   turn) is `None`. The gateway checks that a plan matches the request.
 - `bot_result(host, report) -> BotResultOutcome` (W835, K17): see "Bot
   results (W835, K17)"; without the rules "not counted", nothing stored.
@@ -405,11 +411,14 @@ id **and** the host's player id; another host's plan is never found. A
 fallback result (`plan_id` 0 / flag) is never taken. One result per plan
 (`bot_result.plan_id` unique). Turn, map and the two sides must be the
 plan's (they are stored from the plan, not from the report); the bots of
-each side are exactly the plan's VTs (any order); the report comes within
-3 h of the plan. Refused: answer "not counted", audit row `bot-result` /
-`bot_result_refused` with the reason (`fallback`, `unknown_plan`,
-`expired`, `turn`, `map`, `sides`, `vts_not_plan`, `bot_side`,
-`duplicate`). Taken: `pending`.
+each side are exactly the plan's VTs (any order); the plan is the host's
+open one (`superseded`); the report comes no sooner than `[campaign]
+bot_min_battle_secs` (default 300: a mission takes a few minutes at least,
+the rules menu offers 10 min and more of play time; live data 26.11.2026:
+matches 11 to 16 minutes apart) and within 3 h of the plan. Refused: answer
+"not counted", audit row `bot-result` / `bot_result_refused` with the reason
+(`fallback`, `unknown_plan`, `superseded`, `too_soon`, `expired`, `turn`,
+`map`, `sides`, `vts_not_plan`, `bot_side`, `duplicate`). Taken: `pending`.
 
 **Settlement** (in `battle::settle_one`, W820 pairing). A pending result
 belongs to the battle with the host's own report in the same round and turn
@@ -423,20 +432,29 @@ most their losses (stat 5 + bots; `kills_exceed_losses`: every kill is a
 loss of someone, losses without a killer exist). Then the humans' reports
 decide as before; a scored decision must agree with the bots
 (`disagrees`), an annulled one stays annulled (`annulled`); when only one
-side reported, every plan side without a human report but with bots is one
+side reported, a plan side **the plan had no human on** and with bots is one
 more party with the bots' result (one report per side, so the host cannot
-outvote humans with his bots). Rejected: status `rejected`, audit row
+outvote humans with his bots); a side whose planned humans do not report
+leaves the battle unpaired (`unpaired`: the host cannot turn an abort into a
+win). Rejected: status `rejected`, audit row
 `bot_result_rejected`, the battle is settled as without it. No battle in
 time: `unmatched` (audit row).
 
 **A counted result:** the battle is scored with the bots, so it counts like
 any scored battle (meta map, awards, claims, underdog activity, Elo). War
-points per bot as if it had reported like a pilot of its outcome: the mean
-of the agreeing human war point reports of the same outcome in the battle;
-a winning bot without one gets `[server_checks] bot_win_war_points`
-(default 60: live data 26.11.2026, every won match brought its side 60), a
-losing bot 0; all with the farm brake of the host's battle number in the
-sector and turn (the same factor for both sides). The bots' VTs are enemy
+points per bot are fixed, never derived from the host's report: `[campaign]
+bot_win_war_points` for a winning bot (default 60: live data 26.11.2026,
+every won match brought its side 60), `bot_loss_war_points` otherwise
+(default 0); with the farm brake of the host's battle number in the sector
+and turn (the same factor for both sides). The host's own war point report
+stays under the gateway bound (`max_mission_points`) and the pay check.
+**Cap:** bot-only battles (no human opponent) count fully up to `[campaign]
+bot_only_battles_per_turn` (default 6) per host and turn; above it the
+battle is scored for the Elo only (`battle.ranked = false`, audit
+`battle_unranked`, `bot_result.note = over_cap`): no war points at all (audit
+`war_points_dropped ... bot_cap`), no ranking points, and it is not in the
+views `battle_scored` / `battle_scored_pilot` (no awards, claims, underdog
+activity). The bots' VTs are enemy
 VTs of the mission pay check (K02). The Elo update gets the bots of each
 side as fixed anchors with the plan's strength, their VT values in the VT
 sum, and the plan id in `core.rating_event`.

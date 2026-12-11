@@ -12,9 +12,10 @@
 //!   0). Nothing is looked up for foreign accounts, so the answer can tell
 //!   nothing about them (no Elo oracle, no existence check). The plan id on
 //!   the wire is the low 64 bits of the random plan uuid ([`wire_plan`]),
-//!   the table version a 16-bit tag of the version string. The same request
-//!   of the same host within [`bot_plan::REUSE_SECS`] gets the same plan
-//!   (review M2).
+//!   the table version a 16-bit tag of the version string. The same lobby
+//!   shape of the same host ([`request_key`]) gets the same plan while it is
+//!   open ([`bot_plan::REUSE_SECS`]); at most one open plan per host and turn
+//!   (review M2 and follow-up).
 //! - `bot_result` (K17): [`bot_result::take`]: looked up by wire id and host,
 //!   once per plan, turn/map/sides from the plan, bots = plan VTs, time
 //!   window; fallback results never count; refusals with an audit row.
@@ -37,7 +38,6 @@ use crate::{
     },
 };
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -76,7 +76,9 @@ fn host_account(host: &ResolvedIdentity) -> Option<u32> {
 }
 
 /// The plan module's request: the host (the identity of the ticket, once)
-/// with his player id, every other human as a placeholder.
+/// with his player id and VT, every other human as a placeholder flying the
+/// Gen-1 VT of his side (W835 review: unconfirmed claims of the host, so
+/// neither their accounts nor their VTs can steer the plan).
 pub fn plan_request(host: &ResolvedIdentity, req: &BotPlanRequest) -> Option<bot_plan::BotPlanRequest> {
     let account = host_account(host)?;
     let mut host_used = false;
@@ -88,13 +90,12 @@ pub fn plan_request(host: &ResolvedIdentity, req: &BotPlanRequest) -> Option<bot
             .iter()
             .enumerate()
             .map(|(j, h)| {
-                let player_id = if i == 0 && !host_used && h.account == account {
+                if i == 0 && !host_used && h.account == account {
                     host_used = true;
-                    host.player_id
+                    bot_plan::PlanHuman { player_id: host.player_id, vt_type: h.vt_type }
                 } else {
-                    placeholder_player(i, j)
-                };
-                bot_plan::PlanHuman { player_id, vt_type: h.vt_type }
+                    bot_plan::PlanHuman { player_id: placeholder_player(i, j), vt_type: gen1_vt(req.sides[i].faction) }
+                }
             })
             .collect(),
     };
@@ -102,11 +103,21 @@ pub fn plan_request(host: &ResolvedIdentity, req: &BotPlanRequest) -> Option<bot
     host_used.then_some(bot_plan::BotPlanRequest { turn: req.turn, sides })
 }
 
-/// Key of a request for the reuse of plans (host + request bytes).
-pub fn request_key(host: Uuid, req: &BotPlanRequest) -> String {
+/// Key of a lobby's shape for the reuse of plans (W835 review): the host,
+/// and per side the faction, the number of humans and of bot slots, and the
+/// host's VT. Nothing a host can change freely without changing the battle
+/// (other accounts, their VTs, the map field) goes in, so the same shape
+/// always gets the same open plan (no re-rolling of bot VTs).
+pub fn request_key(host: Uuid, req: &bot_plan::BotPlanRequest) -> String {
     let mut h = Sha256::new();
     h.update(host.as_bytes());
-    h.update(crate::gateway_steelbound::ext::encode_bot_plan_req(req));
+    for s in &req.sides {
+        h.update(s.side.as_str().as_bytes());
+        h.update([s.humans.len() as u8, s.bot_slots]);
+        for p in s.humans.iter().filter(|p| p.player_id == host) {
+            h.update(p.vt_type.to_be_bytes());
+        }
+    }
     h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -134,7 +145,9 @@ pub fn wire_plan(p: &bot_plan::BotPlan) -> Option<BotPlan> {
 pub const SIDE_COUNTS_CACHE_SECS: u64 = 45;
 
 /// The cache of one core (one per gateway).
-pub type SideCountsCache = std::sync::Arc<Mutex<Option<(Instant, Option<SideCounts>)>>>;
+/// An async lock: while one request reads the database, the others wait
+/// for its answer (single flight, W835 review).
+pub type SideCountsCache = std::sync::Arc<tokio::sync::Mutex<Option<(Instant, Option<SideCounts>)>>>;
 
 impl ExtCore for SbCampaignCore {
     async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest) -> Result<Option<BotPlan>, StoreError> {
@@ -142,7 +155,7 @@ impl ExtCore for SbCampaignCore {
             return Ok(None);
         }
         let Some(plan_req) = plan_request(host, req) else { return Ok(None) };
-        let link = bot_plan::PlanLink { request_key: request_key(host.player_id, req), map: i16::from(req.map) };
+        let link = bot_plan::PlanLink { request_key: request_key(host.player_id, &plan_req), map: i16::from(req.map) };
         match bot_plan::bot_plan_linked(
             self.pool(),
             self.core_pool(),
@@ -168,7 +181,7 @@ impl ExtCore for SbCampaignCore {
             return Ok(BotResultOutcome::NotCounted);
         }
         let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()").fetch_one(self.pool()).await?;
-        match bot_result::take(self.pool(), host, report, now).await? {
+        match bot_result::take(self.pool(), host, report, now, &self.checks().bots).await? {
             Ok(_) => Ok(BotResultOutcome::Recorded),
             Err(reason) => {
                 let _ = systemd_log!(5, "ext: bot result of plan {:016x} refused ({})", report.plan_id, reason);
@@ -178,13 +191,14 @@ impl ExtCore for SbCampaignCore {
     }
 
     async fn side_counts(&self) -> Result<Option<SideCounts>, StoreError> {
-        if let Some((at, c)) = *self.side_counts_cache().lock().expect("side counts cache")
+        let mut cache = self.side_counts_cache().lock().await;
+        if let Some((at, c)) = *cache
             && at.elapsed() < Duration::from_secs(SIDE_COUNTS_CACHE_SECS)
         {
             return Ok(c);
         }
         let c = self.side_counts_now().await?;
-        *self.side_counts_cache().lock().expect("side counts cache") = Some((Instant::now(), c));
+        *cache = Some((Instant::now(), c));
         Ok(c)
     }
 }

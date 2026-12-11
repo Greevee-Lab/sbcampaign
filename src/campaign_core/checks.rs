@@ -77,10 +77,8 @@ pub struct ServerChecks {
     /// battle is marked for the Elo update (battle.rs) and VtAdd buys through
     /// `economy::buy`.
     pub rules: SteelboundRules,
-    /// W835 (K17): war points of a winning bot when no human winner of the
-    /// battle reported any (`[server_checks] bot_win_war_points`, default
-    /// [`super::bot_result::DEFAULT_BOT_WIN_WAR_POINTS`]).
-    pub bot_win_war_points: Option<i64>,
+    /// W835 (K17): how bot results count (`[campaign] bot_*`).
+    pub bots: super::bot_result::BotRules,
 }
 
 impl ServerChecks {
@@ -88,6 +86,7 @@ impl ServerChecks {
         let mut c = ServerChecks::default();
         if let Some(campaign) = root.get("campaign").and_then(|v| v.as_table()) {
             c.rules = super::economy::parse_rules(campaign);
+            c.bots = super::bot_result::BotRules::from_campaign(campaign)?;
         }
         let Some(t) = root.get("server_checks") else { return Ok(c) };
         let t = t.as_table().ok_or("server_checks: not a table")?;
@@ -119,9 +118,6 @@ impl ServerChecks {
         };
         c.pay_margin_pct = int("pay_margin_pct")?;
         c.pay_margin_abs = int("pay_margin_abs")?;
-        if t.get("bot_win_war_points").is_some() {
-            c.bot_win_war_points = Some(int("bot_win_war_points")?.min(10_000));
-        }
         if let Some(vt) = t.get("vt") {
             let vt = vt.as_table().ok_or("server_checks.vt: not a table")?;
             for (k, v) in vt {
@@ -136,11 +132,6 @@ impl ServerChecks {
             }
         }
         Ok(c)
-    }
-
-    /// W835 (K17): war points of a winning bot without a human winner's report.
-    pub fn bot_win_war_points(&self) -> i64 {
-        self.bot_win_war_points.unwrap_or(super::bot_result::DEFAULT_BOT_WIN_WAR_POINTS)
     }
 
     /// The gateway accepts JAR war point reports (K03).

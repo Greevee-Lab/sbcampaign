@@ -405,7 +405,11 @@ pub async fn rate_due_on(
     let mut rated = 0;
     for (battle_id, fought_at, winner, draw) in due {
         let rows: Vec<(Uuid, Option<String>, Option<i16>)> = sqlx::query_as(
-            "SELECT player_id, side::text, vt_type FROM battle_scored_pilot WHERE battle_id = $1 ORDER BY result_id",
+            // W835: the rows of `battle_scored_pilot` without its `ranked` filter
+            // (a battle over the bot cap is still rated).
+            "SELECT g.player_id, g.side::text, v.vt_type FROM gateway_result g
+             LEFT JOIN battle_vt v ON v.result_id = g.result_id
+             WHERE g.battle_id = $1 AND g.kind = 'user_points' AND g.annulled_at IS NULL ORDER BY g.result_id",
         )
         .bind(battle_id)
         .fetch_all(&mut *campaign)
@@ -537,6 +541,10 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     } else {
         None
     };
+    // `ranked = false`: a bot-only battle of the host above the cap of the
+    // turn (W835): scored for the Elo only, no war or ranking points, not in
+    // the views of the scored battles (awards, claims, underdog).
+    let mut ranked = true;
     let (d, bots) = match pending {
         None => (decide(&reports), None),
         Some(b) => {
@@ -550,7 +558,16 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 .collect();
             match super::bot_result::settle_decision(&b, &reports, &humans) {
                 Ok(bd) => {
-                    super::bot_result::mark_counted(&mut tx, b.result_id, battle_id, now).await?;
+                    let bot_only = !bd.bot_parties.is_empty();
+                    if bot_only {
+                        let before = super::bot_result::bot_only_count(&mut tx, b.host, round, turn).await?;
+                        ranked = before < c.bots.bot_only_per_turn;
+                    }
+                    super::bot_result::mark_counted(&mut tx, b.result_id, battle_id, now, bot_only, ranked).await?;
+                    if !ranked {
+                        sqlx::query("UPDATE battle SET ranked = false WHERE battle_id = $1").bind(battle_id).execute(&mut *tx).await?;
+                        audit(&mut tx, "battle_unranked", Some(b.host), None, format!("battle {battle_id} bot_cap")).await?;
+                    }
                     (bd.decision, Some(b))
                 }
                 Err(why) => {
@@ -595,7 +612,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     // (reports that waited for the settlement, scoring::deferred), and the
     // JAR underdog bonus. `farm_n`: battle number per reporting pilot.
     let mut farm_n: Vec<(Uuid, u32)> = Vec::new();
-    if d.outcome == Outcome::Scored {
+    if d.outcome == Outcome::Scored && ranked {
         for (i, u) in users.iter().enumerate() {
             if !u.applied {
                 let n = super::scoring::apply_user_points(&mut tx, u.result_id, u.player_id, &u.faction, (round, turn, map), &u.points, now).await?;
@@ -614,6 +631,10 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
             continue; // applied when it arrived ([server_checks] paired_results off)
         }
         let reporter = users.iter().position(|u| u.player_id == m.player_id);
+        if !ranked {
+            audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} bot_cap")).await?;
+            continue;
+        }
         let agrees = d.outcome == Outcome::Scored && reporter.is_some_and(|i| d.agrees[i]);
         let side = match war_side(&m.faction) {
             Some(s) => Some(s),
@@ -651,18 +672,11 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         }
     }
 
-    // W835 (K17): war points of the bots, as if each had reported like a
-    // pilot of its outcome, with the farm brake of the host's battle number
-    // (the same factor for both sides).
+    // W835 (K17): fixed war points of the bots (never from the host's own
+    // report), with the farm brake of the host's battle number (the same
+    // factor for both sides); none above the cap.
     if let Some(b) = &bots {
-        let reported: Vec<(Option<bool>, bool, i64)> = missions
-            .iter()
-            .map(|m| {
-                let r = users.iter().position(|u| u.player_id == m.player_id);
-                (r.and_then(|i| reports[i].won), r.is_some_and(|i| d.agrees[i]), m.points.first().copied().unwrap_or(0))
-            })
-            .collect();
-        let raw = super::bot_result::bot_war_points(b, &reported, c.bot_win_war_points());
+        let raw: Vec<i64> = if ranked { super::bot_result::bot_war_points(b, &c.bots) } else { vec![0; b.bots.len()] };
         let n = match farm_n.iter().find(|(p, _)| *p == b.host) {
             Some(&(_, n)) => Some(n),
             None => match users.iter().find(|u| u.player_id == b.host) {

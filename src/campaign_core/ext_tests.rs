@@ -124,9 +124,11 @@ fn plan_request_only_the_host_is_real() {
     req.sides[1].humans.push(PlanHuman { account: 0, vt_type: 7 });
     req.sides[1].bot_slots = 2;
     let p = plan_request(&host, &req).unwrap();
-    assert_eq!(p.sides[0].humans[0].player_id, host.player_id);
+    assert_eq!((p.sides[0].humans[0].player_id, p.sides[0].humans[0].vt_type), (host.player_id, 0));
     assert_eq!(p.sides[0].humans[1].player_id, placeholder_player(0, 1), "a foreign account is never looked up");
     assert_eq!(p.sides[1].humans[0].player_id, placeholder_player(1, 0));
+    // Follow-up review 2: the claimed VTs of the others are normalized to Gen 1 of their side.
+    assert_eq!((p.sides[0].humans[1].vt_type, p.sides[1].humans[0].vt_type), (0, 7));
     assert_eq!((p.sides[0].bot_slots, p.sides[1].bot_slots, p.turn), (1, 2, 3));
     // Placeholders are never a derived player id (0, xuid) and differ per place.
     assert_ne!(placeholder_player(0, 1).as_u64_pair().0, 0);
@@ -135,9 +137,24 @@ fn plan_request_only_the_host_is_real() {
     let mut other = req.clone();
     other.sides[0].humans[0].account = 13_500_003;
     assert!(plan_request(&host, &other).is_none());
-    // The request key depends on host and request.
-    assert_ne!(request_key(host.player_id, &req), request_key(Uuid::from_u128(3), &req));
-    assert_eq!(request_key(host.player_id, &req).len(), 32);
+    // Follow-up review 2: the key is the lobby's shape (host, sides, humans
+    // and slots per side, host's VT); free fields of the host do not change it.
+    let key = |r: &BotPlanRequest| request_key(host.player_id, &plan_request(&host, r).unwrap());
+    let k = key(&req);
+    assert_eq!(k.len(), 32);
+    assert_ne!(k, request_key(Uuid::from_u128(3), &p), "per host");
+    let mut free = req.clone();
+    free.sides[0].humans[1].account = 13_500_999;
+    free.sides[0].humans[1].vt_type = 15;
+    free.sides[1].humans[0].vt_type = 12;
+    free.map = 3;
+    assert_eq!(key(&free), k, "other accounts, their VTs and the map do not re-roll the plan");
+    let mut shape = req.clone();
+    shape.sides[0].humans[0].vt_type = 1;
+    assert_ne!(key(&shape), k, "the host's VT is part of the shape");
+    let mut slots = req.clone();
+    slots.sides[1].bot_slots = 3;
+    assert_ne!(key(&slots), k, "the slots are part of the shape");
 }
 
 /// W835 (review N2): wire id = low 64 bits of the random plan uuid, table
@@ -354,7 +371,8 @@ fn db_ext_k17_plan_result_battle_elo() {
         assert_eq!(super::bot_plan::wire_id_of(plan_uuid), plan.plan_id);
         assert_eq!(plan.table_version, super::ext::wire_table_version(&super::bot_strength::table().version));
 
-        // Review H1: no Elo oracle. The rival (1700) or an unknown account on PRF: same strengths.
+        // Review H1: no Elo oracle. The rival (1700) or an unknown account on
+        // PRF: the same lobby shape, so the very same plan (follow-up 2).
         let with = |account: u32| {
             let mut r = lobby(host, turn);
             r.sides[1].humans = vec![PlanHuman { account, vt_type: 7 }];
@@ -365,13 +383,33 @@ fn db_ext_k17_plan_result_battle_elo() {
         let a = ext::parse_bot_plan_resp(&f.payload).unwrap();
         let f = ask(&mut c, FrameType::BotPlanReq, 4, &ext::encode_bot_plan_req(&with(synthetic_account(46)))).await.unwrap();
         let b = ext::parse_bot_plan_resp(&f.payload).unwrap();
-        assert_eq!((a.sides[0].power, a.sides[1].power), (b.sides[0].power, b.sides[1].power));
+        assert_eq!(a, b);
+        assert_ne!(a.plan_id, plan.plan_id);
         let input: String = sqlx::query_scalar("SELECT input::text FROM battle_plan WHERE wire_id = $1")
             .bind(a.plan_id as i64)
             .fetch_one(&pool)
             .await
             .unwrap();
         assert!(input.contains(&player.to_string()) && !input.contains(&rival_player.to_string()), "{input}");
+        // At most one open plan per host and turn: the first one is superseded
+        // now; asking for its shape again opens it again (the same plan).
+        let superseded: bool = sqlx::query_scalar("SELECT superseded_at IS NOT NULL FROM battle_plan WHERE wire_id = $1")
+            .bind(plan.plan_id as i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(superseded);
+        drop(c);
+        task.await.unwrap();
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotPlanReq, 5, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        assert_eq!(ext::parse_bot_plan_resp(&f.payload).unwrap(), plan);
+        let open: Vec<i64> = sqlx::query_scalar("SELECT wire_id FROM battle_plan WHERE host_player_id = $1 AND superseded_at IS NULL")
+            .bind(player)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, vec![plan.plan_id as i64], "one open plan");
         drop(c);
         task.await.unwrap();
 
@@ -402,6 +440,17 @@ fn db_ext_k17_plan_result_battle_elo() {
         assert_eq!(f.payload, vec![1u8], "not counted: not the rival's plan");
         drop(c);
         task.await.unwrap();
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotResult, 1, &ext::encode_bot_result(&report)).await.unwrap();
+        assert_eq!(f.payload, vec![1u8], "follow-up 1b: right after the plan is too soon");
+        drop(c);
+        task.await.unwrap();
+        // The mission took 10 minutes.
+        sqlx::query("UPDATE battle_plan SET created_at = created_at - interval '10 minutes' WHERE wire_id = $1")
+            .bind(plan.plan_id as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
         let (mut c, task) = ext_connect(&gw, &ticket).await;
         let f = ask(&mut c, FrameType::BotResult, 1, &ext::encode_bot_result(&report)).await.unwrap();
         assert_eq!((f.kind, f.payload.clone()), (FrameType::BotResultAck, vec![0u8]), "recorded");
