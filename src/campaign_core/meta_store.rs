@@ -322,8 +322,30 @@ pub async fn turn_end(
     if round < 1 || !(1..=TURNS_PER_ROUND).contains(&turn) {
         return rule(format!("round {round} / turn {turn} out of range"));
     }
-    let map = MetaMap::hai_shi_dao();
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    // Commit or roll back explicitly on every path: a dropped transaction would
+    // keep the lock until the connection is used again.
+    match decide_turn(&mut tx, round, turn, turn_end, map_base).await {
+        Ok(d) => {
+            tx.commit().await?;
+            Ok(d)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn decide_turn(
+    tx: &mut PgConnection,
+    round: i16,
+    turn: i16,
+    turn_end: DateTime<Utc>,
+    map_base: i16,
+) -> Result<DecidedTurn, MetaError> {
+    let map = MetaMap::hai_shi_dao();
+    let tx = &mut *tx;
     sqlx::query("LOCK TABLE meta.war IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
     let done: Vec<DecidedTurn> = {
         let rows: Vec<TurnRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -354,21 +376,21 @@ pub async fn turn_end(
         // The round counter started over: a new campaign season (season reset).
         Some((s, _, _)) => s + 1,
     };
-    let war = match latest_war(&mut tx, true).await? {
+    let war = match latest_war(&mut *tx, true).await? {
         Some(w) => w,
         None => {
-            create_war(&mut tx, 1, turn_end).await?;
-            latest_war(&mut tx, true).await?.expect("just created")
+            create_war(&mut *tx, 1, turn_end).await?;
+            latest_war(&mut *tx, true).await?.expect("just created")
         }
     };
     if war.ended_at.is_some() {
         return rule(format!("war {} has ended and no next war was opened", war.war));
     }
-    let before_turns = turns_of(&mut tx, war.war).await?;
+    let before_turns = turns_of(&mut *tx, war.war).await?;
     let week = before_turns.len() as i32 + 1;
     let alive = alive_of(&before_turns);
-    let before = owners(&mut tx, war.war).await?;
-    let score = turn_score(&mut tx, round, turn, map_base).await?;
+    let before = owners(&mut *tx, war.war).await?;
+    let score = turn_score(&mut *tx, round, turn, map_base).await?;
     let out = play_turn(map, &before, alive, &score);
     let open = open_results();
     let battles: i64 =
@@ -463,10 +485,9 @@ pub async fn turn_end(
             .execute(&mut *tx)
             .await?;
         // The next war starts with the next turn, on the start map.
-        create_war(&mut tx, war.war + 1, turn_end).await?;
+        create_war(&mut *tx, war.war + 1, turn_end).await?;
     }
-    let stored = turns_of(&mut tx, war.war).await?.pop().expect("just inserted");
-    tx.commit().await?;
+    let stored = turns_of(&mut *tx, war.war).await?.pop().expect("just inserted");
     debug_assert_eq!(stored.rank, rank_turn(&score, alive));
     Ok(stored)
 }
