@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=steelcore bot plan calibration report, weekly after the turn change (Monday 06:00 UTC)
+
+[Timer]
+OnCalendar=Mon *-*-* 06:30:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=steelcore-calibration.service
+
+[Install]
+WantedBy=timers.target

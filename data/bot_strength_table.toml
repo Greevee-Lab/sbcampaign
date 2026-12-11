@@ -1,0 +1,19 @@
+# Bot-Staerketabelle fuer den Kampagnenserver (Konzept §12.1/§12.2, Umsetzung K18).
+# Erzeugt mit: python w738_lab.py elo --table <Datei> --version w738-pw8-2026-12-09 (Messwerte aus staerketabelle.md).
+# Staerke 0..300 -> Elo = base + Kurve, zwischen den Punkten linear; Kurve isotonisch nach Siegen,
+# gewichtet nach Laeufen. Bei jeder Aenderung der Bot-KI neu messen und die Version erhoehen.
+
+version = "w738-pw8-2026-12-09"
+base = 1000
+# Faktor c fuer den VT-Unterschied in der Erwartung (Konzept §12.1), misst das Bot-Labor (K83); bis dahin 0.
+vt_factor = 0.0
+# [Staerke, Elo ueber Rekrut, Laeufe]
+points = [
+    [0, 0, 36],
+    [50, 88, 8],
+    [100, 379, 76],
+    [150, 465, 8],
+    [200, 465, 64],
+    [250, 465, 8],
+    [300, 475, 56],
+]

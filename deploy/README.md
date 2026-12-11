@@ -51,6 +51,7 @@ database work runs inside the services below.
 | `steelcore-annul` | oneshot, by hand | annul the reported results of one identity (request file) |
 | `steelcore-status` + `.timer` | oneshot, every 10 min | database ping, migrations, newest backup, fingerprints |
 | `steelcore-public` + `.timer` | oneshot, every 2 min | public campaign data of the production database (read only, see "Public campaign data") |
+| `steelcore-calibration` + `.timer` | oneshot, weekly Monday 06:30 UTC | calibration report of the bot plans into the status directory (admin only, 0640; FORK.md "Internal Elo and bot plans") |
 
 The original protocol listens on loopback only (`bind_ip = "127.0.0.1"`): it
 trusts the XUID the game reports. Public access goes through the Steelbound

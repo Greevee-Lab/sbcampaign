@@ -71,6 +71,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W820 JAR war points: with `[server_checks] jar_war_points` the gateway accepts AddMissionPoint for JAR, the points count for the side the mercenary fought for (named by the game, or the side of his team mates in the pairing) | `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/battle.rs` | no |
 | Fix: `shop_drop` got `1 / drops` instead of the number of drops (original C server: `CALL shop_drop(turn, DROP_COUNT)`), so `random() * 1/28 < missing` was always true and every drop refilled a missing VT; now a missing VT comes back with chance missing / 28 per drop | `src/service.rs`, test in `src/campaign_core/battle_tests.rs` | **yes** (upstream bug of the Rust port) |
 | Steelbound campaign rules (W821, K05–K07, K13), switch `[campaign] steelbound_rules` (default `false` = upstream): clock Season → Round → Turn (turn change Monday 06:00 UTC, 8 turns, 5 rounds per season, tables `season`, `round`), idempotent turn-change job with a journal (`takt_step`) and named hooks (turn awards, carry-over, hall of fame, round awards, meta map); catalog classes and Capcom prices (`shop.class`, `shop.capcom_cost`), release by turn, round prizes never sold; purchase limits weak Gen 2 / Jaralaccs N per pilot, side and turn (`purchase_count`), VtAdd refuses with status 2; underdog factor per side and turn (`underdog`), JAR underdog bonus, farm brake. Test fix: `trade_tests` buys a PRF VT without a stock limit (it raced with the stock check of `shop_tests`) | `src/campaign_core/takt.rs`, `src/campaign_core/economy.rs`, `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/trade_tests.rs`, `src/campaign_core/mod.rs`, `src/service.rs` (`steelbound_inner`), `src/command.rs` (`vt_add`, `shop_list`), `src/main.rs` (config field), `sql/fork/k05_takt.sql`, `sql/fork/k06_economy.sql`, `deploy/config/*.example` | no (Steelbound rules) |
+| Internal Elo and bot plans (K15, K16, K18, K19): internal Elo per player in the core (`core.rating`, `core.rating_event`, never public), bot strength table as versioned data loaded at start (`data/bot_strength_table.toml`, `[bots] strength_table`), bot plan per battle (bot VTs and bot strength per side, plan id, stored in `battle_plan`, recomputable), weekly calibration report for admins (`--calibration-report`, unit `steelcore-calibration`) | `src/campaign_core/rating.rs`, `src/campaign_core/bot_strength.rs`, `src/campaign_core/bot_plan.rs`, `src/campaign_core/calibration.rs`, `src/campaign_core/rating_tests.rs`, `src/campaign_core/bot_plan_tests.rs`, `src/campaign_core/mod.rs` (modules, `SbCampaignCore::bot_plan`), `src/main.rs` (load the table, switch), `sql/fork/k15_rating.sql`, `sql/fork/k16_battle_plan.sql`, `sql/fork/migrations.list`, `data/bot_strength_table.toml`, `deploy/units/steelcore-calibration.*` | no |
 
 ## Players, identities and the core boundary
 
@@ -488,3 +489,67 @@ against a local instance: a Vitzh traded for a Decider ("Trade successful."),
 both VTs moved with their faction, two audit rows each for TradeUserInfo and
 TradeVT.
 
+## Internal Elo and bot plans
+
+Steelbound campaign concept §2.1 and §12 (packages K15, K16, K18, K19). A
+campaign battle has at least 3 players per side; free places are bots. The
+server picks once per battle which VTs the bots fly (coarse balance) and how
+strong they play (fine balance), from an internal Elo of the players.
+
+- **Bot strength table** (`bot_strength.rs`, K18): strength 0..300 -> Elo,
+  measured by the Steelbound bot lab (W738, 128 mirrored bot runs, monotone
+  curve; recruit 1000, veteran 1379, ace 1465, godlike 1475), linear between
+  the points. Versioned data `data/bot_strength_table.toml`, written by
+  `w738_lab.py elo --table` in the Steelbound repository and measured again
+  whenever the bot AI changes. Loaded once at start (`[bots] strength_table`
+  = path, otherwise the copy built into the binary); a broken table stops the
+  start. The table also carries the VT factor `c` of the expectation (0 until
+  measured).
+- **Internal Elo** (`rating.rs`, K15): `core.rating` (player_id, rating,
+  games, provisional_left, updated_at = time of the newest rated battle) and
+  `core.rating_event` (battle id + time, plan id, side, before, after,
+  expectation, result, K) in the core: one career over all campaigns, it
+  survives a season reset. Team strength = mean of players and bots (bots are
+  fixed anchors from the table); K 40 for the first 10 battles, then 20; start
+  at the veteran; after 8 weeks without a battle 5 battles are provisional
+  again. Input: one `RatedBattle` per paired battle (the "rated battles" of
+  the result pairing, K01), applied in time order and once each
+  (`apply_rated_battles`, advisory lock, unique battle per player). **Never
+  public**: the public export does not read the tables (guard test on
+  `public.rs` and an export test with a distinctive rating).
+- **Bot plan** (`bot_plan.rs`, K16): `bot_plan(campaign, core, table, host,
+  request)` (or `SbCampaignCore::bot_plan`) takes the lobby (players per side
+  with their VT, free places per side, turn), checks it (two different sides,
+  3..5 members each, at least one player, each player once, known VTs, turn =
+  campaign turn), picks the bot VTs (§2.1/§12.3: own catalog of the side,
+  released by the turn in `shop`, no round prizes, no Jaralaccs, not above the
+  strongest player VT; smallest |sum A - sum B| + 0.5 x distance to the
+  player mean - 2 x ln(weight), weight = share of the type in the side's
+  sorties of the last 7 days of this turn in `battle_vt`, Gen 1 at least 5 %,
+  others at least 1 %) and then the bot strength per side (§12.2: grid of 10,
+  win chance closest to 50 % to 0.1 points, then bots closest to the players'
+  mean Elo). Ties of the VT choice: lower VT values first, then a draw from
+  the plan id. The plan is a pure function of input and plan id; `battle_plan`
+  stores input, plan, predicted win chance of side 0, "at the limit" (a bot
+  side at 0 or 300) and the table version; `recompute_stored_plan` checks a
+  stored plan. The transport (`bot_plan_req/resp`) is the extension channel
+  (K04).
+- **Calibration report** (`calibration.rs`, K19): `sbcampaign <config>
+  --calibration-report` writes `calibration-<week>.md` into `[bots]
+  report_dir` (default `/var/lib/steelcore/status`, mode 0640): predicted
+  against real win rate of side 0 in bands of 5 %, win rate of the players per
+  Elo fifth, share of plans at the limit; for the last week (Monday 06:00 UTC
+  to Monday) and since the start. Unit `steelcore-calibration` + weekly timer.
+- **Core and campaign**: no foreign key between the schemas (rating events
+  name battles and plans by value). The way back to a release before the core
+  split (`core_unsplit.sql`) drops the rating tables with schema `core`; the
+  ratings then start again at the veteran.
+
+Tests: `campaign_core::rating_tests` (the examples of §12.1: +-10 / +-20 at
+50 %, 1450 against 1350 = 64 %, +7 / -13; bot anchors; provisional phase and
+the return after 8 weeks; refused battles; applied once and in time order in
+the database; no cross-schema keys; Elo not in the export) and
+`campaign_core::bot_plan_tests` (the strength table; the six lobbies of the
+§12.2 table; the seven lobbies of the §2.1 table; catalog rules; the weights
+of §12.3; determinism from the plan id; refused requests; storage and
+recomputation; calibration summary and report file).

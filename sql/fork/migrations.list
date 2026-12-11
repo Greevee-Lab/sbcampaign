@@ -31,3 +31,5 @@ once        fork/battle_vt.sql
 once        fork/w820_fundament.sql
 once        fork/k05_takt.sql
 once        fork/k06_economy.sql
+once        fork/k15_rating.sql
+once        fork/k16_battle_plan.sql

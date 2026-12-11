@@ -211,9 +211,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set(database_connect(database_config).await?)
         .unwrap();
 
+    // Fork: bot strength table of the campaign (K18), loaded once; a broken table stops the start.
+    let strength = campaign_core::bot_strength::init(&root_config)?;
+    let _ = systemd_log!(6, "Bot strength table {}", strength.version);
+
     // Fork: one-shot export of the public campaign data (steelcore-public.service), no listeners.
     if args.get(2).is_some_and(|a| a == "--public-export") {
         return campaign_core::public::run(get_pool(), &root_config).await;
+    }
+    // Fork: one-shot weekly calibration report of the bot plans (K19, admin only).
+    if args.get(2).is_some_and(|a| a == "--calibration-report") {
+        return campaign_core::calibration::run(get_pool(), &root_config).await;
     }
 
     let network_config = root_config["network"]
