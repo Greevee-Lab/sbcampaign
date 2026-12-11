@@ -8,6 +8,7 @@
 
 #![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
+pub mod ext;
 pub mod faction_swap;
 pub mod gateway;
 pub mod identity;
@@ -21,6 +22,8 @@ mod tests;
 mod profile_tests;
 #[cfg(test)]
 mod gateway_tests;
+#[cfg(test)]
+mod ext_tests;
 #[cfg(test)]
 mod shop_tests;
 #[cfg(test)]

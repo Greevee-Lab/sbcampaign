@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | 0 | 4 | magic `SBGW` |
 //! | 4 | 1 | version = 1 |
-//! | 5 | 1 | flags = 0 (reserved, must be 0) |
+//! | 5 | 1 | flags: 0 = original protocol follows; bit 0 = W824 extension channel ([`super::ext`]); other bits reserved, must be 0 |
 //! | 6 | 2 | ticket length `n` (0 = no ticket; at most [`ticket::MAX_TICKET_LEN`]) |
 //! | 8 | n | sign-in ticket, format v1 of [`crate::ticket`] |
 //!
@@ -79,11 +79,28 @@ pub enum PreludeError {
     Io,
 }
 
-/// Read the prelude and return the ticket bytes. The caller bounds the time.
-pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, PreludeError> {
+/// Flags a client may set (W824: bit 0 = extension channel).
+pub const KNOWN_FLAGS: u8 = super::ext::PRELUDE_FLAG_EXT;
+
+/// A prelude that passed the format check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Prelude {
+    pub ticket: Vec<u8>,
+    pub flags: u8,
+}
+
+impl Prelude {
+    /// W824: the client opens the extension channel, not the original protocol.
+    pub fn is_ext(&self) -> bool {
+        self.flags & super::ext::PRELUDE_FLAG_EXT != 0
+    }
+}
+
+/// Read the prelude and return ticket and flags. The caller bounds the time.
+pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> Result<Prelude, PreludeError> {
     let mut header = [0u8; HEADER_LEN];
     r.read_exact(&mut header).await.map_err(|_| PreludeError::Io)?;
-    if &header[..4] != MAGIC || header[4] != VERSION || header[5] != 0 {
+    if &header[..4] != MAGIC || header[4] != VERSION || header[5] & !KNOWN_FLAGS != 0 {
         return Err(PreludeError::Unsupported);
     }
     let len = u16::from_be_bytes([header[6], header[7]]) as usize;
@@ -92,7 +109,7 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, PreludeErr
     }
     let mut ticket = vec![0u8; len];
     r.read_exact(&mut ticket).await.map_err(|_| PreludeError::Io)?;
-    Ok(ticket)
+    Ok(Prelude { ticket, flags: header[5] })
 }
 
 #[cfg(test)]
@@ -101,7 +118,7 @@ mod tests {
 
     async fn parse(bytes: &[u8]) -> Result<Vec<u8>, PreludeError> {
         let mut r = bytes;
-        read(&mut r).await
+        read(&mut r).await.map(|p| p.ticket)
     }
 
     #[tokio::test]
@@ -118,9 +135,12 @@ mod tests {
         let mut p = encode(&[1, 2, 3]);
         p[4] = 2;
         assert_eq!(parse(&p).await, Err(PreludeError::Unsupported));
-        let mut p = encode(&[1, 2, 3]);
-        p[5] = 1;
-        assert_eq!(parse(&p).await, Err(PreludeError::Unsupported));
+        // W824: bit 0 is the extension channel; every other flag bit is unknown.
+        for flags in [0x02u8, 0x04, 0x80, 0x03] {
+            let mut p = encode(&[1, 2, 3]);
+            p[5] = flags;
+            assert_eq!(parse(&p).await, Err(PreludeError::Unsupported), "flags {flags:#04x}");
+        }
         // The original protocol's first client frame is not a prelude either.
         assert_eq!(parse(&[0, 0, 0x10, 0x20, 0, 0, 0, 0]).await, Err(PreludeError::Unsupported));
     }
@@ -138,6 +158,18 @@ mod tests {
         let p = encode(&[9u8; 40]);
         assert_eq!(parse(&p[..20]).await, Err(PreludeError::Io));
         assert_eq!(parse(&p[..5]).await, Err(PreludeError::Io));
+    }
+
+    #[tokio::test]
+    async fn ext_flag_is_reported() {
+        let p = super::super::ext::prelude(&[5u8; 9]);
+        let mut r = &p[..];
+        let got = read(&mut r).await.unwrap();
+        assert!(got.is_ext());
+        assert_eq!(got.ticket, vec![5u8; 9]);
+        let p = encode(&[5u8; 9]);
+        let mut r = &p[..];
+        assert!(!read(&mut r).await.unwrap().is_ext());
     }
 
     #[test]

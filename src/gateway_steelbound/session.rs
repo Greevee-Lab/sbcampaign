@@ -236,7 +236,7 @@ fn not_applied_answer(rx: &RxCommand) -> Option<TxCommand> {
     }
 }
 
-async fn current_period<C: CampaignCore>(core: &C, client: &mut Client) -> Result<Option<(u16, u16)>, ClientError> {
+pub(super) async fn current_period<C: CampaignCore>(core: &C, client: &mut Client) -> Result<Option<(u16, u16)>, ClientError> {
     Ok(match core.campaign_period(client).await? {
         TxCommand::CampaignPeriod { round, turn, .. } => Some((round, turn)),
         _ => None,

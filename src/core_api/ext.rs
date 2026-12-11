@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! W824 (K04): the core boundary of the extension channel.
+//!
+//! The extension channel of the Steelbound gateway
+//! (`crate::gateway_steelbound::ext`) carries what the original protocol has
+//! no command for: the bot plan of a campaign battle (`bot_plan_req/resp`,
+//! concept §12.2/§12.3), the result of the bots (`bot_result`) and the active
+//! pilots per side (`side_counts`, #209). The gateway checks the frames and
+//! calls this trait; the logic and every database access live behind it in
+//! [`crate::campaign_core`] (ADR-0001). Values here are already checked for
+//! their wire bounds; the core applies the campaign rules.
+
+use super::{ResolvedIdentity, profile::StoreError};
+use crate::client::Faction;
+use std::future::Future;
+
+/// Bots and humans per side of a battle (LoC: at most 5 VTs per side).
+pub const SIDE_CAP: usize = 5;
+/// Bots in one battle (10 places, at least one human).
+pub const MAX_BOTS: usize = 9;
+/// Highest bot strength (Godlike), concept §12.2.
+pub const MAX_POWER: u16 = 300;
+/// VT types a bot may fly (the game's playable types 0..31).
+pub const VT_TYPES: u16 = 32;
+
+/// A side of a battle: one of the three factions (a JAR mercenary fights for
+/// one of them). Own type because [`Faction`] (upstream) has no equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideFaction {
+    Hsd = 1,
+    Prf = 2,
+    Rb = 3,
+}
+
+impl SideFaction {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(SideFaction::Hsd),
+            2 => Some(SideFaction::Prf),
+            3 => Some(SideFaction::Rb),
+            _ => None,
+        }
+    }
+
+    pub fn faction(self) -> Faction {
+        match self {
+            SideFaction::Hsd => Faction::Hsd,
+            SideFaction::Prf => Faction::Prf,
+            SideFaction::Rb => Faction::Rb,
+        }
+    }
+
+    /// The side of a pilot's faction (None for no faction and JAR).
+    pub fn of(f: Faction) -> Option<Self> {
+        match f {
+            Faction::Hsd => Some(SideFaction::Hsd),
+            Faction::Prf => Some(SideFaction::Prf),
+            Faction::Rb => Some(SideFaction::Rb),
+            Faction::None | Faction::Jar => None,
+        }
+    }
+}
+
+/// One human in the lobby: steelnet account id (the identity
+/// `(steelbound, <account>)`) and the VT type they chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanHuman {
+    pub account: u32,
+    pub vt_type: u16,
+}
+
+/// One side of the lobby as the host sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSideRequest {
+    pub faction: SideFaction,
+    /// Places the bots fill on this side.
+    pub bot_slots: u8,
+    pub humans: Vec<PlanHuman>,
+}
+
+/// `bot_plan_req`: the lobby at mission start, after every human picked a VT.
+/// Side 0 is the host's side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotPlanRequest {
+    pub turn: u16,
+    pub map: u8,
+    pub sides: [PlanSideRequest; 2],
+}
+
+/// The plan for one side: one strength for every bot of the side and a VT
+/// per bot (as many as requested `bot_slots`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSide {
+    /// 0..=300 (Recruit 0, Veteran 100, Ace 200, Godlike 300).
+    pub power: u16,
+    pub bot_vts: Vec<u16>,
+}
+
+/// `bot_plan_resp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotPlan {
+    /// Never 0 (0 marks "no plan" in `bot_result`).
+    pub plan_id: u64,
+    /// Version of the strength table the plan was computed with (K18).
+    pub table_version: u16,
+    pub sides: [PlanSide; 2],
+}
+
+/// The result of one bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotOutcome {
+    /// 0 = side 0 (the host's side), 1 = side 1.
+    pub side: u8,
+    pub vt_type: u16,
+    pub kills: u16,
+    pub losses: u16,
+    pub bases: u8,
+}
+
+/// Winner of a battle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Winner {
+    Draw,
+    Side0,
+    Side1,
+}
+
+/// `bot_result`: sent once by the host when the battle ended normally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotResultReport {
+    /// The plan the bots flew; 0 with `fallback` (no plan arrived in time).
+    pub plan_id: u64,
+    /// The host used the fallback "Veteran, Gen 1 of the side".
+    pub fallback: bool,
+    pub winner: Winner,
+    pub turn: u16,
+    pub map: u8,
+    pub factions: [SideFaction; 2],
+    pub bots: Vec<BotOutcome>,
+}
+
+/// What the core did with a `bot_result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotResultOutcome {
+    /// Stored for the evaluation.
+    Recorded,
+    /// Not counted (unknown plan, does not match the plan, implausible).
+    NotCounted,
+}
+
+/// Active pilots of one side (#209, K14).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SideActivity {
+    /// Pilots active in the last 15 minutes.
+    pub recent: u16,
+    /// Pilots active today (UTC).
+    pub today: u16,
+    /// Pilots active in the current turn.
+    pub turn: u16,
+}
+
+/// `side_counts`: campaign clock and active pilots per side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SideCounts {
+    /// Season number, 0 = not known yet (season table of K05).
+    pub season: u16,
+    pub round: u16,
+    pub turn: u16,
+    /// HSD, PRF, RB.
+    pub sides: [SideActivity; 3],
+}
+
+/// Logic behind the extension channel. `host` is the identity from the
+/// ticket of the connection.
+pub trait ExtCore: Send + Sync + 'static {
+    /// The bot plan for a lobby. `None`: no plan can be made (the host then
+    /// uses its fallback). The plan must match the request: as many VTs per
+    /// side as `bot_slots`, strength 0..=300, VT types below [`VT_TYPES`].
+    fn bot_plan(
+        &self,
+        host: &ResolvedIdentity,
+        request: &BotPlanRequest,
+    ) -> impl Future<Output = Result<Option<BotPlan>, StoreError>> + Send;
+
+    /// Take the result of the bots of one battle.
+    fn bot_result(
+        &self,
+        host: &ResolvedIdentity,
+        report: &BotResultReport,
+    ) -> impl Future<Output = Result<BotResultOutcome, StoreError>> + Send;
+
+    /// Active pilots per side; `None` if the campaign has no clock yet.
+    fn side_counts(&self) -> impl Future<Output = Result<Option<SideCounts>, StoreError>> + Send;
+}

@@ -35,17 +35,17 @@ use uuid::Uuid;
 const HSD: u8 = 1;
 const PRF: u8 = 2;
 
-fn generous_limits() -> Limits {
+pub(super) fn generous_limits() -> Limits {
     Limits { source_connect_rate: 1000.0, source_connect_burst: 1000.0, ..Limits::default() }
 }
 
-fn new_gateway(core: SbCampaignCore, limits: Limits) -> Arc<Gateway<SbCampaignCore>> {
+pub(super) fn new_gateway(core: SbCampaignCore, limits: Limits) -> Arc<Gateway<SbCampaignCore>> {
     Arc::new(Gateway::new(Arc::new(core), ticket_config(), limits, Arc::new(|| NOW)))
 }
 
 /// A core whose database is unreachable: enough for every path that refuses
 /// before the identity is resolved.
-fn core_without_database() -> SbCampaignCore {
+pub(super) fn core_without_database() -> SbCampaignCore {
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy("postgres://nobody@127.0.0.1:9/none")
@@ -53,12 +53,12 @@ fn core_without_database() -> SbCampaignCore {
     SbCampaignCore::new(pool.clone(), pool)
 }
 
-fn pseudo_xuid(account: u32) -> u64 {
+pub(super) fn pseudo_xuid(account: u32) -> u64 {
     (0x5342_4C01u64 << 32) | u64::from(account)
 }
 
 /// Open an in-memory connection to the gateway (as if after TLS).
-fn connect(gw: &Arc<Gateway<SbCampaignCore>>) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+pub(super) fn connect(gw: &Arc<Gateway<SbCampaignCore>>) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (client, server) = tokio::io::duplex(8192);
     let admission = gw.admit("192.0.2.10".parse::<IpAddr>().unwrap()).expect("admitted");
     let g = gw.clone();
@@ -68,7 +68,7 @@ fn connect(gw: &Arc<Gateway<SbCampaignCore>>) -> (DuplexStream, tokio::task::Joi
 
 /// One transaction like the game does it: new connection, prelude, handshake
 /// (reporting `reported_xuid`), one command, answer.
-async fn transact(
+pub(super) async fn transact(
     gw: &Arc<Gateway<SbCampaignCore>>,
     ticket: &[u8],
     reported_xuid: u64,
@@ -188,7 +188,7 @@ async fn identity_connection_rate_is_limited() {
 
 // ---- With the database -----------------------------------------------------
 
-async fn player_of(pool: &PgPool, account: u32) -> Option<Uuid> {
+pub(super) async fn player_of(pool: &PgPool, account: u32) -> Option<Uuid> {
     sqlx::query_scalar("SELECT player_id FROM core.identity WHERE provider_id = 'steelbound' AND external_id = $1")
         .bind(account.to_string())
         .fetch_optional(pool)
@@ -196,7 +196,7 @@ async fn player_of(pool: &PgPool, account: u32) -> Option<Uuid> {
         .unwrap()
 }
 
-async fn audit_outcomes(pool: &PgPool, player: Uuid) -> Vec<(String, String)> {
+pub(super) async fn audit_outcomes(pool: &PgPool, player: Uuid) -> Vec<(String, String)> {
     sqlx::query_as(
         "SELECT method, outcome FROM audit_log
          WHERE player_id = $1 AND source = 'gateway-steelbound' AND action = 'game_write' ORDER BY audit_id",
@@ -207,7 +207,7 @@ async fn audit_outcomes(pool: &PgPool, player: Uuid) -> Vec<(String, String)> {
     .unwrap()
 }
 
-fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(super) fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
     v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 

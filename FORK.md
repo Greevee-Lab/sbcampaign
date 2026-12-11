@@ -66,6 +66,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Season reset that keeps the core: `campaign_reset()` empties every campaign table, refills the shop, starts round 1 / turn 1 and checks that the core did not change; maintenance units with backup first; restore keeps the core unless asked; test-first deploy (`releases/test`, `deploy.sh --test`) | `sql/fork/season_reset.sql`, `deploy/server/maint.sh`, `deploy/server/restore.sh`, `deploy/server/activate.sh`, `deploy/deploy.sh`, `deploy/units/steelcore-maint.service`, `deploy/units/steelcore-test-*.service`, `src/campaign_core/reset_tests.rs`, `tools/test_activate.sh` | no |
 | Fix: rank awards could not be claimed. `AwardAvailable` took the best place with `Option::min` over the four categories, which is `None` as soon as one category has no place (`None` orders before `Some`), so the game got an empty list ("No top-rank player awards can be received.") unless a pilot was placed in all four categories; now the best set place counts, like the original C server. `AwardRanks` reports the kill-points place as category 3 (kill points, as ranked by `give_turn_award`) instead of 2 (kill count) and answers an empty list instead of a database error when the award is gone; `AwardClaim` hands out nothing (status 1) without an open award or for a VT the award does not offer (the game claims with an empty list or exactly the offered VT) | `src/command.rs` (`best_award_rank`, `award_vt`, `award_available`, `award_ranks`, `award_claim`), `src/command/tx.rs` (log text), `src/campaign_core/award_tests.rs` | **yes** (the first two are upstream bugs of the Rust port) |
 | Trades in the chat room: the token is bound to the identity that asked for it and to the named partner pilot, expires, is used once per command and is never 0; exactly the issuer and the partner meet; VTs move only if both report the same swap and the giver owns every VT, both sides in one transaction (upstream paired the commands with a barrier only) | `src/command.rs`, `src/campaign_core/trade_tests.rs` | yes, after review (see "Trades") |
+| W824 (K04) extension channel: prelude flag bit 0 opens a separate connection with `SBXF` frames (`bot_plan_req/resp`, `bot_result`, `side_counts`) instead of the original protocol; version byte, payload limit 256 B checked on the header, strict fixed layouts, unknown types refused, rate limit per identity and frames per connection, audit row per write, switch `limits.ext_channel`; core trait `ExtCore` (side counts from the write audit; bot plan and bot result are stubs until W823/K16 and K17) | `src/gateway_steelbound/ext.rs`, `ext_session.rs`, `ext_tests.rs`, `prelude.rs`, `limits.rs`, `mod.rs`, `session.rs` (`current_period` visible), `src/core_api/ext.rs`, `src/core_api/mod.rs`, `src/campaign_core/ext.rs`, `ext_tests.rs`, `gateway_tests.rs` (helpers `pub(super)`), `src/campaign_core/mod.rs`, `deploy/README.md` | no |
 
 ## Players, identities and the core boundary
 
@@ -296,6 +297,68 @@ and with a database: pilot register/load/save and faction through the
 gateway with a foreign `qwUserID`, audit rows, results ledger, annulment and
 the suspended identity being refused. `tools/gateway_client.py` runs the same
 cases against a running server (CI does this against the release binary).
+
+## Extension channel (W824, K04)
+
+The Steelbound host needs three things the original protocol has no command
+for. They travel on **their own connection** through the same gateway (TLS
+with pin, ticket, identity known), never mixed into the original protocol:
+
+- **Prelude** as usual, but flags = `0x01`. A server without the channel (or
+  with `limits.ext_channel = false`) answers `3` unsupported; the client then
+  knows it talks to an older server and uses its fallback. Other flag bits
+  are still refused.
+- **Frames** (both directions, big-endian): `"SBXF"`, version `1`, `u8`
+  type, `u32` request id (echoed), `u16` payload length (at most 256), payload.
+  The header is checked before any payload byte is read; nothing is allocated
+  from a length above the limit. Every payload has a fixed layout, is parsed
+  completely (counts bounded, trailing bytes refused) and has exactly one
+  encoding. `SBXF` read as an original frame is a length of `0x4253`
+  (> `0x1400`) and no command, so both the server's codec and the game's
+  frame check refuse it; an original frame fails the magic.
+
+| Type | Direction | Payload |
+|---|---|---|
+| `0x01` bot_plan_req | C→S | `u16 turn, u8 map, u8 0`, 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u8 bot_slots, u8 n_humans, n x (u32 account, u16 vt_type)`; side 0 = host's side |
+| `0x81` bot_plan_resp | S→C | `u64 plan_id (≠ 0), u16 table_version`, 2 x side: `u16 power 0..300, u8 n, n x u16 vt_type` (n = bot_slots) |
+| `0x02` bot_result | C→S | `u64 plan_id, u8 flags (bit 0 fallback ⇔ plan_id 0), u8 winner (0 draw, 1 side 0, 2 side 1), u16 turn, u8 map, u8 faction side 0, u8 faction side 1, u8 n ≤ 9`, n x `u8 side, u16 vt_type, u16 kills ≤ 200, u16 losses ≤ 200, u8 bases ≤ 16` |
+| `0x82` bot_result_ack | S→C | `u8` 0 recorded, 1 not counted |
+| `0x03` side_counts_req | C→S | empty |
+| `0x83` side_counts_resp | S→C | `u16 season (0 = unknown), u16 round, u16 turn`, HSD/PRF/RB x `u16 last 15 min, u16 today (UTC), u16 this turn` |
+| `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused |
+
+Rules per lobby: 1..3 factions, different per side, humans + bots ≤ 5 per
+side, bots ≤ 9, at least one human, accounts unique and not 0, VT types
+below 32. The gateway also refuses (error 5, audit `implausible`) a plan or
+result whose side 0 is not the host's faction (JAR may fight for either
+side), a plan whose side 0 does not list the host's account, a turn outside
+the current turn and `turn_grace`, or a map above `max_map`. Malformed
+payloads, unknown or server-only types end the connection after the error
+frame. Limits: `identity_ext_rate`/`identity_ext_burst` (0.2/s, 12) per
+identity, `max_ext_frames_per_connection` (16), the connection lifetime as
+for the original protocol. Audit rows `ExtBotPlan`/`ExtBotResult` with the
+usual outcomes; side counts are read only.
+
+Core boundary: trait `ExtCore` (`src/core_api/ext.rs`), implemented in
+`src/campaign_core/ext.rs`:
+
+- `side_counts()`: distinct pilots with an accepted game write (audit rows)
+  in the window, by their current faction. Counts only.
+- `bot_plan(host, request) -> Option<BotPlan>`: **stub** until the plan
+  module of W823 (K16) is wired in; answers the host's fallback (strength
+  100, Gen-1 VT of the side: HSD Vitzh 0, PRF Decider 7, RB Colt 27, table
+  version 0) and stores nothing. The gateway checks that a plan matches the
+  request before sending it.
+- `bot_result(host, report) -> BotResultOutcome`: **stub** until K17; logs
+  and answers "not counted".
+
+Tests: frame layout, header checks (refused before the payload is read),
+payload rules and truncation, distinction from the original protocol, a
+200 000-case fuzz of every decoder (whatever parses re-encodes to the same
+bytes) and a stream fuzz of `read_frame`; through the gateway: older server
+/ switched off / unknown flag → `3`, refused ticket, storage unreachable;
+with a database: plan, refusals, result, side counts, malformed and
+server-only frames, rate limits, audit rows.
 
 ## Shop catalog
 

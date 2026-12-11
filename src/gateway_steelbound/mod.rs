@@ -19,9 +19,15 @@
 //! results, an audit row per write command and a ledger of reported results
 //! so they can be annulled per identity (`deploy/server/annul.sh`).
 //!
+//! W824: a prelude with flag bit 0 opens the [`ext`]ension channel instead
+//! of the original protocol (bot plan, bot result, side counts for the
+//! Steelbound host), on its own connection.
+//!
 //! Like every gateway it reaches the campaign only through the core boundary
-//! ([`CampaignCore`], [`GatewayCore`]); it contains no database code.
+//! ([`CampaignCore`], [`GatewayCore`], [`ExtCore`]); it contains no database code.
 
+pub mod ext;
+mod ext_session;
 pub mod limits;
 pub mod prelude;
 mod session;
@@ -33,7 +39,7 @@ pub(crate) mod test_support;
 mod tests;
 
 use crate::{
-    core_api::{CampaignCore, gateway::GatewayCore, transport::BoxedTransport},
+    core_api::{CampaignCore, ext::ExtCore, gateway::GatewayCore, transport::BoxedTransport},
     ticket::{self, Ticket, TicketConfig},
 };
 use limits::{KeyedLimiter, Limits, SourceKey, SourceSlot, SourceSlots};
@@ -146,6 +152,7 @@ pub struct Gateway<C> {
     identity_connects: KeyedLimiter<u32>,
     pub(crate) identity_commands: KeyedLimiter<u32>,
     pub(crate) identity_results: KeyedLimiter<u32>,
+    pub(crate) identity_ext: KeyedLimiter<u32>,
     source_slots: Arc<SourceSlots>,
     connections: Arc<Semaphore>,
     session_ids: AtomicU32,
@@ -168,6 +175,7 @@ impl<C> Gateway<C> {
             identity_connects: KeyedLimiter::new(l.identity_connect_rate, l.identity_connect_burst),
             identity_commands: KeyedLimiter::new(l.identity_command_rate, l.identity_command_burst),
             identity_results: KeyedLimiter::new(l.identity_result_rate, l.identity_result_burst),
+            identity_ext: KeyedLimiter::new(l.identity_ext_rate, l.identity_ext_burst),
             source_slots: Arc::new(SourceSlots::default()),
             connections: Arc::new(Semaphore::new(l.max_connections)),
             session_ids: AtomicU32::new(0),
@@ -214,13 +222,14 @@ impl<C> Gateway<C> {
     }
 }
 
-impl<C: CampaignCore + GatewayCore> Gateway<C> {
+impl<C: CampaignCore + GatewayCore + ExtCore> Gateway<C> {
     /// Serve one connection after TLS: prelude, ticket, limits, then the
-    /// original protocol for the ticket's identity.
+    /// original protocol (or, W824, the extension channel) for the ticket's
+    /// identity.
     pub async fn serve(&self, mut stream: BoxedTransport, admission: Admission) {
         let session_id = self.session_ids.fetch_add(1, Ordering::Relaxed);
         let source = admission.source;
-        let ticket = match tokio::time::timeout(self.limits.prelude_timeout, prelude::read(&mut stream)).await {
+        let (ticket, ext) = match tokio::time::timeout(self.limits.prelude_timeout, prelude::read(&mut stream)).await {
             Err(_) | Ok(Err(prelude::PreludeError::Io)) => return,
             Ok(Err(prelude::PreludeError::Unsupported)) => {
                 self.finish(&mut stream, Status::Unsupported).await;
@@ -231,8 +240,12 @@ impl<C: CampaignCore + GatewayCore> Gateway<C> {
                 self.finish(&mut stream, Status::Refused).await;
                 return;
             }
-            Ok(Ok(bytes)) => match self.check_ticket(&bytes) {
-                Ok(t) => t,
+            Ok(Ok(p)) if p.is_ext() && !self.limits.ext_channel => {
+                self.finish(&mut stream, Status::Unsupported).await;
+                return;
+            }
+            Ok(Ok(p)) => match self.check_ticket(&p.ticket) {
+                Ok(t) => (t, p.is_ext()),
                 Err(e) => {
                     self.refused(source, session_id, e.code());
                     self.finish(&mut stream, Status::Refused).await;
@@ -251,7 +264,12 @@ impl<C: CampaignCore + GatewayCore> Gateway<C> {
         }
         self.counters.accepted.fetch_add(1, Ordering::Relaxed);
         let lifetime = self.limits.connection_lifetime;
-        if tokio::time::timeout(lifetime, session::run(self, stream, session_id, &ticket)).await.is_err() {
+        let served = if ext {
+            tokio::time::timeout(lifetime, ext_session::run(self, stream, session_id, &ticket)).await
+        } else {
+            tokio::time::timeout(lifetime, session::run(self, stream, session_id, &ticket)).await
+        };
+        if served.is_err() {
             let _ = systemd_log!(6, "gateway {:08x} account {}: connection lifetime exceeded", session_id, ticket.account);
         }
         drop(admission);
@@ -264,7 +282,7 @@ impl<C: CampaignCore + GatewayCore> Gateway<C> {
 }
 
 /// Accept TLS connections until `cancel` fires.
-pub async fn serve<C: CampaignCore + GatewayCore>(
+pub async fn serve<C: CampaignCore + GatewayCore + ExtCore>(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
     gateway: Arc<Gateway<C>>,
@@ -308,7 +326,7 @@ pub async fn serve<C: CampaignCore + GatewayCore>(
 }
 
 /// Start the gateway if `[gateway_steelbound]` is configured. Called from `main`.
-pub async fn start<C: CampaignCore + GatewayCore>(
+pub async fn start<C: CampaignCore + GatewayCore + ExtCore>(
     root: &Table,
     core: Arc<C>,
     cancel: CancellationToken,
