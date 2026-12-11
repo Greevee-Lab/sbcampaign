@@ -21,6 +21,9 @@ pub mod identity;
 pub mod profile;
 pub mod public;
 pub mod rating;
+pub mod scoring;
+pub mod awards;
+pub mod carryover;
 pub mod supply;
 pub mod takt;
 pub mod turn;
@@ -61,6 +64,8 @@ mod integration_tests;
 mod supply_tests;
 #[cfg(test)]
 mod hangar_tests;
+#[cfg(test)]
+mod w832_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},

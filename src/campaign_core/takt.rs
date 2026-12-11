@@ -23,11 +23,12 @@
 //!
 //! | step | hook | who builds it |
 //! |---|---|---|
-//! | `turn_awards` | [`TaktHooks::turn_awards`] | upstream `give_turn_award`; K11 (#206) |
+//! | `turn_awards` | [`TaktHooks::turn_awards`] | K11 (#206, W832): [`super::awards::turn_awards`] |
 //! | `supply` | [`super::supply::turn_change`] | K08/K09: claims of the turn, convoys of the next |
-//! | `carryover` (round end) | [`TaktHooks::carryover`] | K12 |
+//! | `carryover_auto` (end of turn 1) | [`super::carryover::auto_decide`] | K12 (W832): automatic choice |
+//! | `carryover` (round end) | [`TaktHooks::carryover`] | K12 (W832): [`super::carryover::round_end`] |
 //! | `hall_of_fame` (round end) | [`TaktHooks::hall_of_fame`] | K11/K12, web |
-//! | `round_awards` (round end) | [`TaktHooks::round_awards`] | upstream `give_round_award`; K11 |
+//! | `round_awards` (round end) | [`TaktHooks::round_awards`] | none under the rules (round prizes are the carry-over, W832) |
 //! | `meta_map` (round end) | [`TaktHooks::meta_map`] | W822 (K20) |
 
 use super::economy;
@@ -103,6 +104,8 @@ pub enum Step {
     Underdog,
     /// Claims of the ending turn, convoy schedule of the next turn (K08/K09).
     Supply,
+    /// End of turn 1: automatic carry-over choice for the pilots who did not choose (K12).
+    CarryoverAuto,
     /// Round end, hook: carry-over into the next round (K12).
     Carryover,
     /// Round end, hook: hall of fame (K11/K12).
@@ -126,6 +129,7 @@ impl Step {
             Step::TurnAwards => "turn_awards",
             Step::Underdog => "underdog",
             Step::Supply => "supply",
+            Step::CarryoverAuto => "carryover_auto",
             Step::Carryover => "carryover",
             Step::HallOfFame => "hall_of_fame",
             Step::RoundAwards => "round_awards",
@@ -146,6 +150,9 @@ pub fn next_turn(round: i16, turn: i16) -> (i16, i16) {
 /// at a round end carry-over, hall of fame, meta map -> new turn).
 pub fn steps(turn: i16) -> Vec<Step> {
     let mut v = vec![Step::Restock, Step::TurnAwards, Step::Underdog, Step::Supply];
+    if turn == 1 {
+        v.push(Step::CarryoverAuto);
+    }
     let round_end = turn >= TURNS_PER_ROUND;
     if round_end {
         v.extend([Step::Carryover, Step::HallOfFame, Step::RoundAwards, Step::MetaMap, Step::RoundClose]);
@@ -186,23 +193,28 @@ pub trait TaktHooks: Sync {
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
-/// The hooks of the running server today: upstream turn and round awards; the
-/// other hooks do nothing until their packages are built.
+/// The hooks of the running server (the change job runs only under the
+/// campaign rules): turn awards from scored battles (K11) and the carry-over
+/// with the round prizes (K12, W832); hall of fame and meta map are not built
+/// yet.
 pub struct ServerHooks;
 
 impl TaktHooks for ServerHooks {
     async fn turn_awards(&self, c: &mut PgConnection, round: i16, turn: i16) -> Result<(), sqlx::Error> {
-        sqlx::query("CALL give_turn_award($1, $2)").bind(round).bind(turn).execute(c).await?;
+        super::awards::turn_awards(c, round, turn).await?;
         Ok(())
     }
-    async fn carryover(&self, _c: &mut PgConnection, _round: i16) -> Result<(), sqlx::Error> {
+    async fn carryover(&self, c: &mut PgConnection, round: i16) -> Result<(), sqlx::Error> {
+        super::carryover::round_end(c, crate::get_config(), round).await?;
         Ok(())
     }
     async fn hall_of_fame(&self, _c: &mut PgConnection, _round: i16) -> Result<(), sqlx::Error> {
         Ok(())
     }
-    async fn round_awards(&self, c: &mut PgConnection, round: i16) -> Result<(), sqlx::Error> {
-        sqlx::query("CALL give_round_award($1)").bind(round).execute(c).await?;
+    async fn round_awards(&self, _c: &mut PgConnection, _round: i16) -> Result<(), sqlx::Error> {
+        // W832: under the rules the round prizes go straight into the hangar
+        // with the carry-over (K12); the upstream round awards (AwardClaim of
+        // turn 0, `give_round_award`) would hand out a second prize.
         Ok(())
     }
     async fn meta_map(&self, _c: &mut PgConnection, _season_id: i32, _round: i16, _season_round: i16) -> Result<(), sqlx::Error> {
@@ -366,6 +378,9 @@ pub async fn run_change<H: TaktHooks>(
             }
             Step::Supply => {
                 super::supply::turn_change(&mut tx, (p.round, p.turn), (nr, nt), p.period, turn_minutes).await?;
+            }
+            Step::CarryoverAuto => {
+                super::carryover::auto_decide(&mut tx, p.round, p.period).await?;
             }
             Step::Carryover => hooks.carryover(&mut tx, p.round).await?,
             Step::HallOfFame => hooks.hall_of_fame(&mut tx, p.round).await?,

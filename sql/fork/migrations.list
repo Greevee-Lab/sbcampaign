@@ -36,3 +36,4 @@ once        fork/k16_battle_plan.sql
 once        fork/w829_battle_elo.sql
 once        fork/k08_supply.sql
 once        fork/k10_hangar.sql
+once        fork/w832_awards.sql

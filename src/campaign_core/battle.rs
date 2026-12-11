@@ -26,7 +26,7 @@
 //! The scored battles are the views `battle_scored` and `battle_scored_pilot`
 //! (W822 meta map, W823 Elo).
 
-use super::{checks::{self, ServerChecks}, public::MATCH_WINDOW_SECS};
+use super::{checks::{self, ServerChecks}, economy, public::MATCH_WINDOW_SECS};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -533,6 +533,23 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         _ => {}
     }
 
+    // W832 (K13): ranking points of a scored battle with the farm brake
+    // (reports that waited for the settlement, scoring::deferred), and the
+    // JAR underdog bonus. `farm_n`: battle number per reporting pilot.
+    let mut farm_n: Vec<(Uuid, u32)> = Vec::new();
+    if d.outcome == Outcome::Scored {
+        for (i, u) in users.iter().enumerate() {
+            if !u.applied {
+                let n = super::scoring::apply_user_points(&mut tx, u.result_id, u.player_id, &u.faction, (round, turn, map), &u.points, now).await?;
+                farm_n.push((u.player_id, n));
+            }
+            if c.rules.enabled {
+                let won = !d.draw && d.sides[i].is_some() && d.sides[i] == d.winner;
+                super::scoring::credit_jar_bonus(&mut tx, u.result_id, u.player_id, &u.faction, (round, turn), d.sides[i], won).await?;
+            }
+        }
+    }
+
     // War points: only scored battles, only reporters whose result agrees.
     for m in &missions {
         if m.applied {
@@ -549,12 +566,22 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         let points = m.points.first().copied().unwrap_or(0);
         match (agrees, side) {
             (true, Some(side)) => {
+                // W832 (K13): farm brake under the campaign rules, with the
+                // battle number of the reporter's own result.
+                let n = if c.rules.enabled {
+                    match farm_n.iter().find(|(p, _)| *p == m.player_id) {
+                        Some(&(_, n)) => Some(n),
+                        None => match reporter {
+                            Some(i) => economy::farm_battle_number(&mut tx, users[i].result_id).await?,
+                            None => None,
+                        },
+                    }
+                } else {
+                    None
+                };
+                let points = n.map_or(points, |n| super::scoring::braked_war_points(points, n));
                 add_war_points(&mut tx, round, turn, map, side, points).await?;
-                sqlx::query("UPDATE gateway_result SET applied_at = $2 WHERE result_id = $1")
-                    .bind(m.result_id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
+                super::scoring::mark_war_points(&mut tx, m.result_id, points, n, now).await?;
             }
             (true, None) => {
                 audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} jar_side_unknown")).await?

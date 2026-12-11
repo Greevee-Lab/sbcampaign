@@ -161,6 +161,9 @@ async fn command<C: CampaignCore + GatewayCore>(
     }
 
     let paired = crate::campaign_core::checks::config().paired_results;
+    // W832 K13: under the campaign rules the ranking points wait for the
+    // settlement of their battle too (farm brake, campaign_core::scoring).
+    let ranked_later = crate::campaign_core::scoring::deferred(crate::campaign_core::checks::config());
     // What the ledger needs, taken before the command is moved.
     let record = match &rx {
         RxCommand::AddUserPoint { round, turn, map, points } => Some(ResultRecord {
@@ -172,7 +175,7 @@ async fn command<C: CampaignCore + GatewayCore>(
             map: *map,
             faction: client.faction,
             points: points.to_vec(),
-            applied: true,
+            applied: !ranked_later,
         }),
         RxCommand::AddMissionPoint { round, turn, map, points, faction } => Some(ResultRecord {
             identity_id: identity.identity_id,
@@ -213,6 +216,11 @@ async fn command<C: CampaignCore + GatewayCore>(
     // W820 K01: war points are applied when their battle is settled.
     let result = match rx {
         RxCommand::AddMissionPoint { .. } if paired => Ok(TxCommand::AddMissionPoint { status: 0 }),
+        // W832: the leaderboard row is written by the settlement (upstream refusal
+        // of a pilot without a side stays: dispatch answers it).
+        RxCommand::AddUserPoint { .. } if ranked_later && !matches!(client.faction, Faction::None) => {
+            Ok(TxCommand::AddUserPoint { status: 0 })
+        }
         rx => dispatch(core, client, rx).await,
     };
     match &result {

@@ -76,12 +76,15 @@ BEGIN
             stat10 = greatest(l.stat10 - s.s10, 0)
         FROM (
             SELECT g.player_id, g.faction, g.round, g.turn, g."map",
-                   sum(g.points[1]) AS s1, sum(g.points[2]) AS s2, sum(g.points[3]) AS s3,
-                   sum(g.points[4]) AS s4, sum(g.points[5]) AS s5, sum(g.points[6]) AS s6,
-                   sum(g.points[7]) AS s7, sum(g.points[8]) AS s8, sum(g.points[9]) AS s9,
-                   sum(g.points[10]) AS s10
-            FROM public.gateway_result g
-            WHERE g.result_id = ANY (v_ids) AND g.kind = 'user_points'
+                   sum(x.p[1]) AS s1, sum(x.p[2]) AS s2, sum(x.p[3]) AS s3,
+                   sum(x.p[4]) AS s4, sum(x.p[5]) AS s5, sum(x.p[6]) AS s6,
+                   sum(x.p[7]) AS s7, sum(x.p[8]) AS s8, sum(x.p[9]) AS s9,
+                   sum(x.p[10]) AS s10
+            -- W832: what reached the leaderboard (farm brake: applied_points;
+            -- with steelbound_rules a result waits for its scored battle,
+            -- applied_at NULL = never on the leaderboard).
+            FROM public.gateway_result g CROSS JOIN LATERAL (SELECT coalesce(g.applied_points, g.points)) AS x(p)
+            WHERE g.result_id = ANY (v_ids) AND g.kind = 'user_points' AND g.applied_at IS NOT NULL
             GROUP BY g.player_id, g.faction, g.round, g.turn, g."map"
         ) s
         WHERE l.xuid = s.player_id AND l.faction = s.faction AND l.round = s.round
@@ -94,10 +97,11 @@ BEGIN
             rb  = greatest(w.rb  - s.rb,  0)
         FROM (
             SELECT g.round, (g."map" + (g.turn - 1) * 3)::smallint AS map_id,
-                   coalesce(sum(g.points[1]) FILTER (WHERE g.faction = 'hsd'), 0) AS hsd,
-                   coalesce(sum(g.points[1]) FILTER (WHERE g.faction = 'prf'), 0) AS prf,
-                   coalesce(sum(g.points[1]) FILTER (WHERE g.faction = 'rb'), 0)  AS rb
-            FROM public.gateway_result g
+                   coalesce(sum(x.p[1]) FILTER (WHERE g.faction = 'hsd'), 0) AS hsd,
+                   coalesce(sum(x.p[1]) FILTER (WHERE g.faction = 'prf'), 0) AS prf,
+                   coalesce(sum(x.p[1]) FILTER (WHERE g.faction = 'rb'), 0)  AS rb
+            -- W832: war points after the farm brake (applied_points).
+            FROM public.gateway_result g CROSS JOIN LATERAL (SELECT coalesce(g.applied_points, g.points)) AS x(p)
             -- W820: war points waiting for their battle (applied_at NULL)
             -- never reached the war tide.
             WHERE g.result_id = ANY (v_ids) AND g.kind = 'mission_points' AND g.applied_at IS NOT NULL

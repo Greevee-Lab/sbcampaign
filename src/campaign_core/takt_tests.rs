@@ -93,7 +93,8 @@ fn short_test_turns_still_work() {
 #[test]
 fn steps_of_a_change() {
     let names = |turn| steps(turn).into_iter().map(Step::name).collect::<Vec<_>>();
-    assert_eq!(names(1), ["restock", "turn_awards", "underdog", "supply", "next_turn"]);
+    // End of turn 1: the automatic carry-over choice (K12, W832).
+    assert_eq!(names(1), ["restock", "turn_awards", "underdog", "supply", "carryover_auto", "next_turn"]);
     // Turns 3 and 5 start with a new choice of side (upstream).
     assert_eq!(names(2), ["restock", "turn_awards", "underdog", "supply", "faction_reset", "next_turn"]);
     assert_eq!(names(4), ["restock", "turn_awards", "underdog", "supply", "faction_reset", "next_turn"]);
@@ -228,7 +229,7 @@ async fn db_turn_change_on_monday_and_only_once() {
         ChangeOutcome::Changed {
             from: (9101, 1),
             to: (9101, 2),
-            ran: vec!["restock", "turn_awards", "underdog", "supply", "next_turn"]
+            ran: vec!["restock", "turn_awards", "underdog", "supply", "carryover_auto", "next_turn"]
         }
     );
     assert_eq!(period_of(c, 9101, 2).await, Some(utc(2027, 1, 25, 6, 0)));
