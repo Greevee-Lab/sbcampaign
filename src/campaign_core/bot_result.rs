@@ -17,11 +17,12 @@
 //!    write an audit row (`bot_result_refused`). Taken results wait as
 //!    `pending`.
 //! 2. **Settlement** (`battle.rs`, when the battle of the host's own report
-//!    is settled, W820 pairing). A pending result belongs to the battle that
-//!    has the host's report in the same round, turn and map, within the
-//!    battle window ([`match_window`]); W862: `bot_min_battle_secs` is at
-//!    least that window, so a host has at most one result in it, and two
-//!    are rejected as ambiguous ([`pending_for`]). Cross-check with the humans' reports
+//!    is settled, W820 pairing). W862: a pending result belongs to the
+//!    battle of its plan ([`pending_for`]): the host's own report of a
+//!    planned battle opens or joins the battle of that plan, other reports
+//!    join it only while they fit the plan's humans per side
+//!    ([`super::battle::assign`], [`fits_plan`]), so a second lobby on the
+//!    same map at the same time stays a battle of its own. Cross-check with the humans' reports
 //!    ([`settle_decision`]): the host's own result agrees with the bots'
 //!    winner, every human fought for one of the two plan sides, no side has
 //!    more reporting humans than the plan; and when every human of the plan
@@ -144,12 +145,11 @@ impl BotRules {
         int("bot_loss_war_points", 0, &mut loss)
             .map_err(|_| "campaign.bot_loss_war_points was removed (W849): a side that does not win gets 0 war points".to_owned())?;
         int("bot_min_battle_secs", RESULT_WINDOW_SECS - 60, &mut r.min_battle_secs)?;
-        // W862: two results of one host are more than the minimum time apart
-        // (the next plan supersedes an open one, so it comes after the
-        // result, and its result at least the minimum time after it). At
-        // least the assignment window: then no battle window holds two
-        // results of the same host, and [`pending_for`] cannot take one of
-        // an earlier battle.
+        // W862: at least the battle window: a mission is longer than the
+        // window that groups the reports of one battle, so the battle of a
+        // plan is settled before the host's next plan can have a result
+        // (the result is bound by the plan, `pending_for`; this keeps the
+        // windows of one host's battles apart as well).
         if r.min_battle_secs < MATCH_SPAN_SECS {
             return Err(format!(
                 "campaign.bot_min_battle_secs must be at least {MATCH_SPAN_SECS} (the window that assigns a bot result to its battle)"
@@ -307,6 +307,71 @@ pub async fn load_plan(c: &mut PgConnection, wire_id: u64, host: Uuid) -> Result
         let plan: Value = serde_json::from_str(&plan).ok()?;
         plan_facts(plan_id, host, created_at, round, map, &input, &plan).map(|f| PlanFacts { superseded, ..f })
     }))
+}
+
+fn facts_of_row(row: (Uuid, Uuid, DateTime<Utc>, i16, Option<i16>, String, String, bool)) -> Option<PlanFacts> {
+    let (plan_id, host, created_at, round, map, input, plan, superseded) = row;
+    let input: Value = serde_json::from_str(&input).ok()?;
+    let plan: Value = serde_json::from_str(&plan).ok()?;
+    plan_facts(plan_id, host, created_at, round, map, &input, &plan).map(|f| PlanFacts { superseded, ..f })
+}
+
+const PLAN_COLS: &str =
+    "p.plan_id, p.host_player_id, p.created_at, p.round, p.\"map\", p.input::text, p.plan::text, p.superseded_at IS NOT NULL";
+
+/// W862: a stored plan by its id (the plan of a battle, [`super::battle::assign`]).
+pub async fn plan_by_id(c: &mut PgConnection, plan_id: Uuid) -> Result<Option<PlanFacts>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, DateTime<Utc>, i16, Option<i16>, String, String, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {PLAN_COLS} FROM battle_plan p WHERE p.plan_id = $1")))
+            .bind(plan_id)
+            .fetch_optional(&mut *c)
+            .await?;
+    Ok(row.and_then(facts_of_row))
+}
+
+/// W862: the open plan of `host` for (round, turn, map) at `at`, the battle
+/// his own report belongs to: linked to the wire (a plan of the extension
+/// channel), not superseded, made at most [`RESULT_WINDOW_SECS`] before,
+/// without a finished result and without a settled battle. The newest.
+pub async fn open_plan_of_host(c: &mut PgConnection, host: Uuid, round: i16, turn: i16, map: i16, at: DateTime<Utc>) -> Result<Option<PlanFacts>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, DateTime<Utc>, i16, Option<i16>, String, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PLAN_COLS} FROM battle_plan p
+         WHERE p.host_player_id = $1 AND p.round = $2 AND p.turn = $3 AND p.\"map\" = $4 AND p.wire_id IS NOT NULL
+           AND p.superseded_at IS NULL AND p.created_at <= $5 AND $5 - p.created_at <= make_interval(secs => $6)
+           AND NOT EXISTS (SELECT 1 FROM bot_result r WHERE r.plan_id = p.plan_id AND r.status <> 'pending')
+           AND NOT EXISTS (SELECT 1 FROM battle b WHERE b.plan_id = p.plan_id AND b.settled_at IS NOT NULL)
+         ORDER BY p.created_at DESC LIMIT 1"
+    )))
+    .bind(host)
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(at)
+    .bind(RESULT_WINDOW_SECS as f64)
+    .fetch_optional(&mut *c)
+    .await?;
+    Ok(row.and_then(facts_of_row))
+}
+
+/// W862: the reporters of a battle (distinct players with their faction)
+/// fit the plan's humans: per plan side at most its humans, JAR pilots in
+/// the places left over, nobody of a third faction.
+pub fn fits_plan(plan: &PlanFacts, members: &[(Uuid, String)]) -> bool {
+    let mut seen: Vec<Uuid> = Vec::new();
+    let mut count = [0usize; 2];
+    let mut jar = 0usize;
+    for (player, faction) in members {
+        if seen.contains(player) {
+            continue;
+        }
+        seen.push(*player);
+        match plan.sides.iter().position(|s| *s == faction.as_str()) {
+            Some(i) => count[i] += 1,
+            None if faction == "jar" => jar += 1,
+            None => return false,
+        }
+    }
+    count[0] <= plan.humans[0] && count[1] <= plan.humans[1] && jar <= plan.humans[0] - count[0] + plan.humans[1] - count[1]
 }
 
 /// Stage 1: take a report of `host` at `now`. `Ok(Ok(result_id))`: stored as
@@ -537,59 +602,27 @@ pub async fn bot_only_count(c: &mut PgConnection, host: Uuid, round: i16, turn: 
     .await
 }
 
-/// The pending result of a host of this battle (locked), if any.
+/// The pending result of the battle's plan (locked), if any.
 ///
-/// W862: the battle's own map only (the former "map 0 or unknown matches
-/// every map" is gone: a plan names a map of the turn since W837/W862, and
-/// with `[public] map_base = 0` map 0 is a real map). One result per host:
-/// with `bot_min_battle_secs` at least the window ([`MATCH_SPAN_SECS`]) an
-/// honest host cannot have two results in it; two (a reopened older plan,
-/// whose minimum time counts from its creation) are ambiguous and are both
-/// rejected (`ambiguous`) instead of taking the oldest, which could be the
-/// result of another battle. Of several hosts the earliest result counts,
-/// as before.
-#[allow(clippy::too_many_arguments)]
-pub async fn pending_for(
-    c: &mut PgConnection,
-    round: i16,
-    turn: i16,
-    map: i16,
-    opened_at: DateTime<Utc>,
-    hosts: &[Uuid],
-    battle_id: i64,
-    now: DateTime<Utc>,
-) -> Result<Option<PendingBots>, sqlx::Error> {
-    let (from, to) = match_window(opened_at);
-    let rows: Vec<(i64, Uuid, Uuid, i16, String, String, i16, i16)> = sqlx::query_as(
-        "SELECT result_id, plan_id, host_player_id, winner, side0::text, side1::text, humans0, humans1 FROM bot_result
-         WHERE status = 'pending' AND host_player_id = ANY($1) AND round = $2 AND turn = $3
-           AND \"map\" = $4 AND received_at BETWEEN $5 AND $6
-         ORDER BY received_at, result_id FOR UPDATE",
+/// W862: bound by the plan, not by map and time window. The battle knows
+/// the plan of its host (`battle.plan_id`, set by [`super::battle::assign`]
+/// with the host's own report); a plan takes one result, so the result is
+/// that battle's and no other's. Before, the oldest pending result of a
+/// host of the battle on the same map within the window was taken: a
+/// result could land in another battle (two lobbies on one map at the same
+/// time were one battle) and be rejected there, and a plan with map 0
+/// matched every map.
+pub async fn pending_for(c: &mut PgConnection, battle_id: i64) -> Result<Option<PendingBots>, sqlx::Error> {
+    let row: Option<(i64, Uuid, Uuid, i16, String, String, i16, i16)> = sqlx::query_as(
+        "SELECT r.result_id, r.plan_id, r.host_player_id, r.winner, r.side0::text, r.side1::text, r.humans0, r.humans1
+         FROM bot_result r JOIN battle b ON b.plan_id = r.plan_id
+         WHERE b.battle_id = $1 AND r.status = 'pending'
+           AND EXISTS (SELECT 1 FROM gateway_result g WHERE g.battle_id = b.battle_id AND g.player_id = r.host_player_id)
+         FOR UPDATE OF r",
     )
-    .bind(hosts)
-    .bind(round)
-    .bind(turn)
-    .bind(map)
-    .bind(from)
-    .bind(to)
-    .fetch_all(&mut *c)
+    .bind(battle_id)
+    .fetch_optional(&mut *c)
     .await?;
-    let mut row = None;
-    let mut ambiguous: Vec<Uuid> = Vec::new();
-    for r in &rows {
-        if ambiguous.contains(&r.2) {
-            continue;
-        }
-        if rows.iter().filter(|x| x.2 == r.2).count() > 1 {
-            ambiguous.push(r.2);
-            continue;
-        }
-        row.get_or_insert_with(|| r.clone());
-    }
-    for r in rows.iter().filter(|x| ambiguous.contains(&x.2)) {
-        let stub = PendingBots { result_id: r.0, plan_id: r.1, host: r.2, winner: r.3, sides: ["", ""], humans: [0, 0], bots: Vec::new() };
-        mark_rejected(c, &stub, battle_id, "ambiguous", now).await?;
-    }
     let Some((result_id, plan_id, host, winner, s0, s1, h0, h1)) = row else { return Ok(None) };
     let (Some(s0), Some(s1)) = (war_side(&s0), war_side(&s1)) else { return Ok(None) };
     let rows: Vec<(i16, i16, i16, i16, i16)> =

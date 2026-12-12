@@ -8,9 +8,9 @@
 //! 2. Supply points: an unknown mission pay has a small bound (never
 //!    `SP_CAP`); a later save before the settlement does not hide an earlier
 //!    one.
-//! 3. Bot results: `bot_min_battle_secs` at least the assignment window; the
-//!    battle's own map only; two results of one host in one window are
-//!    ambiguous.
+//! 3. Bot results: `bot_min_battle_secs` at least the battle window; a bot
+//!    result is bound to the battle of its plan (host + plan, not map and
+//!    time window), a second lobby on the same map stays a battle of its own.
 //! 4. The export key on every platform: `public_tests::public_key_created_on_every_platform`.
 
 use super::{
@@ -348,11 +348,14 @@ async fn status_note(c: &mut PgConnection, plan: Uuid) -> (String, Option<String
     sqlx::query_as("SELECT status, note FROM bot_result WHERE plan_id = $1").bind(plan).fetch_one(c).await.unwrap()
 }
 
-/// Two results of one host in one battle window (two plans of the same map,
-/// the older reopened): none is taken instead of the oldest. A result whose
-/// plan names map 0 no longer matches every map.
+/// Lauf 2 of the time lapse (W862): a host alone with bots and a human
+/// 1 against 1 on the same map at the same time. The humans' reports came
+/// before and after the host's; before, all were one battle and the host's
+/// valid result was rejected there (`more_humans_than_plan`,
+/// `side_not_in_plan`). Now the plan's battle has the host alone, the
+/// result counts, the humans' battle is scored on its own.
 #[tokio::test]
-async fn db_w862_bot_result_assignment_is_unique() {
+async fn db_w862_bot_lobby_and_human_battle_on_one_map() {
     let Some(pool) = test_pool().await else { return };
     let mut conn = pool.acquire().await.unwrap();
     let mut tx = conn.begin().await.unwrap();
@@ -360,25 +363,38 @@ async fn db_w862_bot_result_assignment_is_unique() {
     let cfg = rules();
     let round = own_round();
     let sides = [PlanSide::Hsd, PlanSide::Prf];
-    let host = uid();
     let t0 = takt_tests_utc();
-    let (wa, pa) = store_plan(c, host, (round, 2, 1), sides, 0, [2, 3], t0).await;
-    let (wb, pb) = store_plan(c, host, (round, 2, 1), sides, 0, [3, 4], t0).await;
-    let now = t0 + Duration::minutes(30);
-    for (w, p, at) in [(wa, &pa, now), (wb, &pb, now + Duration::seconds(10))] {
-        let r = bot_report(w, p, sides, 1, Winner::Side1);
-        assert!(bot_result::take_on(c, &identity(host), &r, at, &BotRules::default()).await.unwrap().is_ok());
-    }
-    let at = now + Duration::seconds(20);
-    report_on(c, (round, 2, 1), host, "hsd", "user_points", bot_stats(false, 0), at).await;
-    battle::settle_due_on(c, &cfg, at + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
-    assert_eq!(status_note(c, pa.plan_id).await, ("rejected".to_owned(), Some("ambiguous".to_owned())));
-    assert_eq!(status_note(c, pb.plan_id).await, ("rejected".to_owned(), Some("ambiguous".to_owned())));
-    let outcome: String = sqlx::query_scalar("SELECT outcome FROM battle WHERE round = $1 AND turn = 2").bind(round).fetch_one(&mut *c).await.unwrap();
-    assert_eq!(outcome, "unpaired", "the bots did not pair the battle");
+    let (host, h, r) = (uid(), uid(), uid());
+    let (wire, plan) = store_plan(c, host, (round, 2, 1), sides, 0, [2, 3], t0).await;
+    let now = t0 + Duration::minutes(10);
+    let key = (round, 2, 1);
+    // The humans of the other lobby: one HSD (same side as the host), one PRF.
+    report_on(c, key, h, "hsd", "user_points", bot_stats(true, 1), now - Duration::seconds(30)).await;
+    report_on(c, key, h, "hsd", "mission_points", vec![60], now - Duration::seconds(30)).await;
+    assert!(bot_result::take_on(c, &identity(host), &bot_report(wire, &plan, sides, 1, Winner::Side0), now, &BotRules::default()).await.unwrap().is_ok());
+    report_on(c, key, host, "hsd", "user_points", bot_stats(true, 1), now).await;
+    report_on(c, key, host, "hsd", "mission_points", vec![60], now).await;
+    report_on(c, key, r, "prf", "user_points", bot_stats(false, 0), now + Duration::seconds(20)).await;
+    battle::settle_due_on(c, &cfg, now + Duration::seconds(20 + takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
 
-    // A plan with map 0 (with map_base 1 not a map of the turn): its result
-    // stays out of the host's battle on map 2.
+    let battles: Vec<(i64, Option<Uuid>, String)> =
+        sqlx::query_as("SELECT battle_id, plan_id, outcome FROM battle WHERE round = $1 ORDER BY battle_id").bind(round).fetch_all(&mut *c).await.unwrap();
+    assert_eq!(battles.len(), 2, "{battles:?}");
+    let plan_battle = battles.iter().find(|b| b.1 == Some(plan.plan_id)).expect("the plan's battle");
+    let other = battles.iter().find(|b| b.1.is_none()).expect("the humans' battle");
+    assert_eq!((plan_battle.2.as_str(), other.2.as_str()), ("scored", "scored"));
+    let players = |id: i64| sqlx::query_scalar::<_, Uuid>("SELECT DISTINCT player_id FROM gateway_result WHERE battle_id = $1").bind(id);
+    assert_eq!(players(plan_battle.0).fetch_all(&mut *c).await.unwrap(), vec![host]);
+    let mut humans = players(other.0).fetch_all(&mut *c).await.unwrap();
+    humans.sort();
+    let mut want = vec![h, r];
+    want.sort();
+    assert_eq!(humans, want);
+    assert_eq!(status_note(c, plan.plan_id).await, ("counted".to_owned(), None));
+
+    // A plan with map 0 (with map_base 1 not a map of the turn): the host's
+    // report on map 2 is not its battle, the result stays out (before, a
+    // plan map 0 matched every map).
     let host2 = uid();
     let (w0, p0) = store_plan(c, host2, (round, 3, 0), sides, 0, [2, 3], t0).await;
     assert!(bot_result::take_on(c, &identity(host2), &bot_report(w0, &p0, sides, 0, Winner::Side1), now, &BotRules::default()).await.unwrap().is_ok());
@@ -388,6 +404,32 @@ async fn db_w862_bot_result_assignment_is_unique() {
     let outcome: String = sqlx::query_scalar("SELECT outcome FROM battle WHERE round = $1 AND turn = 3").bind(round).fetch_one(&mut *c).await.unwrap();
     assert_eq!(outcome, "unpaired");
     tx.rollback().await.unwrap();
+}
+
+/// A mixed lobby: the plan's humans per side join the host's battle, a
+/// third human of a full side does not (pure rule of `fits_plan`).
+#[test]
+fn w862_fits_plan() {
+    let plan = bot_result::PlanFacts {
+        plan_id: Uuid::nil(),
+        host: Uuid::from_u128(1),
+        created_at: takt_tests_utc(),
+        round: 1,
+        turn: 3,
+        map: 1,
+        sides: ["hsd", "prf"],
+        humans: [2, 1],
+        bot_vts: [vec![], vec![]],
+        strength: [None, None],
+        superseded: false,
+    };
+    let m = |v: &[(u128, &str)]| v.iter().map(|&(p, f)| (Uuid::from_u128(p), f.to_owned())).collect::<Vec<_>>();
+    assert!(bot_result::fits_plan(&plan, &m(&[(1, "hsd"), (2, "hsd"), (3, "prf")])));
+    assert!(bot_result::fits_plan(&plan, &m(&[(1, "hsd"), (1, "hsd"), (2, "jar")])), "one report each kind, a mercenary in a free place");
+    assert!(!bot_result::fits_plan(&plan, &m(&[(1, "hsd"), (2, "hsd"), (4, "hsd")])), "a third HSD");
+    assert!(!bot_result::fits_plan(&plan, &m(&[(3, "prf"), (5, "prf")])), "a second PRF");
+    assert!(!bot_result::fits_plan(&plan, &m(&[(1, "hsd"), (6, "rb")])), "a side not in the plan");
+    assert!(!bot_result::fits_plan(&plan, &m(&[(1, "hsd"), (2, "hsd"), (3, "prf"), (7, "jar")])), "no place left for a mercenary");
 }
 
 /// A fixed time far from today (the plans' creation).

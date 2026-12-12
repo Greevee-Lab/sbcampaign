@@ -211,9 +211,20 @@ pub fn won_of(points: &[i64]) -> Option<bool> {
 /// round, turn and map whose first report is at most the window older than
 /// this one and that has no report of this kind from the same player yet;
 /// otherwise a new battle. Runs in the caller's transaction.
+///
+/// W862, battles with a bot plan: the server knows of a planned lobby only
+/// its host (the other accounts are unconfirmed claims of the host, W835
+/// review H1) and the number of humans per side. So the host's own report
+/// goes into the battle of his open plan (`battle.plan_id`; a battle
+/// without a plan is taken over only while its reporters fit the plan), and
+/// any other report joins a plan's battle only while it fits the plan's
+/// humans per side ([`super::bot_result::fits_plan`]). A lobby of one host
+/// with bots therefore never shares its battle with humans of another
+/// lobby on the same map, and its bot result (bound by the plan,
+/// `bot_result::pending_for`) is never judged against a foreign battle.
 pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx::Error> {
-    let (round, turn, map, player, kind, at): (i16, i16, i16, Uuid, String, DateTime<Utc>) = sqlx::query_as(
-        "SELECT round, turn, \"map\", player_id, kind, at FROM gateway_result WHERE result_id = $1",
+    let (round, turn, map, player, kind, faction, at): (i16, i16, i16, Uuid, String, String, DateTime<Utc>) = sqlx::query_as(
+        "SELECT round, turn, \"map\", player_id, kind, faction::text, at FROM gateway_result WHERE result_id = $1",
     )
     .bind(result_id)
     .fetch_one(&mut *conn)
@@ -223,13 +234,14 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
         .bind(i32::from(round) * 1000 + i32::from(turn) * 10 + i32::from(map))
         .execute(&mut *conn)
         .await?;
-    let open: Option<i64> = sqlx::query_scalar(
-        "SELECT b.battle_id FROM battle b
+    let own_plan = super::bot_result::open_plan_of_host(conn, player, round, turn, map, at).await?;
+    let open: Vec<(i64, Option<Uuid>)> = sqlx::query_as(
+        "SELECT b.battle_id, b.plan_id FROM battle b
          WHERE b.settled_at IS NULL AND b.round = $1 AND b.turn = $2 AND b.\"map\" = $3
            AND b.opened_at <= $4 AND $4 - b.opened_at <= make_interval(secs => $5)
            AND NOT EXISTS (SELECT 1 FROM gateway_result g
                            WHERE g.battle_id = b.battle_id AND g.player_id = $6 AND g.kind = $7)
-         ORDER BY b.opened_at DESC, b.battle_id DESC LIMIT 1",
+         ORDER BY b.opened_at DESC, b.battle_id DESC",
     )
     .bind(round)
     .bind(turn)
@@ -238,18 +250,44 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
     .bind(MATCH_WINDOW_SECS as f64)
     .bind(player)
     .bind(&kind)
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    let battle_id = match open {
-        Some(id) => id,
+    let mut chosen = None;
+    for (id, battle_plan) in open {
+        let fits = match (battle_plan, &own_plan) {
+            (None, None) => true,
+            // The host's own plan battle, never another plan's.
+            (Some(p), Some(own)) => p == own.plan_id,
+            (Some(p), None) => match super::bot_result::plan_by_id(conn, p).await? {
+                Some(plan) => super::bot_result::fits_plan(&plan, &with_reporter(battle_members(conn, id).await?, player, &faction)),
+                None => false,
+            },
+            (None, Some(own)) => super::bot_result::fits_plan(own, &with_reporter(battle_members(conn, id).await?, player, &faction)),
+        };
+        if fits {
+            chosen = Some((id, battle_plan));
+            break;
+        }
+    }
+    let plan_id = own_plan.as_ref().map(|p| p.plan_id);
+    let battle_id = match chosen {
+        Some((id, None)) if plan_id.is_some() => {
+            // The host takes over a battle that fits his plan.
+            sqlx::query("UPDATE battle SET plan_id = $2 WHERE battle_id = $1").bind(id).bind(plan_id).execute(&mut *conn).await?;
+            id
+        }
+        Some((id, _)) => id,
         None => {
-            sqlx::query_scalar("INSERT INTO battle (round, turn, \"map\", opened_at) VALUES ($1, $2, $3, $4) RETURNING battle_id")
-                .bind(round)
-                .bind(turn)
-                .bind(map)
-                .bind(at)
-                .fetch_one(&mut *conn)
-                .await?
+            sqlx::query_scalar(
+                "INSERT INTO battle (round, turn, \"map\", opened_at, plan_id) VALUES ($1, $2, $3, $4, $5) RETURNING battle_id",
+            )
+            .bind(round)
+            .bind(turn)
+            .bind(map)
+            .bind(at)
+            .bind(plan_id)
+            .fetch_one(&mut *conn)
+            .await?
         }
     };
     sqlx::query("UPDATE gateway_result SET battle_id = $2 WHERE result_id = $1")
@@ -258,6 +296,22 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
         .execute(&mut *conn)
         .await?;
     Ok(battle_id)
+}
+
+/// The reporters of a battle (player, faction), user reports first.
+async fn battle_members(conn: &mut PgConnection, battle_id: i64) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT player_id, faction::text FROM gateway_result WHERE battle_id = $1 AND annulled_at IS NULL
+         ORDER BY kind DESC, result_id",
+    )
+    .bind(battle_id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+fn with_reporter(mut members: Vec<(Uuid, String)>, player: Uuid, faction: &str) -> Vec<(Uuid, String)> {
+    members.push((player, faction.to_owned()));
+    members
 }
 
 /// Settle every battle whose window (plus grace) ended before `now`.
@@ -568,8 +622,8 @@ async fn add_war_points(conn: &mut PgConnection, round: i16, turn: i16, map: i16
 
 async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let Some((round, turn, map, opened_at)): Option<(i16, i16, i16, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT round, turn, \"map\", opened_at FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
+    let Some((round, turn, map)): Option<(i16, i16, i16)> = sqlx::query_as(
+        "SELECT round, turn, \"map\" FROM battle WHERE battle_id = $1 AND settled_at IS NULL FOR UPDATE SKIP LOCKED",
     )
     .bind(battle_id)
     .fetch_optional(&mut *tx)
@@ -599,11 +653,11 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 .map(|m| m.faction.clone()),
         })
         .collect();
-    // W835 (K17): a pending bot result of a host of this battle takes part
-    // (campaign rules only); a rejected one is audited and left out.
+    // W835 (K17): the pending bot result of the battle's plan takes part
+    // (campaign rules only, W862: bound by the plan); a rejected one is
+    // audited and left out.
     let pending = if c.rules.enabled {
-        let hosts: Vec<Uuid> = users.iter().map(|u| u.player_id).collect();
-        super::bot_result::pending_for(&mut tx, round, turn, map, opened_at, &hosts, battle_id, now).await?
+        super::bot_result::pending_for(&mut tx, battle_id).await?
     } else {
         None
     };

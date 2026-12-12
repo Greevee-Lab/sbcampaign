@@ -484,11 +484,16 @@ fn db_ext_k17_plan_result_battle_elo() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-        // Its own battle (other tests report in the same global round, turn and map at the same time).
-        let battle_id: i64 = sqlx::query_scalar("INSERT INTO battle (round, turn, \"map\", opened_at) VALUES ($1, $2, 1, $3) RETURNING battle_id")
+        // Its own battle (other tests report in the same global round, turn and map at the same time),
+        // W862: the battle of the plan, as `battle::assign` makes it for the host's report.
+        let battle_id: i64 = sqlx::query_scalar(
+            "INSERT INTO battle (round, turn, \"map\", opened_at, plan_id)
+             VALUES ($1, $2, 1, $3, (SELECT plan_id FROM battle_plan WHERE wire_id = $4)) RETURNING battle_id",
+        )
             .bind(round)
             .bind(turn as i16)
             .bind(now)
+            .bind(plan.plan_id as i64)
             .fetch_one(&mut *tx)
             .await
             .unwrap();

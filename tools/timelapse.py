@@ -1299,10 +1299,11 @@ class Run:
             return rot[slot % 3:] + rot[:slot % 3]
 
         in_lobby = set()  # pilots of a bot battle: in their mission from the plan to the result
+        maps = (1, 2, 3)
 
         def human_slot(slot):
             used = set(in_lobby)
-            for mp, (a_, b_) in zip((1, 2, 3), pairs(slot)):
+            for mp, (a_, b_) in zip(maps, pairs(slot)):
                 ta, tb = teams(a_, b_, used)
                 if not ta or not tb:
                     continue
@@ -1321,7 +1322,7 @@ class Run:
 
         def plan_bots():
             # Bot plans first (the result comes after the shortest battle time).
-            bot_battles.extend(self.plan_bot_battles(rnd, turn, fighters, in_war, cheater))
+            bot_battles.extend(self.plan_bot_battles(rnd, turn, fighters, in_war, cheater, maps))
             for b in bot_battles:
                 in_lobby.update([b["host"]] + b["mates"] + b["foes"])
 
@@ -1363,12 +1364,12 @@ class Run:
             self.sleep_until(wake)
             wake = next(farm, None)
 
-    def plan_bot_battles(self, rnd, turn, fighters, in_war, cheater):
+    def plan_bot_battles(self, rnd, turn, fighters, in_war, cheater, maps=(1, 2, 3)):
         out = []
         busy = set()
-        for mp in (1, 2, 3):
+        for mp in maps:
             hosts = [p for p in fighters if p not in busy and p.profile not in ("farmer",)]
-            if mp == 3 and cheater and cheater not in busy:
+            if mp == maps[-1] and cheater and cheater not in busy:
                 host = cheater
             else:
                 hosts = [p for p in hosts if p is not cheater]
