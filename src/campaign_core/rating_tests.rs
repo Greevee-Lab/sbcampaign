@@ -5,7 +5,7 @@
 //! only; database tests as in `tests.rs`.
 
 use super::{
-    bot_strength::table,
+    bot_strength::{table, win_chance},
     public::{PublicConfig, Placeholders, build_all, collect, render, render_pilots},
     rating::*,
     tests::{core_pool, test_pool},
@@ -105,9 +105,93 @@ fn team_strength_uses_bot_anchors() {
     let e = 1.0 / (1.0 + 10f64.powf(-(ta - tb) / 400.0));
     assert!((update_of(&u, a).expected - e).abs() < 1e-12);
     assert!((e - 0.5).abs() < 0.005, "the plan of §12.2 is balanced");
-    // With a VT factor c the VT sums count (c = 0 in the measured table).
-    assert_eq!(expectation(1400.0, 1400.0, 0.0, [120, 60], 3.0), 0.5);
-    assert!(expectation(1400.0, 1400.0, 1.0, [120, 60], 3.0) > 0.5);
+    // With a VT factor c the VT sums count (the bot VT sums are equal here).
+    assert_eq!(expectation(1400.0, 1400.0, 0.0, 50.0, [120, 60], 3.0), 0.5);
+    assert!(expectation(1400.0, 1400.0, 1.0, 50.0, [120, 60], 3.0) > 0.5);
+}
+
+/// A side with VT sum `vt` (the other fields as [`side`]).
+fn side_vt(humans: &[Uuid], bots: u8, strength: Option<u16>, vt: i32) -> RatedSide {
+    RatedSide { vt_sum: vt, ..side(humans, bots, strength) }
+}
+
+/// §12.1 with the measured factor c = 3.5 (W828) and the limit of the VT
+/// difference per member at +-50 value points (W840).
+#[test]
+fn vt_factor_example_of_the_concept_with_c_3_5() {
+    let t = table();
+    assert_eq!((t.vt_factor, t.vt_diff_cap), (3.5, 50.0));
+    // W828: 10 value points per member = 35 Elo, about 5 percentage points.
+    let e = expectation(1379.0, 1379.0, t.vt_factor, t.vt_diff_cap, [60, 30], 3.0);
+    assert!((e - win_chance(35.0)).abs() < 1e-12);
+    assert!((e - 0.5502).abs() < 1e-4, "{e}");
+
+    // §12.1 example, three players per side without bots, mean 1450 against
+    // 1350: equal VT sums -> E = 64 %, +7 / -13 as without c.
+    let a: Vec<Uuid> = (50..53).map(pid).collect();
+    let c: Vec<Uuid> = (60..63).map(pid).collect();
+    let mut before = HashMap::new();
+    for (p, r) in a.iter().zip([1400.0, 1450.0, 1500.0]) {
+        before.insert(*p, established(r));
+    }
+    for (p, r) in c.iter().zip([1300.0, 1350.0, 1400.0]) {
+        before.insert(*p, established(r));
+    }
+    let fav = |vt: [i32; 2], o| {
+        rate_battle(t, &battle(5, t0(), side_vt(&a, 0, None, vt[0]), side_vt(&c, 0, None, vt[1]), o), &before).unwrap()
+    };
+    let won = fav([90, 90], Outcome::Won(0));
+    let u = update_of(&won, a[0]);
+    assert!((u.expected - 0.640).abs() < 0.001, "E = {}", u.expected);
+    assert_eq!((u.after - u.before).round(), 7.0);
+    // The favourites fly 10 value points more per member (120 against 90):
+    // D = 100 + 3.5 x 10 = 135 -> E = 68.5 %, win +6.3, loss -13.7 (K 20).
+    let won = fav([120, 90], Outcome::Won(0));
+    let lost = fav([120, 90], Outcome::Won(1));
+    let e = 1.0 / (1.0 + 10f64.powf(-135.0 / 400.0));
+    assert!((e - 0.6851).abs() < 1e-4, "{e}");
+    for p in &a {
+        let (w, l) = (update_of(&won, *p), update_of(&lost, *p));
+        assert!((w.expected - e).abs() < 1e-12, "{}", w.expected);
+        assert!((w.after - w.before - 20.0 * (1.0 - e)).abs() < 1e-9);
+        assert!((l.after - l.before + 20.0 * e).abs() < 1e-9);
+        assert_eq!(((10.0 * (w.after - w.before)).round(), (10.0 * (l.after - l.before)).round()), (63.0, -137.0));
+    }
+    // The other way round the VT difference favours the weaker side.
+    let u = fav([90, 120], Outcome::Won(0));
+    assert!((update_of(&u, a[0]).expected - win_chance(100.0 - 35.0)).abs() < 1e-12);
+}
+
+#[test]
+fn vt_difference_is_limited_to_50_per_member() {
+    let t = table();
+    let ex = |vt: [i32; 2], size: f64| expectation(1400.0, 1400.0, t.vt_factor, t.vt_diff_cap, vt, size);
+    // Up to the limit linear: 48 per member (the largest measured, W828) = 168 Elo.
+    assert!((ex([144, 0], 3.0) - win_chance(3.5 * 48.0)).abs() < 1e-12);
+    assert!((ex([150, 0], 3.0) - win_chance(175.0)).abs() < 1e-12);
+    // A difference of 60 per member counts as 50, both ways and for any size.
+    assert_eq!(ex([180, 0], 3.0), ex([150, 0], 3.0));
+    assert_eq!(ex([0, 180], 3.0), ex([0, 150], 3.0));
+    assert_eq!(ex([300, 0], 5.0), ex([250, 0], 5.0));
+    assert!((ex([0, 300], 5.0) - win_chance(-175.0)).abs() < 1e-12);
+    assert!(ex([180, 0], 3.0) < win_chance(3.5 * 60.0), "without the limit it would be 210 Elo");
+    assert_eq!(vt_term(3.5, 50.0, [180, 0], 3.0), 175.0);
+    assert_eq!(vt_term(3.5, 50.0, [-180, 0], 3.0), -175.0);
+    assert_eq!(vt_term(0.0, 50.0, [180, 0], 3.0), 0.0, "c = 0: no VT term");
+    assert_eq!(vt_term(3.5, 50.0, [180, 0], 0.0), 0.0, "no members: no VT term");
+
+    // The same in the Elo update (K15): a battle with 60 per member is rated
+    // like one with 50.
+    let me = pid(70);
+    let before = HashMap::from([(me, established(1379.0))]);
+    let rate = |vt: [i32; 2]| {
+        let b = battle(7, t0(), side_vt(&[me], 2, Some(100), vt[0]), side_vt(&[], 3, Some(100), vt[1]), Outcome::Won(1));
+        rate_battle(t, &b, &before).unwrap().remove(0)
+    };
+    let (sixty, fifty) = (rate([200, 20]), rate([170, 20]));
+    assert_eq!((sixty.expected, sixty.after), (fifty.expected, fifty.after));
+    assert!((fifty.expected - win_chance(175.0)).abs() < 1e-12);
+    assert!((fifty.after - (1379.0 - 20.0 * win_chance(175.0))).abs() < 1e-9);
 }
 
 #[test]

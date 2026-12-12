@@ -5,7 +5,7 @@
 
 use super::{
     bot_plan::*,
-    bot_strength::{BUILTIN_TABLE, StrengthTable, StrengthTableError, table},
+    bot_strength::{BUILTIN_TABLE, StrengthTable, StrengthTableError, VT_DIFF_CAP_DEFAULT, table, win_chance},
     calibration::{self, PlanOutcome, PlayerWindow},
     tests::{core_pool, test_pool},
 };
@@ -73,8 +73,10 @@ fn input(turn: u16, a: (PlanSideRequest, Vec<(Uuid, f64)>), b: (PlanSideRequest,
 #[test]
 fn strength_table_is_the_w738_curve() {
     let t = StrengthTable::parse(BUILTIN_TABLE).unwrap();
-    assert_eq!(t.version, "w738-pw8-2026-12-09");
-    assert_eq!(t.vt_factor, 0.0);
+    // W840: c from the bot lab (W828), VT difference per member limited to +-50.
+    assert_eq!(t.version, "w738-pw8-w828-2026-12-12");
+    assert_eq!(t.vt_factor, 3.5);
+    assert_eq!(t.vt_diff_cap, 50.0);
     // §12.1: recruit 1000, veteran 1379, ace 1465, godlike 1475.
     for (s, e) in [(0, 1000.0), (50, 1088.0), (100, 1379.0), (150, 1465.0), (200, 1465.0), (300, 1475.0)] {
         assert_eq!(t.elo(s), e, "strength {s}");
@@ -90,7 +92,10 @@ fn strength_table_is_the_w738_curve() {
 #[test]
 fn strength_table_refuses_broken_files() {
     let ok = "version = \"v1\"\nbase = 1000\npoints = [[0, 0, 1], [300, 400, 1]]\n";
-    assert!(StrengthTable::parse(ok).is_ok());
+    let t = StrengthTable::parse(ok).unwrap();
+    assert_eq!((t.vt_factor, t.vt_diff_cap), (0.0, VT_DIFF_CAP_DEFAULT), "defaults without the fields");
+    let capped = "version = \"v1\"\nbase = 1000\nvt_factor = 3.5\nvt_diff_cap = 40\npoints = [[0, 0], [300, 400]]\n";
+    assert_eq!(StrengthTable::parse(capped).unwrap().vt_diff_cap, 40.0);
     for (bad, why) in [
         ("base = 1000\npoints = [[0, 0], [300, 400]]", "no version"),
         ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [200, 400]]", "no 300"),
@@ -99,6 +104,9 @@ fn strength_table_refuses_broken_files() {
         ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [100, 300], [100, 350], [300, 400]]", "repeats"),
         ("version = \"v1\"\nbase = 1000\npoints = [[0, 0], [301, 400]]", "above 300"),
         ("version = \"v 1\"\nbase = 1000\npoints = [[0, 0], [300, 400]]", "bad version"),
+        ("version = \"v1\"\nbase = 1000\nvt_diff_cap = -1\npoints = [[0, 0], [300, 400]]", "negative cap"),
+        ("version = \"v1\"\nbase = 1000\nvt_diff_cap = \"50\"\npoints = [[0, 0], [300, 400]]", "cap not a number"),
+        ("version = \"v1\"\nbase = 1000\nvt_diff_cap = inf\npoints = [[0, 0], [300, 400]]", "infinite cap"),
         ("not toml [", "not TOML"),
     ] {
         assert!(matches!(StrengthTable::parse(bad), Err(StrengthTableError::Invalid(_))), "{why}");
@@ -107,9 +115,16 @@ fn strength_table_refuses_broken_files() {
 
 // ---- §12.2 bot strength ----------------------------------------------------
 
+/// The table of the concept's §12.2 examples: the measured curve with c = 0
+/// (the table there was computed before the bot lab measured c; with c the
+/// Gen-1 VT sums of the two sides differ, HSD 10 against PRF 15/20 per VT).
+fn concept_table() -> StrengthTable {
+    StrengthTable { vt_factor: 0.0, ..table().clone() }
+}
+
 /// One player per entry on side 0 (HSD) / side 1 (PRF), Gen-1 VTs, bots fill
 /// up to 3 per side.
-fn strength_case(a: &[f64], b: &[f64]) -> BotPlan {
+fn strength_case(t: &StrengthTable, a: &[f64], b: &[f64]) -> BotPlan {
     let ha: Vec<(&str, f64)> = a.iter().map(|&e| ("Vitzh", e)).collect();
     let hb: Vec<(&str, f64)> = b.iter().map(|&e| ("Falchion", e)).collect();
     let inp = input(
@@ -117,12 +132,13 @@ fn strength_case(a: &[f64], b: &[f64]) -> BotPlan {
         side(PlanSide::Hsd, &ha, 3 - a.len() as u8, 1),
         side(PlanSide::Prf, &hb, 3 - b.len() as u8, 10),
     );
-    compute_plan(&inp, table(), pid(99)).unwrap()
+    compute_plan(&inp, t, pid(99)).unwrap()
 }
 
 #[test]
 fn bot_strength_table_of_the_concept() {
-    // §12.2: lobby, own bots, opposing bots, win chance 50 %.
+    // §12.2: lobby, own bots, opposing bots, win chance 50 % (c = 0 as in the concept).
+    let concept = concept_table();
     let cases: [(&[f64], &[f64], Option<u16>, Option<u16>); 6] = [
         (&[1379.0], &[], Some(100), Some(100)),
         (&[1150.0], &[], Some(60), Some(60)),
@@ -132,7 +148,7 @@ fn bot_strength_table_of_the_concept() {
         (&[1550.0, 1550.0], &[], Some(50), Some(110)),
     ];
     for (a, b, sa, sb) in cases {
-        let p = strength_case(a, b);
+        let p = strength_case(&concept, a, b);
         assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (sa, sb), "{a:?} vs {b:?}");
         assert!((p.win_chance - 0.5).abs() < 0.005, "{a:?} vs {b:?}: {}", p.win_chance);
     }
@@ -142,25 +158,29 @@ fn bot_strength_table_of_the_concept() {
         side(PlanSide::Hsd, &[("Vitzh", 1450.0), ("Vitzh", 1450.0), ("Vitzh", 1450.0)], 0, 1),
         side(PlanSide::Prf, &[("Falchion", 1350.0), ("Falchion", 1350.0), ("Falchion", 1350.0)], 0, 10),
     );
-    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    let p = compute_plan(&inp, &concept, pid(1)).unwrap();
     assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (None, None));
     assert!((p.win_chance - 0.64).abs() < 0.001);
     assert!(!p.at_limit);
+    // With c = 3.5 the VT sums count: 30 against 60 = -10 per member, D = 100 - 35.
+    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    assert!((p.win_chance - win_chance(65.0)).abs() < 1e-12, "{}", p.win_chance);
 }
 
 #[test]
 fn plan_at_the_limit() {
     // A strong player alone: the opposing bots reach godlike (300).
-    assert!(strength_case(&[1600.0], &[]).at_limit);
-    assert!(!strength_case(&[1379.0], &[]).at_limit);
+    let concept = concept_table();
+    assert!(strength_case(&concept, &[1600.0], &[]).at_limit);
+    assert!(!strength_case(&concept, &[1379.0], &[]).at_limit);
     // A weak player (900): the opposing bots reach the recruit end (0).
-    let weak = strength_case(&[900.0], &[]);
+    let weak = strength_case(&concept, &[900.0], &[]);
     assert_eq!((weak.sides[0].bot_strength, weak.sides[1].bot_strength), (Some(30), Some(0)));
     assert!(weak.at_limit, "{weak:?}");
     // Players without a rating count as veteran.
     let mut inp = input(8, side(PlanSide::Hsd, &[("Vitzh", 0.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
     inp.elo.clear();
-    let p = compute_plan(&inp, table(), pid(3)).unwrap();
+    let p = compute_plan(&inp, &concept, pid(3)).unwrap();
     assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (Some(100), Some(100)));
 }
 
@@ -287,6 +307,90 @@ fn weights_of_the_campaign() {
     let monday = Utc.with_ymd_and_hms(2026, 12, 7, 6, 0, 0).unwrap();
     assert_eq!(weight_since(now, Some(monday)), monday);
     assert_eq!(weight_since(now, Some(monday - Duration::days(14))), now - Duration::days(7));
+}
+
+// ---- W840: VT factor c = 3.5, VT difference limited to +-50 ------------------
+
+/// Three players per side without bots, all 1379, with these VTs.
+fn humans_only(a: &str, b: &str) -> BotPlan {
+    let inp = input(8, side(PlanSide::Hsd, &[(a, 1379.0); 3], 0, 1), side(PlanSide::Prf, &[(b, 1379.0); 3], 0, 10));
+    compute_plan(&inp, table(), pid(5)).unwrap()
+}
+
+#[test]
+fn plan_uses_c_3_5_with_the_limit() {
+    // The plan carries the new table version.
+    let p = humans_only("Regal Dress N", "Falchion");
+    assert_eq!(p.table_version, "w738-pw8-w828-2026-12-12");
+    assert_eq!(plan_to_json(&p)["table_version"], "w738-pw8-w828-2026-12-12");
+    // 210 against 60: 50 per member = 175 Elo (at the limit, still linear).
+    assert_eq!((p.sides[0].vt_sum, p.sides[1].vt_sum), (210, 60));
+    assert!((p.win_chance - win_chance(175.0)).abs() < 1e-12, "{}", p.win_chance);
+    // 210 against 45: 55 per member counts as 50 (without the limit 192.5 Elo).
+    let over = humans_only("Regal Dress N", "Decider Volcanic");
+    assert_eq!((over.sides[0].vt_sum, over.sides[1].vt_sum), (210, 45));
+    assert_eq!(over.win_chance, p.win_chance);
+    assert!(over.win_chance < win_chance(192.5));
+    // The other way round: -55 counts as -50.
+    let under = compute_plan(
+        &input(
+            8,
+            side(PlanSide::Hsd, &[("Vitzh", 1379.0); 3], 0, 1),
+            side(PlanSide::Prf, &[("Prominence M3", 1379.0); 3], 0, 10),
+        ),
+        table(),
+        pid(5),
+    )
+    .unwrap();
+    assert_eq!((under.sides[0].vt_sum, under.sides[1].vt_sum), (30, 195));
+    assert!((under.win_chance - win_chance(-175.0)).abs() < 1e-12);
+
+    // With bots the strengths also even out the VT difference (K16): turn 1,
+    // Gen 1 only, HSD 10 against PRF 20 per VT -> the HSD side gets the
+    // stronger bots, the chance stays at 50 %.
+    let inp =
+        input(1, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[("Falchion", 1379.0)], 2, 10));
+    let p = compute_plan(&inp, table(), pid(9)).unwrap();
+    assert_eq!((p.sides[0].vt_sum, p.sides[1].vt_sum), (30, 60));
+    assert!((p.win_chance - 0.5).abs() < 0.001, "{}", p.win_chance);
+    assert!(p.sides[0].bot_strength > p.sides[1].bot_strength, "{p:?}");
+    // The six lobbies of §12.2 stay at 50 % with c = 3.5 (the strengths differ
+    // from the concept's table, which has c = 0).
+    let lobbies: [(&[f64], &[f64]); 6] = [
+        (&[1379.0], &[]),
+        (&[1150.0], &[]),
+        (&[1600.0], &[]),
+        (&[1500.0], &[1300.0]),
+        (&[1500.0, 1300.0], &[1400.0]),
+        (&[1550.0, 1550.0], &[]),
+    ];
+    for (a, b) in lobbies {
+        let p = strength_case(table(), a, b);
+        assert!((p.win_chance - 0.5).abs() < 0.005, "{a:?} vs {b:?}: {}", p.win_chance);
+    }
+}
+
+#[test]
+fn plan_with_c_stays_deterministic() {
+    use PlanSide::*;
+    let lobbies = [
+        input(1, side(Hsd, &[("Vitzh", 1379.0)], 2, 1), side(Prf, &[("Falchion", 1379.0)], 2, 10)),
+        input(
+            8,
+            side(Hsd, &[("Regal Dress N", 1500.0), ("Vitzh", 1300.0)], 1, 1),
+            side(Prf, &[("Decider Volcanic", 1400.0)], 2, 10),
+        ),
+        input(8, side(Hsd, &[("Regal Dress N", 1379.0); 3], 0, 1), side(Prf, &[("Decider Volcanic", 1379.0); 3], 0, 10)),
+    ];
+    for inp in &lobbies {
+        for n in 0..16 {
+            let a = compute_plan(inp, table(), pid(n)).unwrap();
+            assert_eq!(a, compute_plan(inp, table(), pid(n)).unwrap(), "same input and plan id = same plan");
+            assert_eq!(a.table_version, table().version);
+            let back = input_from_json(&serde_json::from_str(&input_to_json(inp).to_string()).unwrap()).unwrap();
+            assert_eq!(compute_plan(&back, table(), pid(n)).unwrap(), a, "the stored input gives the same plan");
+        }
+    }
 }
 
 // ---- Determinism, checks ---------------------------------------------------
@@ -418,8 +522,10 @@ async fn db_bot_plan_is_stored_and_recomputed() {
     .unwrap();
     assert_eq!((n, version.as_str(), limit, host), (1, table().version.as_str(), plan.at_limit, Some(a.player_id)));
     assert!((chance - plan.win_chance).abs() < 1e-12);
-    // Two veterans without a rating, Gen 1 against Gen 1: 50 %, veteran bots.
-    assert_eq!((plan.sides[0].bot_strength, plan.sides[1].bot_strength), (Some(100), Some(100)));
+    // Two veterans without a rating, Gen 1 against Gen 1: 50 % (with c = 3.5
+    // the bot strengths also even out the VT sums of the two sides, W840).
+    assert!((plan.win_chance - 0.5).abs() < 0.005, "{}", plan.win_chance);
+    assert!(plan.sides.iter().all(|s| s.bot_strength.is_some()));
 
     // Recompute from the stored input: the same plan.
     let (stored, again) = recompute_stored_plan(&pool, table(), plan.plan_id).await.unwrap();
@@ -523,3 +629,4 @@ async fn db_calibration_report_is_written_for_admins() {
     sqlx::query("DELETE FROM core.rating_event WHERE player_id = $1").bind(a).execute(&core).await.unwrap();
     sqlx::query("DELETE FROM core.rating WHERE player_id = $1").bind(a).execute(&core).await.unwrap();
 }
+

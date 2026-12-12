@@ -237,7 +237,8 @@ fn bot_result_war_points_are_fixed() {
 }
 
 /// Elo with bot anchors (§12.1): a new player (1379) with two veteran bots
-/// against three veteran bots expects 50 %; a win is +20 (K 40), a draw 0.
+/// against three veteran bots: with c = 3.5 the VT sums count (W840); with
+/// c = 0 it expects 50 %, a win is +20 (K 40), a draw 0.
 #[test]
 fn bot_result_elo_with_bot_anchors() {
     let table = super::bot_strength::table();
@@ -258,11 +259,20 @@ fn bot_result_elo_with_bot_anchors() {
     assert_eq!((b.sides[0].vt_sum, b.sides[1].vt_sum), (10 + 20, 60));
     let u = rating::rate_battle(table, &b, &HashMap::new()).unwrap();
     assert_eq!(u.len(), 1, "bots are anchors, never rated");
-    assert!((u[0].expected - 0.5).abs() < 1e-9);
-    assert!((u[0].after - (1379.0 + 20.0)).abs() < 1e-9, "{}", u[0].after);
+    // Equal teams; the VT sums 30 against 60 (3 per side) give c x (-10) =
+    // -35 Elo with c = 3.5 (W840): E = 45.0 %, a win +22.0, a draw +2.0.
+    let e = 1.0 / (1.0 + 10f64.powf(35.0 / 400.0));
+    assert!((u[0].expected - e).abs() < 1e-9, "{}", u[0].expected);
+    assert!((e - 0.4498).abs() < 1e-4, "{e}");
+    assert!((u[0].after - (1379.0 + 40.0 * (1.0 - e))).abs() < 1e-9, "{}", u[0].after);
     let draw = battle::rated_battle(1, at, None, true, &pilots, Some(&bots)).unwrap();
     let u = rating::rate_battle(table, &draw, &HashMap::new()).unwrap();
-    assert!((u[0].after - 1379.0).abs() < 1e-9);
+    assert!((u[0].after - (1379.0 + 40.0 * (0.5 - e))).abs() < 1e-9);
+    // Without c (the concept's example before the bot lab): 50 %, +20, draw 0.
+    let c0 = super::bot_strength::StrengthTable { vt_factor: 0.0, ..table.clone() };
+    let u = rating::rate_battle(&c0, &b, &HashMap::new()).unwrap();
+    assert!((u[0].expected - 0.5).abs() < 1e-9);
+    assert!((u[0].after - (1379.0 + 20.0)).abs() < 1e-9, "{}", u[0].after);
     // A strong player (1600, not provisional) against the same bots: E > 50 %, a win brings less.
     let strong: HashMap<Uuid, PlayerRating> =
         [(HOST, PlayerRating { rating: 1600.0, games: 50, provisional_left: 0, updated_at: Some(at) })].into();

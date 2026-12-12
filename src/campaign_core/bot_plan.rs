@@ -454,7 +454,7 @@ fn choose_strength(
             let eb = sb.map_or(0.0, |s| table.elo(s));
             let t0 = rating::team_strength(humans[0], bots[0], ea);
             let t1 = rating::team_strength(humans[1], bots[1], eb);
-            let p = rating::expectation(t0, t1, table.vt_factor, vt_sums, size);
+            let p = rating::expectation(t0, t1, table.vt_factor, table.vt_diff_cap, vt_sums, size);
             // Win chance to 0.1 percentage points: closer is no better (§12.2 tie).
             let off = ((p - 0.5).abs() * 1000.0).round() as i64;
             let near = ((ea - h_mean).abs() * f64::from(bots[0]) + (eb - h_mean).abs() * f64::from(bots[1]))

@@ -25,6 +25,9 @@ pub const STRENGTH_MIN: u16 = 0;
 pub const STRENGTH_MAX: u16 = 300;
 /// The bot plan picks strengths on this grid (§12.2: steps of 10).
 pub const STRENGTH_STEP: u16 = 10;
+/// Limit of the VT difference per member (value points) in the expectation
+/// when a table has no `vt_diff_cap` (W840: measured up to 48, W828).
+pub const VT_DIFF_CAP_DEFAULT: f64 = 50.0;
 
 /// Strength 0..300 -> Elo, with version.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,9 +36,13 @@ pub struct StrengthTable {
     pub version: String,
     /// Elo of strength 0 (recruit); the curve is relative to it.
     pub base: f64,
-    /// Factor `c` of the VT difference in the expectation (§12.1); 0 until
-    /// the bot lab measures it (K83).
+    /// Factor `c` of the VT difference in the expectation (§12.1), Elo per
+    /// value point of the mean VT value per member; measured by the bot lab
+    /// (K83, W828: 3.5).
     pub vt_factor: f64,
+    /// The VT difference per member that enters the expectation is limited to
+    /// +-this many value points (W840: 50; the lab measured up to 48).
+    pub vt_diff_cap: f64,
     /// Measured points (strength, Elo above `base`), strictly increasing in
     /// strength, non-decreasing in Elo, from 0 to 300.
     pub points: Vec<(u16, f64)>,
@@ -53,7 +60,8 @@ fn invalid(msg: impl Into<String>) -> StrengthTableError {
 
 impl StrengthTable {
     /// Parse and check a table (TOML: `version`, `base`, `vt_factor`,
-    /// `points = [[strength, elo, runs], ...]`).
+    /// `vt_diff_cap`, `points = [[strength, elo, runs], ...]`; missing
+    /// `vt_factor` = 0, missing `vt_diff_cap` = [`VT_DIFF_CAP_DEFAULT`]).
     pub fn parse(text: &str) -> Result<Self, StrengthTableError> {
         let root: toml::Table = text.parse().map_err(|e| invalid(format!("not TOML: {e}")))?;
         let version = root
@@ -68,6 +76,10 @@ impl StrengthTable {
             Some(v) => num(v).ok_or_else(|| invalid("vt_factor is not a number"))?,
             None => 0.0,
         };
+        let vt_diff_cap = match root.get("vt_diff_cap") {
+            Some(v) => num(v).ok_or_else(|| invalid("vt_diff_cap is not a number"))?,
+            None => VT_DIFF_CAP_DEFAULT,
+        };
         let raw = root.get("points").and_then(|v| v.as_array()).ok_or_else(|| invalid("points missing"))?;
         let mut points = Vec::with_capacity(raw.len());
         for p in raw {
@@ -80,7 +92,7 @@ impl StrengthTable {
             let e = num(&row[1]).ok_or_else(|| invalid("elo is not a number"))?;
             points.push((s, e));
         }
-        let t = Self { version, base, vt_factor, points };
+        let t = Self { version, base, vt_factor, vt_diff_cap, points };
         t.check()?;
         Ok(t)
     }
@@ -89,6 +101,9 @@ impl StrengthTable {
         let finite = self.base.is_finite() && self.vt_factor.is_finite() && self.points.iter().all(|p| p.1.is_finite());
         if !finite {
             return Err(invalid("numbers must be finite"));
+        }
+        if !(self.vt_diff_cap.is_finite() && self.vt_diff_cap >= 0.0) {
+            return Err(invalid("vt_diff_cap must be a finite number >= 0"));
         }
         if self.points.first().map(|p| p.0) != Some(STRENGTH_MIN) || self.points.last().map(|p| p.0) != Some(STRENGTH_MAX) {
             return Err(invalid("points must start at strength 0 and end at 300"));

@@ -11,7 +11,8 @@
 //! - Team strength = mean of the members (players with their Elo, bots with
 //!   the Elo of their strength). Expectation of side 0:
 //!   E = 1 / (1 + 10^(-D/400)), D = team 0 - team 1 + c x (VT sum 0 - VT sum 1)
-//!   / team size (c from the strength table, 0 until the bot lab measures it).
+//!   / team size (c and the limit of the difference per member, +-50, from
+//!   the strength table; W840: c = 3.5 measured by the bot lab, W828).
 //! - Update per player: new = old + K x (result - E), result 1 / 0 / 0.5.
 //!   K = 40 while provisional (the first 10 battles), then 20. Start at the
 //!   veteran (1379). After 8 weeks without a battle 5 battles are provisional
@@ -129,15 +130,23 @@ pub fn team_strength(humans: &[f64], bots: u8, bot_elo: f64) -> f64 {
     (humans.iter().sum::<f64>() + f64::from(bots) * bot_elo) / n as f64
 }
 
+/// The VT part of D (§12.1): c x (VT sum 0 - VT sum 1) / team size, with the
+/// difference per member limited to +-`vt_diff_cap` (W840: the bot lab
+/// measured `c` up to 48 value points per member, W828; beyond that the line
+/// is not extrapolated).
+pub fn vt_term(vt_factor: f64, vt_diff_cap: f64, vt_sums: [i32; 2], team_size: f64) -> f64 {
+    if vt_factor == 0.0 || team_size <= 0.0 {
+        return 0.0;
+    }
+    let per_member = f64::from(vt_sums[0] - vt_sums[1]) / team_size;
+    vt_factor * per_member.clamp(-vt_diff_cap, vt_diff_cap)
+}
+
 /// Expectation of side 0 (§12.1): D = team 0 - team 1 + c x (VT sum 0 - VT
-/// sum 1) / team size; team size = mean size of the two sides.
-pub fn expectation(team0: f64, team1: f64, vt_factor: f64, vt_sums: [i32; 2], team_size: f64) -> f64 {
-    let vt = if vt_factor != 0.0 && team_size > 0.0 {
-        vt_factor * f64::from(vt_sums[0] - vt_sums[1]) / team_size
-    } else {
-        0.0
-    };
-    win_chance(team0 - team1 + vt)
+/// sum 1) / team size; team size = mean size of the two sides; the VT
+/// difference per member is limited to +-`vt_diff_cap` ([`vt_term`]).
+pub fn expectation(team0: f64, team1: f64, vt_factor: f64, vt_diff_cap: f64, vt_sums: [i32; 2], team_size: f64) -> f64 {
+    win_chance(team0 - team1 + vt_term(vt_factor, vt_diff_cap, vt_sums, team_size))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -206,7 +215,8 @@ pub fn rate_battle(
         team[i] = team_strength(&humans, s.bots, bot_elo);
     }
     let size = battle.sides.iter().map(|s| s.humans.len() + usize::from(s.bots)).sum::<usize>() as f64 / 2.0;
-    let e0 = expectation(team[0], team[1], table.vt_factor, [battle.sides[0].vt_sum, battle.sides[1].vt_sum], size);
+    let vt_sums = [battle.sides[0].vt_sum, battle.sides[1].vt_sum];
+    let e0 = expectation(team[0], team[1], table.vt_factor, table.vt_diff_cap, vt_sums, size);
     let mut out = Vec::new();
     for (i, s) in battle.sides.iter().enumerate() {
         let expected = if i == 0 { e0 } else { 1.0 - e0 };
