@@ -1814,8 +1814,16 @@ class Run:
                        "FROM accounts WHERE xuid = %s", SP_OFFSET, SP_OFFSET + 1, SP_OFFSET + 2, SP_OFFSET + 3, cid, cid)
         if sp:
             stored, bound = int(sp[0][0]), int(sp[0][1] or 0)
-            self.check("cheater: inflated supply points corrected", stored <= bound and stored < 900_000_000,
-                       "stored %d, bound %d" % (stored, bound))
+            # Every inflated save must end in an sp_over_bound correction (a save during an open battle is
+            # checked at its settlement); a missing one means the bound let 900 000 000 through.
+            corrected = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'sp_over_bound' "
+                                        "AND player_id = %s AND detail LIKE 'reported 900000000 %%'", cid) or 0)
+            sent = ev["cheat"].get("sp_inflated", 0)
+            unbounded = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'sp_pay_unknown' "
+                                        "AND player_id = %s", cid) or 0)
+            self.check("cheater: inflated supply points corrected", corrected == sent and stored < 900_000_000,
+                       "%d of %d saves with 900 000 000 corrected; %d battles without a pay bound (sp_pay_unknown); "
+                       "at the end stored %d, bound %d" % (corrected, sent, unbounded, stored, bound))
         self.check("cheater: no strong VT without a voucher", ev["cheat"].get("strong_without_voucher_GRANTED", 0) == 0,
                    "%s" % ev["cheat"])
         self.check("cheater: no round prize bought", ev["cheat"].get("round_prize_GRANTED", 0) == 0, "%s" % ev["cheat"])
