@@ -63,6 +63,15 @@ fn plan_side(s: SideFaction) -> bot_plan::PlanSide {
     }
 }
 
+/// W852: the faction of a plan side on the wire.
+fn side_faction(s: bot_plan::PlanSide) -> SideFaction {
+    match s {
+        bot_plan::PlanSide::Hsd => SideFaction::Hsd,
+        bot_plan::PlanSide::Prf => SideFaction::Prf,
+        bot_plan::PlanSide::Rb => SideFaction::Rb,
+    }
+}
+
 /// Placeholder id of a lobby member who is not the host (review H1): never a
 /// real player id (real ones are `(0, xuid)` or random v4 uuids; this one has
 /// the high word "SBPH" and version nibble 0), unique per place.
@@ -144,6 +153,7 @@ pub fn wire_plan(p: &bot_plan::BotPlan) -> Option<BotPlan> {
         plan_id,
         table_version: wire_table_version(&p.table_version),
         sides: [0, 1].map(|i| PlanSide {
+            faction: Some(side_faction(p.sides[i].side)),
             power: p.sides[i].bot_strength.unwrap_or(FALLBACK_POWER),
             bot_vts: p.sides[i].bot_vts.clone(),
         }),

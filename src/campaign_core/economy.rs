@@ -675,6 +675,32 @@ pub async fn rated_battles_by_pilot(
     Ok(rows.into_iter().map(|(p, f, n)| (p, f, n as u32)).collect())
 }
 
+/// W852 (user decision 12.12.2026): battles per pilot and side in (round,
+/// turn) for the **claims** (K08): the scored battles plus the battles
+/// against a bot party up to the cap (view `battle_counted_pilot`, like the
+/// purchase limits): a turn with only bot battles is an active turn, and they
+/// count in the split by side. Bounded by the rules of the bot results: at
+/// most `bot_only_battles_per_turn` (6) per host and turn, at least
+/// `bot_min_battle_secs` (300 s), one open plan per host. The active pilots
+/// and the underdog activity stay with the scored battles
+/// ([`rated_battles_by_pilot`], [`rated_battles_by_side`]).
+pub async fn claim_battles_by_pilot(
+    c: &mut PgConnection,
+    round: i16,
+    turn: i16,
+) -> Result<Vec<(Uuid, Faction, u32)>, sqlx::Error> {
+    let rows: Vec<(Uuid, Faction, i64)> = sqlx::query_as(
+        "SELECT player_id, faction, count(*) FROM battle_counted_pilot
+         WHERE round = $1 AND turn = $2
+         GROUP BY player_id, faction ORDER BY player_id, faction",
+    )
+    .bind(round)
+    .bind(turn)
+    .fetch_all(c)
+    .await?;
+    Ok(rows.into_iter().map(|(p, f, n)| (p, f, n as u32)).collect())
+}
+
 /// Rated battles per side in (round, turn) (pilot battles, the activity of
 /// the underdog factor), from the scored battles like [`rated_battles`]:
 /// grouped by the side the pilots played, so JAR mercenaries never add to the

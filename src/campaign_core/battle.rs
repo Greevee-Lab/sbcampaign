@@ -357,7 +357,7 @@ pub fn rated_battle(
     if present.len() != 2 {
         return Err("not_two_sides");
     }
-    let mut sides: [RatedSide; 2] = std::array::from_fn(|_| RatedSide { humans: Vec::new(), bots: 0, bot_strength: None, vt_sum: 0 });
+    let mut sides: [RatedSide; 2] = std::array::from_fn(|_| RatedSide { humans: Vec::new(), bots: 0, bot_strength: None, vt_sum: 0, vt_types: Vec::new() });
     let mut seen = std::collections::HashSet::new();
     for p in pilots {
         let Some(i) = present.iter().position(|s| p.side.as_deref() == Some(*s)) else { continue };
@@ -365,8 +365,11 @@ pub fn rated_battle(
             continue;
         }
         sides[i].humans.push(p.player_id);
-        let value = p.vt_type.and_then(|t| u16::try_from(t).ok()).and_then(super::bot_plan::vt_data).map_or(0, |v| v.value);
-        sides[i].vt_sum += value;
+        let vt = p.vt_type.and_then(|t| u16::try_from(t).ok()).and_then(super::bot_plan::vt_data);
+        sides[i].vt_sum += vt.map_or(0, |v| v.value);
+        if let Some(v) = vt {
+            sides[i].vt_types.push(v.vt_type);
+        }
     }
     if let Some(b) = bots {
         for j in 0..2 {
@@ -377,7 +380,13 @@ pub fn rated_battle(
             sides[i].bots = b.count[j];
             sides[i].bot_strength = b.strength[j];
             sides[i].vt_sum += b.vt_sum[j];
+            sides[i].vt_types.extend_from_slice(&b.vt_types[j]);
         }
+    }
+    // W852: one order of the members' types, so the combat sums have the same
+    // bits whatever order the rows came in.
+    for s in &mut sides {
+        s.vt_types.sort_unstable();
     }
     let outcome = match (draw, winner) {
         (true, _) => EloOutcome::Draw,

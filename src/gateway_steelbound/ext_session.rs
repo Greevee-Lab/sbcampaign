@@ -55,7 +55,7 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         Ok(i) => i,
         Err(e) => {
             let _ = systemd_log!(5, "gateway {:08x} account {}: ext: identity: {}", session_id, ticket.account, e);
-            let _ = send(&mut client, 0, Answer::Error(ErrorCode::Unavailable)).await;
+            let _ = send(&mut client, ext::VERSION, 0, Answer::Error(ErrorCode::Unavailable)).await;
             return close(&mut client).await;
         }
     };
@@ -63,11 +63,11 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         Ok(true) => {}
         Ok(false) => {
             let _ = systemd_log!(5, "gateway {:08x} account {}: ext: banned or suspended", session_id, ticket.account);
-            let _ = send(&mut client, 0, Answer::Error(ErrorCode::Refused)).await;
+            let _ = send(&mut client, ext::VERSION, 0, Answer::Error(ErrorCode::Refused)).await;
             return close(&mut client).await;
         }
         Err(_) => {
-            let _ = send(&mut client, 0, Answer::Error(ErrorCode::Unavailable)).await;
+            let _ = send(&mut client, ext::VERSION, 0, Answer::Error(ErrorCode::Unavailable)).await;
             return close(&mut client).await;
         }
     }
@@ -80,17 +80,17 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             Err(ReadError::Frame(e)) => {
                 let code = if e == FrameError::UnknownType { ErrorCode::UnknownType } else { ErrorCode::Malformed };
                 let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bad frame ({:?})", session_id, ticket.account, e);
-                let _ = send(&mut client, 0, Answer::Error(code)).await;
+                let _ = send(&mut client, ext::VERSION, 0, Answer::Error(code)).await;
                 break;
             }
         };
         frames += 1;
         if !frame.kind.is_request() {
-            let _ = send(&mut client, frame.request_id, Answer::Error(ErrorCode::UnknownType)).await;
+            let _ = send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::UnknownType)).await;
             break;
         }
         if frames > gw.limits.max_ext_frames_per_connection {
-            let _ = send(&mut client, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await;
+            let _ = send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await;
             break;
         }
         let write = write_name(frame.kind);
@@ -99,7 +99,7 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         let plan_ok = frame.kind != FrameType::BotPlanReq || gw.identity_plan.allow(&ticket.account);
         if !plan_ok || !gw.identity_ext.allow(&ticket.account) {
             let _ = systemd_log!(5, "gateway {:08x} account {}: ext rate limit", session_id, ticket.account);
-            if send(&mut client, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
+            if send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;
             }
             continue;
@@ -107,7 +107,7 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         let (answer, outcome) = request(gw, &mut client, ticket, &identity, &frame).await;
         audit(gw, &identity, write, outcome).await;
         let fatal = matches!(answer, Answer::Error(ErrorCode::Malformed));
-        if send(&mut client, frame.request_id, answer).await.is_err() || fatal {
+        if send(&mut client, frame.version, frame.request_id, answer).await.is_err() || fatal {
             break;
         }
     }
@@ -145,7 +145,7 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
             }
             match core.bot_plan(identity, &req).await {
                 Ok(Some(plan)) if ext::plan_matches(&plan, &req) => {
-                    (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), "ok")
+                    (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan, frame.version)), "ok")
                 }
                 Ok(Some(_)) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
@@ -244,10 +244,12 @@ async fn check_result<C: CampaignCore>(
     check_turn_map(gw, client, report.turn, report.map).await
 }
 
-async fn send(client: &mut Client, request_id: u32, answer: Answer) -> std::io::Result<()> {
+/// Send an answer in frame version `version` (W852: the version of the
+/// request; 1 where there is no request).
+async fn send(client: &mut Client, version: u8, request_id: u32, answer: Answer) -> std::io::Result<()> {
     let bytes = match answer {
-        Answer::Frame(kind, payload) => ext::encode(kind, request_id, &payload),
-        Answer::Error(code) => ext::encode(FrameType::Error, request_id, &[code as u8]),
+        Answer::Frame(kind, payload) => ext::encode_version(version, kind, request_id, &payload),
+        Answer::Error(code) => ext::encode_version(version, FrameType::Error, request_id, &[code as u8]),
     };
     let t = client.codec.get_mut();
     t.write_all(&bytes).await?;

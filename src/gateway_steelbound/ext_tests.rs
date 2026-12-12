@@ -44,7 +44,11 @@ fn frame_round_trip_and_layout() {
     let f = encode(FrameType::BotResultAck, 7, &[1]);
     let (frame, used) = decode(&f).unwrap().unwrap();
     assert_eq!(used, f.len());
-    assert_eq!(frame, Frame { kind: FrameType::BotResultAck, request_id: 7, payload: vec![1] });
+    assert_eq!(frame, Frame { version: 1, kind: FrameType::BotResultAck, request_id: 7, payload: vec![1] });
+    // W852: version 2 frames have the same header with version byte 2.
+    let f2 = encode_version(VERSION_2, FrameType::BotResultAck, 7, &[1]);
+    assert_eq!(&f2[..5], b"SBXF");
+    assert_eq!(decode(&f2).unwrap().unwrap().0, Frame { version: 2, kind: FrameType::BotResultAck, request_id: 7, payload: vec![1] });
     // Incomplete header / payload.
     assert_eq!(decode(&f[..11]), Ok(None));
     assert_eq!(decode(&f[..12]), Ok(None));
@@ -56,9 +60,14 @@ fn header_checks() {
     let mut b = good.clone();
     b[0] = b'X';
     assert_eq!(decode(&b), Err(FrameError::BadMagic));
+    for v in [0u8, 3, 0xFF] {
+        let mut b = good.clone();
+        b[4] = v;
+        assert_eq!(decode(&b), Err(FrameError::BadVersion), "version {v}");
+    }
     let mut b = good.clone();
     b[4] = 2;
-    assert_eq!(decode(&b), Err(FrameError::BadVersion));
+    assert!(decode(&b).unwrap().is_some(), "version 2 (W852) is read");
     for t in [0u8, 0x04, 0x7F, 0x80, 0x84, 0xFE] {
         let mut b = good.clone();
         b[5] = t;
@@ -159,25 +168,46 @@ fn bot_plan_response_round_trip_and_match() {
     let plan = BotPlan {
         plan_id: 42,
         table_version: 3,
-        sides: [PlanSide { power: 120, bot_vts: vec![7, 18] }, PlanSide { power: 300, bot_vts: vec![0, 0, 1] }],
+        sides: [
+            PlanSide { faction: Some(SideFaction::Prf), power: 120, bot_vts: vec![7, 18] },
+            PlanSide { faction: Some(SideFaction::Hsd), power: 300, bot_vts: vec![0, 0, 1] },
+        ],
     };
     assert!(plan_matches(&plan, &req));
-    let p = encode_bot_plan_resp(&plan);
-    assert_eq!(parse_bot_plan_resp(&p), Some(plan.clone()));
+    // W852: version 2 carries the faction of each side before its power.
+    let p = encode_bot_plan_resp(&plan, VERSION_2);
+    assert_eq!(&p[10..13], &[2, 0, 120], "side 0: PRF, power 120");
+    assert_eq!(parse_bot_plan_resp(&p, VERSION_2), Some(plan.clone()));
+    // Version 1 keeps the layout of W824 (old clients): no faction.
+    let p1 = encode_bot_plan_resp(&plan, VERSION);
+    assert_eq!(p1.len() + 2, p.len());
+    assert_eq!(&p1[10..12], &[0, 120]);
+    let mut no_faction = plan.clone();
+    no_faction.sides.iter_mut().for_each(|s| s.faction = None);
+    assert_eq!(parse_bot_plan_resp(&p1, VERSION), Some(no_faction));
+    assert_eq!(parse_bot_plan_resp(&p1, VERSION_2), None, "a version 1 payload is not a version 2 one");
+    let mut bad = p.clone();
+    bad[10] = 4;
+    assert_eq!(parse_bot_plan_resp(&bad, VERSION_2), None, "unknown faction");
+    let mut x = plan.clone();
+    x.sides.swap(0, 1);
+    x.sides[0].bot_vts = vec![7, 18];
+    x.sides[1].bot_vts = vec![0, 0, 1];
+    assert!(!plan_matches(&x, &req), "factions of the sides swapped");
     let mut x = plan.clone();
     x.sides[1].bot_vts.pop();
     assert!(!plan_matches(&x, &req), "fewer VTs than bot places");
     let mut x = plan.clone();
     x.sides[0].power = 301;
     assert!(!plan_matches(&x, &req));
-    assert_eq!(parse_bot_plan_resp(&encode_bot_plan_resp(&x)), None, "power above 300");
+    assert_eq!(parse_bot_plan_resp(&encode_bot_plan_resp(&x, VERSION_2), VERSION_2), None, "power above 300");
     let mut x = plan.clone();
     x.plan_id = 0;
     assert!(!plan_matches(&x, &req));
-    assert_eq!(parse_bot_plan_resp(&encode_bot_plan_resp(&x)), None, "plan id 0");
+    assert_eq!(parse_bot_plan_resp(&encode_bot_plan_resp(&x, VERSION_2), VERSION_2), None, "plan id 0");
     let mut x = plan.clone();
     x.sides[0].bot_vts[0] = 40;
-    assert_eq!(parse_bot_plan_resp(&encode_bot_plan_resp(&x)), None);
+    assert_eq!(parse_bot_plan_resp(&encode_bot_plan_resp(&x, VERSION_2), VERSION_2), None);
 }
 
 #[test]
@@ -270,8 +300,19 @@ fn fuzz_frames_and_payloads() {
         encode(FrameType::BotPlanResp, 4, &encode_bot_plan_resp(&BotPlan {
             plan_id: 9,
             table_version: 1,
-            sides: [PlanSide { power: 100, bot_vts: vec![7, 7] }, PlanSide { power: 100, bot_vts: vec![0, 0, 0] }],
-        })),
+            sides: [
+                PlanSide { faction: None, power: 100, bot_vts: vec![7, 7] },
+                PlanSide { faction: None, power: 100, bot_vts: vec![0, 0, 0] },
+            ],
+        }, VERSION)),
+        encode_version(VERSION_2, FrameType::BotPlanResp, 5, &encode_bot_plan_resp(&BotPlan {
+            plan_id: 9,
+            table_version: 1,
+            sides: [
+                PlanSide { faction: Some(SideFaction::Prf), power: 100, bot_vts: vec![7, 7] },
+                PlanSide { faction: Some(SideFaction::Hsd), power: 100, bot_vts: vec![0, 0, 0] },
+            ],
+        }, VERSION_2)),
     ];
     let (mut parsed, mut frames) = (0u32, 0u32);
     for i in 0..200_000u32 {
@@ -298,7 +339,7 @@ fn fuzz_frames_and_payloads() {
         if let Ok(Some((f, used))) = decode(&b) {
             frames += 1;
             assert!(used <= b.len() && f.payload.len() <= MAX_PAYLOAD);
-            assert_eq!(encode(f.kind, f.request_id, &f.payload), b[..used].to_vec());
+            assert_eq!(encode_version(f.version, f.kind, f.request_id, &f.payload), b[..used].to_vec());
             b = f.payload;
         } else if i % 2 == 0 {
             b = b.get(HEADER_LEN..).map(<[u8]>::to_vec).unwrap_or_default();
@@ -313,10 +354,13 @@ fn fuzz_frames_and_payloads() {
             assert_eq!(encode_bot_result(&r), b);
             assert!(r.bots.len() <= MAX_BOTS);
         }
-        if let Some(p) = parse_bot_plan_resp(&b) {
-            parsed += 1;
-            assert_eq!(encode_bot_plan_resp(&p), b);
-            assert!(p.sides.iter().all(|s| s.power <= MAX_POWER && s.bot_vts.len() <= SIDE_CAP));
+        for v in [VERSION, VERSION_2] {
+            if let Some(p) = parse_bot_plan_resp(&b, v) {
+                parsed += 1;
+                assert_eq!(encode_bot_plan_resp(&p, v), b);
+                assert!(p.sides.iter().all(|s| s.power <= MAX_POWER && s.bot_vts.len() <= SIDE_CAP));
+                assert!(p.sides.iter().all(|s| s.faction.is_some() == (v == VERSION_2)));
+            }
         }
         if let Some(c) = parse_side_counts(&b) {
             parsed += 1;

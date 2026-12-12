@@ -12,13 +12,13 @@ use super::{
     tests::{core_pool, test_pool},
 };
 use chrono::{Duration, TimeZone, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 // ---- Data ------------------------------------------------------------------
 
 /// The shop catalog of the migration (type, side, turn of release, name).
-fn shop() -> Vec<(u16, String, u16, String)> {
+pub(super) fn shop() -> Vec<(u16, String, u16, String)> {
     let sql = include_str!("../../sql/fork/shop_catalog.sql");
     let mut out = Vec::new();
     for line in sql.lines().map(str::trim).filter(|l| l.starts_with('(')) {
@@ -29,44 +29,45 @@ fn shop() -> Vec<(u16, String, u16, String)> {
     out
 }
 
-fn catalog() -> Vec<CatalogEntry> {
+pub(super) fn catalog() -> Vec<CatalogEntry> {
     shop()
         .into_iter()
         .filter_map(|(t, f, r, _)| Some(CatalogEntry { vt_type: t, side: PlanSide::parse(&f)?, release_turn: r }))
         .collect()
 }
 
-fn vt(name: &str) -> u16 {
+pub(super) fn vt(name: &str) -> u16 {
     shop().into_iter().find(|s| s.3 == name).unwrap_or_else(|| panic!("VT {name}")).0
 }
 
-fn name(t: u16) -> String {
+pub(super) fn name(t: u16) -> String {
     shop().into_iter().find(|s| s.0 == t).unwrap().3
 }
 
-fn value(t: u16) -> i32 {
+pub(super) fn value(t: u16) -> i32 {
     vt_data(t).unwrap().value
 }
 
-fn pid(n: u64) -> Uuid {
+pub(super) fn pid(n: u64) -> Uuid {
     Uuid::from_u64_pair(0x7E57, n)
 }
 
 /// A lobby side: players with their VT names and Elo, number of bots.
-fn side(s: PlanSide, humans: &[(&str, f64)], bots: u8, base: u64) -> (PlanSideRequest, Vec<(Uuid, f64)>) {
+pub(super) fn side(s: PlanSide, humans: &[(&str, f64)], bots: u8, base: u64) -> (PlanSideRequest, Vec<(Uuid, f64)>) {
     let hs: Vec<PlanHuman> =
         humans.iter().enumerate().map(|(i, (v, _))| PlanHuman { player_id: pid(base + i as u64), vt_type: vt(v) }).collect();
     let elo = humans.iter().enumerate().map(|(i, (_, e))| (pid(base + i as u64), *e)).collect();
     (PlanSideRequest { side: s, humans: hs, bot_slots: bots }, elo)
 }
 
-fn input(turn: u16, a: (PlanSideRequest, Vec<(Uuid, f64)>), b: (PlanSideRequest, Vec<(Uuid, f64)>)) -> PlanInput {
+pub(super) fn input(turn: u16, a: (PlanSideRequest, Vec<(Uuid, f64)>), b: (PlanSideRequest, Vec<(Uuid, f64)>)) -> PlanInput {
     let elo = a.1.iter().chain(b.1.iter()).copied().collect();
     PlanInput {
         request: BotPlanRequest { turn, sides: [a.0, b.0] },
         elo,
         catalog: catalog(),
         sorties: [HashMap::new(), HashMap::new()],
+        combat: None,
     }
 }
 
@@ -76,8 +77,10 @@ fn input(turn: u16, a: (PlanSideRequest, Vec<(Uuid, f64)>), b: (PlanSideRequest,
 fn strength_table_is_the_w738_curve() {
     let t = StrengthTable::parse(BUILTIN_TABLE).unwrap();
     // W840: c from the bot lab (W828), VT difference per member limited to +-50;
-    // W841: plan tolerance 0.5 percentage points (new version).
-    assert_eq!(t.version, "w738-pw8-w828-w841-2026-12-12");
+    // W841: plan tolerance 0.5 percentage points; W852: combat values (new version).
+    assert_eq!(t.version, "w738-pw8-w828-w841-w852-2026-12-12");
+    let cv = t.vt_combat.as_ref().expect("W852: [vt_combat]");
+    assert_eq!((cv.version.as_str(), cv.rate, cv.max_drift), ("w828-vorlaeufig-2026-12-12", 8.0, 400.0));
     assert_eq!(t.vt_factor, 3.5);
     assert_eq!(t.vt_diff_cap, 50.0);
     assert_eq!(t.plan_tolerance_pp, 0.5);
@@ -130,7 +133,13 @@ fn strength_table_refuses_broken_files() {
 /// (the table there was computed before the bot lab measured c; with c the
 /// Gen-1 VT sums of the two sides differ, HSD 10 against PRF 15/20 per VT).
 fn concept_table() -> StrengthTable {
-    StrengthTable { vt_factor: 0.0, ..table().clone() }
+    StrengthTable { vt_factor: 0.0, vt_combat: None, ..table().clone() }
+}
+
+/// W852: the built-in table without `[vt_combat]`: the VT part is `c` x value
+/// (the rule of W840 for tables without combat values).
+pub(super) fn c_table() -> StrengthTable {
+    StrengthTable { vt_combat: None, ..table().clone() }
 }
 
 /// One player per entry on side 0 (HSD) / side 1 (PRF), Gen-1 VTs, bots fill
@@ -182,8 +191,11 @@ fn bot_strength_table_of_the_concept() {
     assert!((p.win_chance - 0.64).abs() < 0.001);
     assert!(!p.at_limit);
     // With c = 3.5 the VT sums count: 30 against 60 = -10 per member, D = 100 - 35.
-    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    let p = compute_plan(&inp, &c_table(), pid(1)).unwrap();
     assert!((p.win_chance - win_chance(65.0)).abs() < 1e-12, "{}", p.win_chance);
+    // W852: with combat values both are Gen 1 (combat value 0): 64 % again.
+    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    assert!((p.win_chance - 0.64).abs() < 0.001, "{}", p.win_chance);
 }
 
 #[test]
@@ -221,31 +233,31 @@ fn assert_bots(p: &BotPlan, i: usize, want: &[&str], sum: i32) {
     assert_eq!(p.sides[i].vt_sum, sum, "side {i} sum");
 }
 
+/// W852: the lobbies of the §2.1 table with the efficient choice (combat
+/// values of the built-in table, equal weights): the bots fly the cheapest VTs
+/// of their side that reach 50 %. Where the players fly weak Gen 2 (combat
+/// value below Gen 1), the other side gets a weak Gen 2 bot to be weaker,
+/// because the strengths alone do not reach 50 % (rows 4 and 6).
 #[test]
 fn bot_vt_table_of_the_concept() {
     use PlanSide::*;
-    // §2.1 table (equal weights: no sorties yet).
-    let p = vts_case(8, (Hsd, &["Vitzh"], 2), (Prf, &[], 3), pid(1));
-    assert_bots(&p, 0, &["m-Vitzh", "m-Vitzh"], 30);
-    assert_bots(&p, 1, &["Decider Volcanic"; 3], 45);
-    let p = vts_case(8, (Prf, &["Quasar"], 2), (Hsd, &[], 3), pid(2));
-    assert_bots(&p, 0, &["Prominence M1", "Quasar"], 210);
-    assert_bots(&p, 1, &["Regal Dress A"; 3], 210);
-    let p = vts_case(8, (Hsd, &["Vitzh"], 2), (Prf, &["Quasar"], 2), pid(3));
-    assert_bots(&p, 0, &["Garpike", "Garpike"], 120);
-    assert_bots(&p, 1, &["Decider Volcanic", "Decider"], 120);
-    let p = vts_case(6, (Prf, &["Blade", "Prominence M1"], 1), (Hsd, &["Garpike"], 2), pid(4));
-    assert_bots(&p, 0, &["Prominence M1"], 115);
-    assert_bots(&p, 1, &["Scare Face A1", "Maelstrom"], 115);
-    let p = vts_case(7, (Rb, &["Colt"], 2), (Hsd, &["Regal Dress N"], 2), pid(5));
-    assert_bots(&p, 0, &["Sheepdog", "Siegeszug"], 119);
-    assert_bots(&p, 1, &["m-Vitzh", "Maelstrom"], 120);
-    let p = vts_case(5, (Prf, &["Jaralaccs N"], 2), (Hsd, &["Maelstrom", "Scare Face II"], 1), pid(6));
-    assert_bots(&p, 0, &["Blade", "Prominence M1"], 120);
-    assert_bots(&p, 1, &["Maelstrom"], 120);
-    let p = vts_case(1, (Hsd, &["Vitzh", "Vortex"], 1), (Prf, &["Falchion"], 2), pid(7));
-    assert_bots(&p, 0, &["Vortex"], 30);
-    assert_bots(&p, 1, &["Decider", "Decider"], 60);
+    type Row<'a> = (u16, (PlanSide, &'a [&'a str], u8), (PlanSide, &'a [&'a str], u8), &'a [&'a str], i32, &'a [&'a str], i32, (u16, u16));
+    let rows: [Row; 7] = [
+        (8, (Hsd, &["Vitzh"], 2), (Prf, &[], 3), &["Vitzh"; 2], 30, &["Decider Volcanic"; 3], 45, (100, 100)),
+        (8, (Prf, &["Quasar"], 2), (Hsd, &[], 3), &["Decider Volcanic"; 2], 115, &["Vitzh"; 3], 30, (100, 140)),
+        (8, (Hsd, &["Vitzh"], 2), (Prf, &["Quasar"], 2), &["Vitzh"; 2], 30, &["Decider Volcanic"; 2], 115, (130, 90)),
+        (6, (Prf, &["Blade", "Prominence M1"], 1), (Hsd, &["Garpike"], 2), &["Decider Volcanic"], 90, &["Vitzh", "Maelstrom"], 105, (140, 50)),
+        (7, (Rb, &["Colt"], 2), (Hsd, &["Regal Dress N"], 2), &["Colt"; 2], 42, &["Vitzh"; 2], 90, (130, 90)),
+        (5, (Prf, &["Jaralaccs N"], 2), (Hsd, &["Maelstrom", "Scare Face II"], 1), &["Decider Volcanic", "Blade"], 95, &["Vitzh"], 90, (60, 100)),
+        (1, (Hsd, &["Vitzh", "Vortex"], 1), (Prf, &["Falchion"], 2), &["Vitzh"], 30, &["Decider"; 2], 60, (100, 100)),
+    ];
+    for (n, (turn, a, b, bots_a, sum_a, bots_b, sum_b, strengths)) in rows.into_iter().enumerate() {
+        let p = vts_case(turn, a, b, pid(n as u64 + 1));
+        assert_bots(&p, 0, bots_a, sum_a);
+        assert_bots(&p, 1, bots_b, sum_b);
+        assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (Some(strengths.0), Some(strengths.1)), "row {}", n + 1);
+        assert!((p.win_chance - 0.5).abs() <= 0.005 + 1e-9, "row {}: {}", n + 1, p.win_chance);
+    }
 }
 
 #[test]
@@ -270,10 +282,10 @@ fn bot_vts_follow_the_rules() {
         }
     }
     // Turn 1: no Gen 2 at all.
-    let cands = candidates(&catalog(), Prf, 1, 85);
+    let cands = candidates(&catalog(), Prf, 1);
     assert_eq!(cands.iter().map(|c| name(c.vt_type)).collect::<Vec<_>>(), ["Falchion", "Decider"]);
     // RB before turn 3: nothing released.
-    assert!(candidates(&catalog(), Rb, 2, 20).is_empty());
+    assert!(candidates(&catalog(), Rb, 2).is_empty());
     let mut inp = input(2, side(Rb, &[("Colt", 1379.0)], 2, 1), side(Hsd, &[("Vitzh", 1379.0)], 2, 10));
     inp.request.sides[0].humans[0].vt_type = vt("Colt");
     assert_eq!(compute_plan(&inp, table(), pid(1)).unwrap_err(), BotPlanError::Invalid("a side with bots has no released VT"));
@@ -281,7 +293,7 @@ fn bot_vts_follow_the_rules() {
 
 #[test]
 fn weights_of_the_campaign() {
-    let cands = candidates(&catalog(), PlanSide::Prf, 6, 65);
+    let cands = candidates(&catalog(), PlanSide::Prf, 6);
     // No sorties: equal weights.
     let w = weights(&cands, &HashMap::new());
     assert!(w.values().all(|&x| (x - 1.0 / cands.len() as f64).abs() < 1e-12));
@@ -303,22 +315,34 @@ fn weights_of_the_campaign() {
     assert!((w[&vt("Rapier")] - 0.03).abs() < 1e-12);
     assert!((w[&vt("Prominence M3")] - MIN_WEIGHT_OTHER).abs() < 1e-12, "never flown");
 
-    // A PRF bot next to a player in a Blade gets Blade or M1 rather than a
-    // Decider Volcanic or a Rapier, with the same balance.
-    let lobby = |counts: HashMap<u16, u32>, opp: &str| {
-        let mut inp = input(6, side(PlanSide::Prf, &[("Blade", 1379.0)], 2, 1), side(PlanSide::Hsd, &[(opp, 1379.0)], 2, 10));
+    // W852: the weights decide between lineups of the same cost and strength.
+    // HSD has three Gen-1 types of value 10 (Vitzh, m-Vitzh, Vortex, combat
+    // value 0): without sorties the plan id draws, with the side's sorties the
+    // bots fly what HSD flies (Vortex 60 %), the balance unchanged.
+    let lobby = |counts: HashMap<u16, u32>, id: u64| {
+        let mut inp = input(8, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
         inp.sorties[0] = counts;
-        compute_plan(&inp, table(), pid(5)).unwrap()
+        compute_plan(&inp, table(), pid(id)).unwrap()
     };
-    let flat = lobby(HashMap::new(), "Scare Face");
-    assert_eq!(flat.sides[0].bot_vts, [vt("Decider Volcanic"); 2]);
-    let real = lobby(counts.clone(), "Scare Face");
-    assert_eq!(real.sides[0].bot_vts, [vt("Decider"); 2], "what PRF flies, 15 -> 20 each");
-    let flat = lobby(HashMap::new(), "Garpike");
-    assert_eq!(flat.sides[0].bot_vts, [vt("Rapier"); 2]);
-    let real = lobby(counts, "Garpike");
-    assert_eq!(real.sides[0].bot_vts, [vt("Prominence M1"); 2]);
-    assert_eq!(real.sides[0].vt_sum, real.sides[1].vt_sum, "balance kept: {real:?}");
+    let hsd = HashMap::from([(vt("Vortex"), 60), (vt("Vitzh"), 30), (vt("Maelstrom"), 10)]);
+    let mut drawn = HashSet::new();
+    for id in 0..16 {
+        let flat = lobby(HashMap::new(), id);
+        let real = lobby(hsd.clone(), id);
+        assert!(flat.sides[0].bot_vts.iter().all(|&t| value(t) == 10));
+        drawn.extend(flat.sides[0].bot_vts.iter().copied());
+        assert_eq!(real.sides[0].bot_vts, [vt("Vortex"); 2], "what HSD flies");
+        assert_eq!(
+            (real.sides[0].bot_strength, real.sides[1].bot_strength, real.win_chance),
+            (flat.sides[0].bot_strength, flat.sides[1].bot_strength, flat.win_chance)
+        );
+    }
+    assert!(drawn.len() > 1, "equal weights: a draw from the plan id, {drawn:?}");
+    // A weight never buys a dearer VT: PRF flies Decider (20) most, its bots stay Decider Volcanic (15).
+    let mut inp = input(6, side(PlanSide::Prf, &[("Blade", 1379.0)], 2, 1), side(PlanSide::Hsd, &[("Scare Face", 1379.0)], 2, 10));
+    inp.sorties[0] = counts;
+    let p = compute_plan(&inp, table(), pid(5)).unwrap();
+    assert!(p.sides[0].bot_vts.iter().all(|&t| t == vt("Decider Volcanic")), "{p:?}");
 
     // Window: 7 days back, not before the turn began.
     let now = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
@@ -333,15 +357,16 @@ fn weights_of_the_campaign() {
 /// Three players per side without bots, all 1379, with these VTs.
 fn humans_only(a: &str, b: &str) -> BotPlan {
     let inp = input(8, side(PlanSide::Hsd, &[(a, 1379.0); 3], 0, 1), side(PlanSide::Prf, &[(b, 1379.0); 3], 0, 10));
-    compute_plan(&inp, table(), pid(5)).unwrap()
+    compute_plan(&inp, &c_table(), pid(5)).unwrap()
 }
 
 #[test]
 fn plan_uses_c_3_5_with_the_limit() {
+    // W840 holds for tables without `[vt_combat]` (W852).
     // The plan carries the new table version.
     let p = humans_only("Regal Dress N", "Falchion");
-    assert_eq!(p.table_version, "w738-pw8-w828-w841-2026-12-12");
-    assert_eq!(plan_to_json(&p)["table_version"], "w738-pw8-w828-w841-2026-12-12");
+    assert_eq!(p.table_version, "w738-pw8-w828-w841-w852-2026-12-12");
+    assert_eq!(plan_to_json(&p)["table_version"], "w738-pw8-w828-w841-w852-2026-12-12");
     // 210 against 60: 50 per member = 175 Elo (at the limit, still linear).
     assert_eq!((p.sides[0].vt_sum, p.sides[1].vt_sum), (210, 60));
     assert!((p.win_chance - win_chance(175.0)).abs() < 1e-12, "{}", p.win_chance);
@@ -357,7 +382,7 @@ fn plan_uses_c_3_5_with_the_limit() {
             side(PlanSide::Hsd, &[("Vitzh", 1379.0); 3], 0, 1),
             side(PlanSide::Prf, &[("Prominence M3", 1379.0); 3], 0, 10),
         ),
-        table(),
+        &c_table(),
         pid(5),
     )
     .unwrap();
@@ -369,7 +394,7 @@ fn plan_uses_c_3_5_with_the_limit() {
     // stronger bots, the chance stays at 50 %.
     let inp =
         input(1, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[("Falchion", 1379.0)], 2, 10));
-    let p = compute_plan(&inp, table(), pid(9)).unwrap();
+    let p = compute_plan(&inp, &c_table(), pid(9)).unwrap();
     assert_eq!((p.sides[0].vt_sum, p.sides[1].vt_sum), (30, 60));
     assert!((p.win_chance - 0.5).abs() < 0.001, "{}", p.win_chance);
     assert!(p.sides[0].bot_strength > p.sides[1].bot_strength, "{p:?}");
@@ -384,13 +409,13 @@ fn plan_uses_c_3_5_with_the_limit() {
         (&[1550.0, 1550.0], &[]),
     ];
     for (a, b) in lobbies {
-        let p = strength_case(table(), a, b);
+        let p = strength_case(&c_table(), a, b);
         assert!((p.win_chance - 0.5).abs() < 0.005, "{a:?} vs {b:?}: {}", p.win_chance);
     }
 }
 
 /// W841: Vitzh + 2 bots against Falchion + 2 bots (the W840 probe), turn 1
-/// (Gen 1 only, VT sums 30/60) and turn 8 (VT sums 50/50): bot strengths and
+/// (Gen 1 only, VT sums 30/60) and turn 8 (VT sums 30/50 since W852): bot strengths and
 /// win chance (%) with the table's tolerance 0.5 pp and with 0 (before W841).
 fn tolerance_case(turn: u16, a: f64, b: f64, t: &StrengthTable, id: u64) -> BotPlan {
     let inp = input(turn, side(PlanSide::Hsd, &[("Vitzh", a)], 2, 1), side(PlanSide::Prf, &[("Falchion", b)], 2, 10));
@@ -399,7 +424,8 @@ fn tolerance_case(turn: u16, a: f64, b: f64, t: &StrengthTable, id: u64) -> BotP
 
 #[test]
 fn plan_tolerance_keeps_bots_near_the_players() {
-    let exact = StrengthTable { plan_tolerance_pp: 0.0, ..table().clone() };
+    let ct = c_table();
+    let exact = StrengthTable { plan_tolerance_pp: 0.0, ..c_table() };
     // (turn, Elo HSD, Elo PRF, VT sums, with 0.5 pp, with 0 pp): (strength HSD, strength PRF, win chance %).
     type Pick = (u16, u16, f64);
     let cases: [(u16, f64, f64, (i32, i32), Pick, Pick); 6] = [
@@ -407,14 +433,15 @@ fn plan_tolerance_keeps_bots_near_the_players() {
         (1, 1379.0, 1379.0, (30, 60), (130, 100, 49.91), (50, 20, 50.03)),
         (1, 1300.0, 1450.0, (30, 60), (140, 90, 49.95), (140, 90, 49.95)),
         (1, 1500.0, 1379.0, (30, 60), (150, 270, 50.38), (150, 290, 50.00)),
-        // Turn 8: equal VT sums, the first two unchanged; in the third the
-        // weaker PRF bots are within the tolerance and nearer the mean 1 439.5.
-        (8, 1379.0, 1379.0, (50, 50), (100, 100, 50.00), (100, 100, 50.00)),
-        (8, 1300.0, 1450.0, (50, 50), (110, 90, 50.04), (110, 90, 50.04)),
-        (8, 1500.0, 1379.0, (50, 50), (120, 270, 50.47), (120, 290, 50.09)),
+        // Turn 8 (W852: the cheapest bots, HSD Vitzh 10, PRF Decider Volcanic
+        // 15, VT sums 30/50): like turn 1 with the smaller VT difference; in the
+        // third the weaker PRF bots are within the tolerance and nearer the mean.
+        (8, 1379.0, 1379.0, (30, 50), (120, 100, 49.94), (50, 30, 50.02)),
+        (8, 1300.0, 1450.0, (30, 50), (130, 90, 49.98), (130, 90, 49.98)),
+        (8, 1500.0, 1379.0, (30, 50), (140, 270, 50.41), (140, 290, 50.03)),
     ];
     for (turn, a, b, sums, tol, old) in cases {
-        for (t, want) in [(table(), tol), (&exact, old)] {
+        for (t, want) in [(&ct, tol), (&exact, old)] {
             let p = tolerance_case(turn, a, b, t, 9);
             let what = format!("turn {turn}, {a} vs {b}, tolerance {}", t.plan_tolerance_pp);
             assert_eq!((p.sides[0].vt_sum, p.sides[1].vt_sum), sums, "{what}");
@@ -425,15 +452,15 @@ fn plan_tolerance_keeps_bots_near_the_players() {
     }
     // Determinism: the strength does not depend on the plan id, the same id
     // gives the same plan, and the stored input gives it back.
-    let first = tolerance_case(1, 1379.0, 1379.0, table(), 0);
+    let first = tolerance_case(1, 1379.0, 1379.0, &ct, 0);
     for n in 0..16 {
-        let p = tolerance_case(1, 1379.0, 1379.0, table(), n);
-        assert_eq!(p, tolerance_case(1, 1379.0, 1379.0, table(), n));
+        let p = tolerance_case(1, 1379.0, 1379.0, &ct, n);
+        assert_eq!(p, tolerance_case(1, 1379.0, 1379.0, &ct, n));
         assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (first.sides[0].bot_strength, first.sides[1].bot_strength));
         assert_eq!(p.win_chance, first.win_chance);
         let inp = input(1, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[("Falchion", 1379.0)], 2, 10));
         let back = input_from_json(&serde_json::from_str(&input_to_json(&inp).to_string()).unwrap()).unwrap();
-        assert_eq!(compute_plan(&back, table(), pid(n)).unwrap(), p);
+        assert_eq!(compute_plan(&back, &ct, pid(n)).unwrap(), p);
     }
 }
 
@@ -589,9 +616,10 @@ async fn db_bot_plan_is_stored_and_recomputed() {
     .unwrap();
     assert_eq!((n, version.as_str(), limit, host), (1, table().version.as_str(), plan.at_limit, Some(a.player_id)));
     assert!((chance - plan.win_chance).abs() < 1e-12);
-    // Two veterans without a rating, Gen 1 against Gen 1: 50 % (with c = 3.5
-    // the bot strengths also even out the VT sums of the two sides, W840).
-    assert!((plan.win_chance - 0.5).abs() < 0.005, "{}", plan.win_chance);
+    // Two veterans without a rating, Gen 1 against Gen 1: 50 % within the
+    // plan tolerance (W852: with the combat values tracked in this database by
+    // the other tests; the bot strengths even out the difference).
+    assert!((plan.win_chance - 0.5).abs() * 100.0 < table().plan_tolerance_pp + 0.05, "{}", plan.win_chance);
     assert!(plan.sides.iter().all(|s| s.bot_strength.is_some()));
 
     // Recompute from the stored input: the same plan.
@@ -670,8 +698,8 @@ async fn db_calibration_report_is_written_for_admins() {
         fought_at: Utc::now(),
         plan_id: Some(plan.plan_id),
         sides: [
-            super::rating::RatedSide { humans: vec![a], bots: 2, bot_strength: plan.sides[0].bot_strength, vt_sum: plan.sides[0].vt_sum },
-            super::rating::RatedSide { humans: vec![], bots: 3, bot_strength: plan.sides[1].bot_strength, vt_sum: plan.sides[1].vt_sum },
+            super::rating::RatedSide { humans: vec![a], bots: 2, bot_strength: plan.sides[0].bot_strength, vt_sum: plan.sides[0].vt_sum, vt_types: Vec::new() },
+            super::rating::RatedSide { humans: vec![], bots: 3, bot_strength: plan.sides[1].bot_strength, vt_sum: plan.sides[1].vt_sum, vt_types: Vec::new() },
         ],
         outcome: super::rating::Outcome::Won(0),
     };

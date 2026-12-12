@@ -437,7 +437,7 @@ async fn db_bot_plan_catalog_uses_the_release_of_the_turn() {
                 PlanSide::Prf => Faction::Prf,
                 PlanSide::Rb => Faction::Rb,
             };
-            for v in bot_plan::candidates(&rules, side, turn, 1000) {
+            for v in bot_plan::candidates(&rules, side, turn) {
                 let (_, _, class, ct) = shop.iter().find(|s| i32::from(s.0) == i32::from(v.vt_type)).unwrap();
                 assert!(economy::released(VtClass::from_db(class).unwrap(), f, *ct, turn as i16), "turn {turn}: {}", v.vt_type);
             }
@@ -446,8 +446,8 @@ async fn db_bot_plan_catalog_uses_the_release_of_the_turn() {
     // RB has nothing before turn 3 under the rules (upstream: Yellow Jacket,
     // catalog turn 4, and the Colts from 3, so also nothing in turn 2), and
     // HSD's Rapier-class weak Gen 2 from turn 4, never in turn 3.
-    assert!(bot_plan::candidates(&rules, PlanSide::Rb, 2, 1000).is_empty());
-    assert!(bot_plan::candidates(&rules, PlanSide::Hsd, 3, 1000).iter().all(|v| v.generation == 1));
+    assert!(bot_plan::candidates(&rules, PlanSide::Rb, 2).is_empty());
+    assert!(bot_plan::candidates(&rules, PlanSide::Hsd, 3).iter().all(|v| v.generation == 1));
 }
 
 // ---- One round in time lapse: purchases, pairing, Elo, turn change ---------------------

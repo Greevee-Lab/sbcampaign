@@ -17,11 +17,15 @@
 //! | offset | size | field |
 //! |---|---|---|
 //! | 0 | 4 | magic `SBXF` |
-//! | 4 | 1 | version = 1 |
+//! | 4 | 1 | version 1 or 2 (W852) |
 //! | 5 | 1 | [`FrameType`] |
 //! | 6 | 4 | request id (chosen by the client, echoed by the server) |
 //! | 10 | 2 | payload length `n`, at most [`MAX_PAYLOAD`] |
 //! | 12 | n | payload |
+//!
+//! Version 2 (W852) differs only in `bot_plan_resp`: each side starts with
+//! `u8 faction` (1 HSD, 2 PRF, 3 RB). The server answers every frame in the
+//! version of the request, so a version 1 client keeps its layout.
 //!
 //! The header is checked before any payload byte is read: wrong magic,
 //! version or type, or a length above the limit end the connection (after an
@@ -44,7 +48,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// Prelude flag: this connection speaks the extension channel.
 pub const PRELUDE_FLAG_EXT: u8 = 0x01;
 pub const MAGIC: &[u8; 4] = b"SBXF";
+/// Frame version 1 (W824).
 pub const VERSION: u8 = 1;
+/// Frame version 2 (W852): `bot_plan_resp` with the faction per side.
+pub const VERSION_2: u8 = 2;
+/// Highest frame version the server reads.
+pub const VERSION_MAX: u8 = VERSION_2;
 pub const HEADER_LEN: usize = 12;
 /// Largest payload of any frame type (the biggest real one is 86 bytes).
 pub const MAX_PAYLOAD: usize = 256;
@@ -112,6 +121,8 @@ pub enum ErrorCode {
 /// One frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    /// 1 or 2 (W852); answers use the version of the request.
+    pub version: u8,
     pub kind: FrameType,
     pub request_id: u32,
     pub payload: Vec<u8>,
@@ -132,12 +143,13 @@ pub enum ReadError {
     Io,
 }
 
-/// Check a header. Returns type, request id and payload length.
-pub fn parse_header(h: &[u8; HEADER_LEN]) -> Result<(FrameType, u32, usize), FrameError> {
+/// Check a header. Returns version, type, request id and payload length.
+pub fn parse_header(h: &[u8; HEADER_LEN]) -> Result<(u8, FrameType, u32, usize), FrameError> {
     if &h[..4] != MAGIC {
         return Err(FrameError::BadMagic);
     }
-    if h[4] != VERSION {
+    let version = h[4];
+    if !(VERSION..=VERSION_MAX).contains(&version) {
         return Err(FrameError::BadVersion);
     }
     let kind = FrameType::from_u8(h[5]).ok_or(FrameError::UnknownType)?;
@@ -146,7 +158,7 @@ pub fn parse_header(h: &[u8; HEADER_LEN]) -> Result<(FrameType, u32, usize), Fra
     if len > MAX_PAYLOAD {
         return Err(FrameError::TooLong);
     }
-    Ok((kind, id, len))
+    Ok((version, kind, id, len))
 }
 
 /// Read one frame. The payload buffer is allocated only after the header
@@ -154,26 +166,33 @@ pub fn parse_header(h: &[u8; HEADER_LEN]) -> Result<(FrameType, u32, usize), Fra
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Frame, ReadError> {
     let mut h = [0u8; HEADER_LEN];
     r.read_exact(&mut h).await.map_err(|_| ReadError::Io)?;
-    let (kind, request_id, len) = parse_header(&h).map_err(ReadError::Frame)?;
+    let (version, kind, request_id, len) = parse_header(&h).map_err(ReadError::Frame)?;
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload).await.map_err(|_| ReadError::Io)?;
-    Ok(Frame { kind, request_id, payload })
+    Ok(Frame { version, kind, request_id, payload })
 }
 
 /// Decode one frame from a byte slice (for clients and tests): `Ok(None)` =
 /// incomplete, otherwise the frame and the bytes it used.
 pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
     let Some(h) = buf.get(..HEADER_LEN) else { return Ok(None) };
-    let (kind, request_id, len) = parse_header(h.try_into().expect("12 bytes"))?;
+    let (version, kind, request_id, len) = parse_header(h.try_into().expect("12 bytes"))?;
     let Some(payload) = buf.get(HEADER_LEN..HEADER_LEN + len) else { return Ok(None) };
-    Ok(Some((Frame { kind, request_id, payload: payload.to_vec() }, HEADER_LEN + len)))
+    Ok(Some((Frame { version, kind, request_id, payload: payload.to_vec() }, HEADER_LEN + len)))
 }
 
+/// A version 1 frame.
 pub fn encode(kind: FrameType, request_id: u32, payload: &[u8]) -> Vec<u8> {
+    encode_version(VERSION, kind, request_id, payload)
+}
+
+/// A frame of the given version (1 or 2).
+pub fn encode_version(version: u8, kind: FrameType, request_id: u32, payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() <= MAX_PAYLOAD, "extension payload above MAX_PAYLOAD");
+    assert!((VERSION..=VERSION_MAX).contains(&version), "unknown extension frame version");
     let mut f = Vec::with_capacity(HEADER_LEN + payload.len());
     f.extend_from_slice(MAGIC);
-    f.push(VERSION);
+    f.push(version);
     f.push(kind as u8);
     f.extend_from_slice(&request_id.to_be_bytes());
     f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -292,21 +311,29 @@ pub fn encode_bot_plan_req(r: &BotPlanRequest) -> Vec<u8> {
     p
 }
 
-/// Does a plan fit its request? (the core must answer exactly what was asked)
+/// Does a plan fit its request? (the core must answer exactly what was asked;
+/// W852: with the faction of each side as requested)
 pub fn plan_matches(plan: &BotPlan, req: &BotPlanRequest) -> bool {
     plan.plan_id != 0
         && plan.sides.iter().zip(&req.sides).all(|(s, r)| {
-            s.power <= MAX_POWER && s.bot_vts.len() == r.bot_slots as usize && s.bot_vts.iter().all(|&v| vt_playable(v))
+            s.power <= MAX_POWER
+                && s.bot_vts.len() == r.bot_slots as usize
+                && s.bot_vts.iter().all(|&v| vt_playable(v))
+                && s.faction == Some(r.faction)
         })
 }
 
 /// `bot_plan_resp` payload: `u64 plan_id, u16 table_version`, then two sides,
-/// each `u16 power (0..300), u8 n_bots, n_bots x u16 vt_type`.
-pub fn encode_bot_plan_resp(plan: &BotPlan) -> Vec<u8> {
+/// each (version 2: `u8 faction`,) `u16 power (0..300), u8 n_bots, n_bots x
+/// u16 vt_type`. Version 2 needs the faction of both sides.
+pub fn encode_bot_plan_resp(plan: &BotPlan, version: u8) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&plan.plan_id.to_be_bytes());
     p.extend_from_slice(&plan.table_version.to_be_bytes());
     for s in &plan.sides {
+        if version >= VERSION_2 {
+            p.push(s.faction.expect("version 2 plan answer without a faction") as u8);
+        }
         p.extend_from_slice(&s.power.to_be_bytes());
         p.push(s.bot_vts.len() as u8);
         for v in &s.bot_vts {
@@ -316,11 +343,13 @@ pub fn encode_bot_plan_resp(plan: &BotPlan) -> Vec<u8> {
     p
 }
 
-pub fn parse_bot_plan_resp(p: &[u8]) -> Option<BotPlan> {
+/// Read a `bot_plan_resp` of the given frame version (version 1: no faction).
+pub fn parse_bot_plan_resp(p: &[u8], version: u8) -> Option<BotPlan> {
     let mut c = Cursor { b: p };
     let plan_id = c.u64()?;
     let table_version = c.u16()?;
     let mut side = || -> Option<PlanSide> {
+        let faction = if version >= VERSION_2 { Some(SideFaction::from_u8(c.u8()?)?) } else { None };
         let power = c.u16()?;
         let n = c.u8()? as usize;
         if power > MAX_POWER || n > SIDE_CAP {
@@ -334,7 +363,7 @@ pub fn parse_bot_plan_resp(p: &[u8]) -> Option<BotPlan> {
             }
             bot_vts.push(v);
         }
-        Some(PlanSide { power, bot_vts })
+        Some(PlanSide { faction, power, bot_vts })
     };
     let a = side()?;
     let b = side()?;

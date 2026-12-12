@@ -643,6 +643,8 @@ pub struct BattleBots {
     pub strength: [Option<u16>; 2],
     /// Sum of the VT values of the bots per side.
     pub vt_sum: [i32; 2],
+    /// W852: VT types of the bots per side (sorted), for the combat values.
+    pub vt_types: [Vec<u16>; 2],
 }
 
 /// The counted bot result of a battle.
@@ -655,16 +657,20 @@ pub async fn counted_for(c: &mut PgConnection, battle_id: i64) -> Result<Option<
     .fetch_optional(&mut *c)
     .await?;
     let Some((result_id, plan_id, s0, s1, st0, st1)) = row else { return Ok(None) };
-    let bots: Vec<(i16, i16)> = sqlx::query_as("SELECT side, vt_type FROM bot_result_bot WHERE result_id = $1")
+    let bots: Vec<(i16, i16)> = sqlx::query_as("SELECT side, vt_type FROM bot_result_bot WHERE result_id = $1 ORDER BY side, vt_type")
         .bind(result_id)
         .fetch_all(&mut *c)
         .await?;
     let mut count = [0u8; 2];
     let mut vt_sum = [0i32; 2];
+    let mut vt_types: [Vec<u16>; 2] = [Vec::new(), Vec::new()];
     for (side, vt) in bots {
         let i = side.clamp(0, 1) as usize;
         count[i] += 1;
         vt_sum[i] += u16::try_from(vt).ok().and_then(bot_plan::vt_data).map_or(0, |v| v.value);
+        if let Ok(t) = u16::try_from(vt) {
+            vt_types[i].push(t);
+        }
     }
     let strength = [st0, st1].map(|s| s.and_then(|x| u16::try_from(x).ok()));
     Ok(Some(BattleBots {
@@ -673,5 +679,6 @@ pub async fn counted_for(c: &mut PgConnection, battle_id: i64) -> Result<Option<
         count,
         strength: [0, 1].map(|i| if count[i] > 0 { strength[i] } else { None }),
         vt_sum,
+        vt_types,
     }))
 }

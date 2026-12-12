@@ -264,6 +264,7 @@ fn bot_result_elo_with_bot_anchors() {
         count: [3, 2],
         strength: [Some(100), Some(100)],
         vt_sum: [60, 20],
+        vt_types: [vec![7, 7, 7], vec![0, 0]],
     };
     let b = battle::rated_battle(1, at, Some("hsd"), false, &pilots, Some(&bots)).unwrap();
     assert_eq!(b.plan_id, Some(Uuid::from_u128(42)));
@@ -271,7 +272,9 @@ fn bot_result_elo_with_bot_anchors() {
     assert_eq!((b.sides[0].humans.clone(), b.sides[0].bots, b.sides[0].bot_strength), (vec![HOST], 2, Some(100)));
     assert_eq!((b.sides[1].humans.len(), b.sides[1].bots, b.sides[1].bot_strength), (0, 3, Some(100)));
     assert_eq!((b.sides[0].vt_sum, b.sides[1].vt_sum), (10 + 20, 60));
-    let u = rating::rate_battle(table, &b, &HashMap::new()).unwrap();
+    // The rule of W840 (a table without `[vt_combat]`, W852): c x value.
+    let ct = super::bot_strength::StrengthTable { vt_combat: None, ..table.clone() };
+    let u = rating::rate_battle(&ct, &b, &HashMap::new(), None).unwrap();
     assert_eq!(u.len(), 1, "bots are anchors, never rated");
     // Equal teams; the VT sums 30 against 60 (3 per side) give c x (-10) =
     // -35 Elo with c = 3.5 (W840): E = 45.0 %, a win +22.0, a draw +2.0.
@@ -280,18 +283,23 @@ fn bot_result_elo_with_bot_anchors() {
     assert!((e - 0.4498).abs() < 1e-4, "{e}");
     assert!((u[0].after - (1379.0 + 40.0 * (1.0 - e))).abs() < 1e-9, "{}", u[0].after);
     let draw = battle::rated_battle(1, at, None, true, &pilots, Some(&bots)).unwrap();
-    let u = rating::rate_battle(table, &draw, &HashMap::new()).unwrap();
+    let u = rating::rate_battle(&ct, &draw, &HashMap::new(), None).unwrap();
     assert!((u[0].after - (1379.0 + 40.0 * (0.5 - e))).abs() < 1e-9);
     // Without c (the concept's example before the bot lab): 50 %, +20, draw 0.
-    let c0 = super::bot_strength::StrengthTable { vt_factor: 0.0, ..table.clone() };
-    let u = rating::rate_battle(&c0, &b, &HashMap::new()).unwrap();
+    let c0 = super::bot_strength::StrengthTable { vt_factor: 0.0, ..ct.clone() };
+    let u = rating::rate_battle(&c0, &b, &HashMap::new(), None).unwrap();
     assert!((u[0].expected - 0.5).abs() < 1e-9);
     assert!((u[0].after - (1379.0 + 20.0)).abs() < 1e-9, "{}", u[0].after);
     // A strong player (1600, not provisional) against the same bots: E > 50 %, a win brings less.
     let strong: HashMap<Uuid, PlayerRating> =
         [(HOST, PlayerRating { rating: 1600.0, games: 50, provisional_left: 0, updated_at: Some(at) })].into();
-    let u = rating::rate_battle(table, &b, &strong).unwrap();
+    let u = rating::rate_battle(&ct, &b, &strong, None).unwrap();
     assert!(u[0].expected > 0.5 && u[0].after - 1600.0 < 10.0, "{u:?}");
+    // W852: with combat values (built-in table) the VT types count, not the
+    // values: Vitzh + 2 Vitzh against 3 Decider are all Gen 1 (0) -> 50 %.
+    assert_eq!((b.sides[0].vt_types.clone(), b.sides[1].vt_types.clone()), (vec![0, 0, 0], vec![7, 7, 7]));
+    let u = rating::rate_battle(table, &b, &HashMap::new(), None).unwrap();
+    assert!((u[0].expected - 0.5).abs() < 1e-12, "{}", u[0].expected);
 }
 
 // ---- Database helpers ------------------------------------------------------------
@@ -320,7 +328,7 @@ pub(super) async fn store_plan(
             PlanSideRequest { side: sides[1], humans: vec![], bot_slots: bots[1] },
         ],
     };
-    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()] };
+    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()], combat: None };
     let plan_id = loop {
         let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(&mut *c).await.unwrap();
         if bot_plan::wire_id_of(id) != 0 {
@@ -399,7 +407,7 @@ pub(super) async fn report(c: &mut PgConnection, key: (i16, i16, i16), player: U
     id
 }
 
-async fn account(c: &mut PgConnection, player: Uuid, faction: &str) {
+pub(super) async fn account(c: &mut PgConnection, player: Uuid, faction: &str) {
     let mut pilot = vec![0u8; checks::SP_OFFSET + 8];
     checks::set_sp(&mut pilot, 40_000);
     sqlx::query("INSERT INTO accounts (xuid, faction, pilot) VALUES ($1, $2::faction, $3)")

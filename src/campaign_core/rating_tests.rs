@@ -23,7 +23,7 @@ fn t0() -> DateTime<Utc> {
 }
 
 fn side(humans: &[Uuid], bots: u8, strength: Option<u16>) -> RatedSide {
-    RatedSide { humans: humans.to_vec(), bots, bot_strength: strength, vt_sum: 0 }
+    RatedSide { humans: humans.to_vec(), bots, bot_strength: strength, vt_sum: 0, vt_types: Vec::new() }
 }
 
 fn battle(id: i64, at: DateTime<Utc>, a: RatedSide, b: RatedSide, outcome: Outcome) -> RatedBattle {
@@ -47,18 +47,18 @@ fn elo_examples_of_the_concept() {
     let me = pid(1);
     let b = |o| battle(1, t0(), side(&[me], 2, Some(100)), side(&[], 3, Some(100)), o);
     let before = HashMap::from([(me, established(1379.0))]);
-    let win = rate_battle(t, &b(Outcome::Won(0)), &before).unwrap();
+    let win = rate_battle(t, &b(Outcome::Won(0)), &before, None).unwrap();
     assert_eq!(win.len(), 1, "bots are anchors, only the player changes");
     assert_eq!(win[0].expected, 0.5);
     assert_eq!(win[0].after - win[0].before, 10.0, "win +10");
-    let loss = rate_battle(t, &b(Outcome::Won(1)), &before).unwrap();
+    let loss = rate_battle(t, &b(Outcome::Won(1)), &before, None).unwrap();
     assert_eq!(loss[0].after - loss[0].before, -10.0, "loss -10");
-    let draw = rate_battle(t, &b(Outcome::Draw), &before).unwrap();
+    let draw = rate_battle(t, &b(Outcome::Draw), &before, None).unwrap();
     assert_eq!(draw[0].after, draw[0].before, "draw at 50 %: no change");
     // New pilots: +-20 (K 40), starting at the veteran (1379).
-    let new = rate_battle(t, &b(Outcome::Won(0)), &HashMap::new()).unwrap();
+    let new = rate_battle(t, &b(Outcome::Won(0)), &HashMap::new(), None).unwrap();
     assert_eq!((new[0].before, new[0].after, new[0].k), (1379.0, 1399.0, 40.0));
-    let new = rate_battle(t, &b(Outcome::Won(1)), &HashMap::new()).unwrap();
+    let new = rate_battle(t, &b(Outcome::Won(1)), &HashMap::new(), None).unwrap();
     assert_eq!(new[0].after, 1359.0);
 
     // Three players per side without bots, mean 1450 against 1350 (E = 64 %):
@@ -72,7 +72,7 @@ fn elo_examples_of_the_concept() {
     for (p, r) in c.iter().zip([1300.0, 1350.0, 1400.0]) {
         before.insert(*p, established(r));
     }
-    let fav = |o| rate_battle(t, &battle(2, t0(), side(&a, 0, None), side(&c, 0, None), o), &before).unwrap();
+    let fav = |o| rate_battle(t, &battle(2, t0(), side(&a, 0, None), side(&c, 0, None), o), &before, None).unwrap();
     let won = fav(Outcome::Won(0));
     let e = update_of(&won, a[0]).expected;
     assert!((e - 0.640).abs() < 0.001, "E = {e}");
@@ -99,7 +99,7 @@ fn team_strength_uses_bot_anchors() {
     let a = pid(30);
     let b = pid(31);
     let before = HashMap::from([(a, established(1500.0)), (b, established(1300.0))]);
-    let u = rate_battle(t, &battle(3, t0(), side(&[a], 2, Some(100)), side(&[b], 2, Some(300)), Outcome::Won(0)), &before).unwrap();
+    let u = rate_battle(t, &battle(3, t0(), side(&[a], 2, Some(100)), side(&[b], 2, Some(300)), Outcome::Won(0)), &before, None).unwrap();
     let ta = (1500.0 + 2.0 * 1379.0) / 3.0;
     let tb = (1300.0 + 2.0 * 1475.0) / 3.0;
     let e = 1.0 / (1.0 + 10f64.powf(-(ta - tb) / 400.0));
@@ -108,6 +108,14 @@ fn team_strength_uses_bot_anchors() {
     // With a VT factor c the VT sums count (the bot VT sums are equal here).
     assert_eq!(expectation(1400.0, 1400.0, 0.0, 50.0, [120, 60], 3.0), 0.5);
     assert!(expectation(1400.0, 1400.0, 1.0, 50.0, [120, 60], 3.0) > 0.5);
+}
+
+/// The built-in table without `[vt_combat]` (W852): the VT part is `c` x
+/// value, the rule of W840 for tables without combat values.
+fn c_table() -> super::bot_strength::StrengthTable {
+    let mut t = table().clone();
+    t.vt_combat = None;
+    t
 }
 
 /// A side with VT sum `vt` (the other fields as [`side`]).
@@ -119,7 +127,7 @@ fn side_vt(humans: &[Uuid], bots: u8, strength: Option<u16>, vt: i32) -> RatedSi
 /// difference per member at +-50 value points (W840).
 #[test]
 fn vt_factor_example_of_the_concept_with_c_3_5() {
-    let t = table();
+    let t = &c_table();
     assert_eq!((t.vt_factor, t.vt_diff_cap), (3.5, 50.0));
     // W828: 10 value points per member = 35 Elo, about 5 percentage points.
     let e = expectation(1379.0, 1379.0, t.vt_factor, t.vt_diff_cap, [60, 30], 3.0);
@@ -138,7 +146,7 @@ fn vt_factor_example_of_the_concept_with_c_3_5() {
         before.insert(*p, established(r));
     }
     let fav = |vt: [i32; 2], o| {
-        rate_battle(t, &battle(5, t0(), side_vt(&a, 0, None, vt[0]), side_vt(&c, 0, None, vt[1]), o), &before).unwrap()
+        rate_battle(t, &battle(5, t0(), side_vt(&a, 0, None, vt[0]), side_vt(&c, 0, None, vt[1]), o), &before, None).unwrap()
     };
     let won = fav([90, 90], Outcome::Won(0));
     let u = update_of(&won, a[0]);
@@ -164,7 +172,7 @@ fn vt_factor_example_of_the_concept_with_c_3_5() {
 
 #[test]
 fn vt_difference_is_limited_to_50_per_member() {
-    let t = table();
+    let t = &c_table();
     let ex = |vt: [i32; 2], size: f64| expectation(1400.0, 1400.0, t.vt_factor, t.vt_diff_cap, vt, size);
     // Up to the limit linear: 48 per member (the largest measured, W828) = 168 Elo.
     assert!((ex([144, 0], 3.0) - win_chance(3.5 * 48.0)).abs() < 1e-12);
@@ -186,7 +194,7 @@ fn vt_difference_is_limited_to_50_per_member() {
     let before = HashMap::from([(me, established(1379.0))]);
     let rate = |vt: [i32; 2]| {
         let b = battle(7, t0(), side_vt(&[me], 2, Some(100), vt[0]), side_vt(&[], 3, Some(100), vt[1]), Outcome::Won(1));
-        rate_battle(t, &b, &before).unwrap().remove(0)
+        rate_battle(t, &b, &before, None).unwrap().remove(0)
     };
     let (sixty, fifty) = (rate([200, 20]), rate([170, 20]));
     assert_eq!((sixty.expected, sixty.after), (fifty.expected, fifty.after));
@@ -202,7 +210,7 @@ fn provisional_phase_and_return_after_eight_weeks() {
     let mut at = t0();
     let play = |r: &mut Option<PlayerRating>, at: DateTime<Utc>| -> f64 {
         let before: HashMap<Uuid, PlayerRating> = r.iter().map(|x| (me, *x)).collect();
-        let u = rate_battle(t, &battle(4, at, side(&[me], 2, Some(100)), side(&[], 3, Some(100)), Outcome::Won(0)), &before)
+        let u = rate_battle(t, &battle(4, at, side(&[me], 2, Some(100)), side(&[], 3, Some(100)), Outcome::Won(0)), &before, None)
             .unwrap()
             .remove(0);
         *r = Some(PlayerRating { rating: u.after, games: u.games, provisional_left: u.provisional_left, updated_at: Some(at) });
@@ -249,7 +257,7 @@ fn bad_battles_are_refused() {
         battle(5, t0(), side(&[a], 2, Some(100)), side(&[], 3, Some(100)), Outcome::Won(2)),
     ];
     for b in cases {
-        assert!(matches!(rate_battle(t, &b, &HashMap::new()), Err(RatingError::Invalid(5, _))), "{b:?}");
+        assert!(matches!(rate_battle(t, &b, &HashMap::new(), None), Err(RatingError::Invalid(5, _))), "{b:?}");
     }
 }
 
