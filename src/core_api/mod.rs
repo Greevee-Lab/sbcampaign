@@ -26,6 +26,7 @@ pub mod dispatch;
 pub mod ext;
 pub mod gateway;
 pub mod names;
+pub mod pilot;
 pub mod profile;
 pub mod net;
 pub mod transport;

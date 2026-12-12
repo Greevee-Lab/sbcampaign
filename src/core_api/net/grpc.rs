@@ -5,16 +5,16 @@ use super::{
     pb,
     service::{ApiError, Caller, Code, CoreApi},
 };
-use crate::core_api::profile::ProfileCore;
+use crate::core_api::pilot::CoreStore;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
 /// Largest accepted request message.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
-pub struct Grpc<S: ProfileCore>(pub Arc<CoreApi<S>>);
+pub struct Grpc<S: CoreStore>(pub Arc<CoreApi<S>>);
 
-impl<S: ProfileCore> Clone for Grpc<S> {
+impl<S: CoreStore> Clone for Grpc<S> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -41,7 +41,7 @@ fn caller<T>(req: &Request<T>) -> Caller {
 }
 
 #[tonic::async_trait]
-impl<S: ProfileCore> pb::identity_service_server::IdentityService for Grpc<S> {
+impl<S: CoreStore> pb::identity_service_server::IdentityService for Grpc<S> {
     async fn resolve_identity(
         &self,
         req: Request<pb::ResolveIdentityRequest>,
@@ -52,7 +52,7 @@ impl<S: ProfileCore> pb::identity_service_server::IdentityService for Grpc<S> {
 }
 
 #[tonic::async_trait]
-impl<S: ProfileCore> pb::player_service_server::PlayerService for Grpc<S> {
+impl<S: CoreStore> pb::player_service_server::PlayerService for Grpc<S> {
     async fn get_player(&self, req: Request<pb::GetPlayerRequest>) -> Result<Response<pb::GetPlayerResponse>, Status> {
         let c = caller(&req);
         self.0.get_player(&c, req.into_inner()).await.map(Response::new).map_err(status)
@@ -76,7 +76,7 @@ impl<S: ProfileCore> pb::player_service_server::PlayerService for Grpc<S> {
 }
 
 #[tonic::async_trait]
-impl<S: ProfileCore> pb::admin_service_server::AdminService for Grpc<S> {
+impl<S: CoreStore> pb::admin_service_server::AdminService for Grpc<S> {
     async fn set_identity_suspended(
         &self,
         req: Request<pb::SetIdentitySuspendedRequest>,
@@ -86,13 +86,33 @@ impl<S: ProfileCore> pb::admin_service_server::AdminService for Grpc<S> {
     }
 }
 
+#[tonic::async_trait]
+impl<S: CoreStore> pb::campaign_service_server::CampaignService for Grpc<S> {
+    async fn get_pilot_campaign(
+        &self,
+        req: Request<pb::GetPilotCampaignRequest>,
+    ) -> Result<Response<pb::GetPilotCampaignResponse>, Status> {
+        let c = caller(&req);
+        self.0.get_pilot_campaign(&c, req.into_inner()).await.map(Response::new).map_err(status)
+    }
+
+    async fn choose_carryover(
+        &self,
+        req: Request<pb::ChooseCarryoverRequest>,
+    ) -> Result<Response<pb::ChooseCarryoverResponse>, Status> {
+        let c = caller(&req);
+        self.0.choose_carryover(&c, req.into_inner()).await.map(Response::new).map_err(status)
+    }
+}
+
 /// The gRPC services as one axum router.
-pub fn router<S: ProfileCore>(api: Arc<CoreApi<S>>) -> axum::Router {
+pub fn router<S: CoreStore>(api: Arc<CoreApi<S>>) -> axum::Router {
     let g = Grpc(api);
     tonic::service::Routes::new(
         pb::identity_service_server::IdentityServiceServer::new(g.clone()).max_decoding_message_size(MAX_MESSAGE),
     )
     .add_service(pb::player_service_server::PlayerServiceServer::new(g.clone()).max_decoding_message_size(MAX_MESSAGE))
-    .add_service(pb::admin_service_server::AdminServiceServer::new(g).max_decoding_message_size(MAX_MESSAGE))
+    .add_service(pb::admin_service_server::AdminServiceServer::new(g.clone()).max_decoding_message_size(MAX_MESSAGE))
+    .add_service(pb::campaign_service_server::CampaignServiceServer::new(g).max_decoding_message_size(MAX_MESSAGE))
     .into_axum_router()
 }

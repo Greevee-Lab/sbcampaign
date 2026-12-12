@@ -239,6 +239,9 @@ Copy `ca.crt`, `core-api-server.crt` and `core-api-server.key` to
 group `steelcore`). The provider gets its own `<access>.crt`/`.key` plus
 `ca.crt`, and its fingerprint goes into `[[core_api.access]]` with the scopes
 it needs (see the config examples). Restart the service after config changes.
+W838: steelnet needs `campaign:read` and `campaign:write` in addition for the
+launcher's "My pilot" page and the carry-over choice; without them the
+launcher simply shows no campaign data.
 
 - **Renew** (client certificates default to 397 days, server 825): issue a
   new certificate, add its fingerprint as a second access (other name),

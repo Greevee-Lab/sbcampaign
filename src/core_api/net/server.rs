@@ -8,7 +8,7 @@ use super::{
     grpc, json,
     service::{Caller, CoreApi, system_clock},
 };
-use crate::core_api::profile::ProfileCore;
+use crate::core_api::pilot::CoreStore;
 use axum::http::{Request, header};
 use hyper::body::Incoming;
 use hyper_util::{
@@ -68,7 +68,7 @@ fn is_grpc<B>(req: &Request<B>) -> bool {
 }
 
 /// Accept connections until `cancel` fires.
-pub async fn serve<S: ProfileCore>(
+pub async fn serve<S: CoreStore>(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
     accesses: Arc<AccessList>,
@@ -136,7 +136,7 @@ pub async fn serve<S: ProfileCore>(
 }
 
 /// Start the listener if `[core_api]` is configured. Called from `main`.
-pub async fn start<S: ProfileCore>(
+pub async fn start<S: CoreStore>(
     root: &Table,
     store: Arc<S>,
     cancel: CancellationToken,

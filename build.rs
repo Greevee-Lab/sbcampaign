@@ -11,6 +11,7 @@ const PROTOS: &[&str] = &[
     "proto/steelcore/v1/identity.proto",
     "proto/steelcore/v1/player.proto",
     "proto/steelcore/v1/admin.proto",
+    "proto/steelcore/v1/campaign.proto",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

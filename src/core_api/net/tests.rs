@@ -14,6 +14,7 @@ use crate::{
     core_api::{
         Provider,
         names::{self, BlockedTerm, NameFacts, NamePolicy, NameStatus, PlayerNameState, Verdict},
+        pilot::{ChooseOutcome, ClaimView, PilotCampaign, PilotCampaignCore, PilotState},
         profile::{
             AccessRecord, AuditEntry, IdempotencyClaim, IdentityView, PlayerView, ProfileCore, SetNameOutcome,
             StoreError,
@@ -61,6 +62,8 @@ struct MemState {
     audit: Vec<AuditEntry>,
     accesses: Vec<AccessRecord>,
     insignia_enabled: bool,
+    /// W838: carry-over choices (player -> picks).
+    carried: HashMap<Uuid, Vec<(i16, i64)>>,
 }
 
 #[derive(Default)]
@@ -131,6 +134,51 @@ impl MemoryCore {
 fn det_uuid(parts: &[&str]) -> Uuid {
     let h = Sha256::digest(parts.join("|").as_bytes());
     Uuid::from_slice(&h[..16]).unwrap()
+}
+
+/// W838: the pilot view of the in-memory store: looks the identity up without
+/// creating it; a known pilot gets one fixed claim (round 2, turn 3).
+impl PilotCampaignCore for MemoryCore {
+    async fn pilot_campaign(&self, provider: Provider, external_id: &str) -> Result<PilotCampaign, StoreError> {
+        let s = self.s.lock().unwrap();
+        let canonical = provider.canonical_external_id(external_id)?;
+        let Some(&(iid, pid, suspended)) = s.identities.get(&(provider, canonical)) else {
+            return Ok(PilotCampaign::empty(PilotState::NoPlayer));
+        };
+        let mut v = PilotCampaign::empty(if suspended { PilotState::Suspended } else { PilotState::Ok });
+        v.identity_id = Some(iid);
+        v.player_id = Some(pid);
+        if !suspended {
+            v.round = 2;
+            v.turn = 3;
+            v.side = "hsd".into();
+            v.claims.push(ClaimView { side: "hsd".into(), tier: "gen3".into(), value: 1.5, place: 2, of: 7 });
+        }
+        Ok(v)
+    }
+
+    async fn choose_carryover(
+        &self,
+        provider: Provider,
+        external_id: &str,
+        _round: i16,
+        picks: &[(i16, i64)],
+    ) -> Result<ChooseOutcome, StoreError> {
+        let mut s = self.s.lock().unwrap();
+        let canonical = provider.canonical_external_id(external_id)?;
+        let Some(&(iid, pid, suspended)) = s.identities.get(&(provider, canonical)) else {
+            return Ok(ChooseOutcome { status: "no_player", identity_id: None, player_id: None });
+        };
+        let status = if suspended {
+            "suspended"
+        } else if s.carried.contains_key(&pid) {
+            "decided"
+        } else {
+            s.carried.insert(pid, picks.to_vec());
+            "ok"
+        };
+        Ok(ChooseOutcome { status, identity_id: Some(iid), player_id: Some(pid) })
+    }
 }
 
 impl ProfileCore for MemoryCore {
@@ -361,7 +409,7 @@ async fn start(pki: Arc<Pki>) -> TestServer {
             "steelnet",
             &pki,
             Some(Provider::Steelbound),
-            &[Scope::IdentityWrite, Scope::ProfileWrite, Scope::ReadPublic],
+            &[Scope::IdentityWrite, Scope::ProfileWrite, Scope::ReadPublic, Scope::CampaignRead, Scope::CampaignWrite],
             1000.0,
             1000.0,
         ),
@@ -505,8 +553,8 @@ async fn call(srv: &TestServer, b: Binding, client: Option<&str>, m: &str, req: 
                 }};
             }
             use pb::{
-                admin_service_client::AdminServiceClient as A, identity_service_client::IdentityServiceClient as I,
-                player_service_client::PlayerServiceClient as P,
+                admin_service_client::AdminServiceClient as A, campaign_service_client::CampaignServiceClient as C,
+                identity_service_client::IdentityServiceClient as I, player_service_client::PlayerServiceClient as P,
             };
             type Ch = tonic::transport::Channel;
             match m {
@@ -515,6 +563,8 @@ async fn call(srv: &TestServer, b: Binding, client: Option<&str>, m: &str, req: 
                 method::CHECK_DISPLAY_NAME => go!(P<Ch>, check_display_name, pb::CheckDisplayNameRequest),
                 method::SET_DISPLAY_NAME => go!(P<Ch>, set_display_name, pb::SetDisplayNameRequest),
                 method::SET_IDENTITY_SUSPENDED => go!(A<Ch>, set_identity_suspended, pb::SetIdentitySuspendedRequest),
+                method::GET_PILOT_CAMPAIGN => go!(C<Ch>, get_pilot_campaign, pb::GetPilotCampaignRequest),
+                method::CHOOSE_CARRYOVER => go!(C<Ch>, choose_carryover, pb::ChooseCarryoverRequest),
                 _ => unreachable!(),
             }
         }
@@ -548,6 +598,8 @@ fn contract_compiles_and_matches_the_method_table() {
         method::CHECK_DISPLAY_NAME,
         method::SET_DISPLAY_NAME,
         method::SET_IDENTITY_SUSPENDED,
+        method::GET_PILOT_CAMPAIGN,
+        method::CHOOSE_CARRYOVER,
     ];
     expected.sort();
     assert_eq!(methods, expected);
@@ -837,4 +889,93 @@ async fn connect_json_edge_cases() {
     assert_eq!(st, 200, "{v}");
     let (st, _) = srv.json(Some("steelnet"), method::CHECK_DISPLAY_NAME, json!({"name": 5})).await.unwrap();
     assert_eq!(st, 400);
+}
+
+// ---- W838: CampaignService ---------------------------------------------------------
+
+#[tokio::test]
+async fn pilot_campaign_only_own_users_read_only_and_both_bindings_alike() {
+    let srv = start(Arc::new(pki())).await;
+    call(&srv, Binding::Json, Some("steelnet"), method::RESOLVE_IDENTITY, json!({"externalId": "42"})).await.unwrap();
+    let mut seen = Vec::new();
+    for b in BOTH {
+        let r = call(&srv, b, Some("steelnet"), method::GET_PILOT_CAMPAIGN, json!({"externalId": "42"})).await.unwrap();
+        assert_eq!(r["state"], json!("PILOT_CAMPAIGN_STATE_OK"), "{b:?}");
+        assert_eq!(r["claims"], json!([{"side": "hsd", "tier": "gen3", "value": 1.5, "place": 2, "of": 7}]));
+        let text = r.to_string();
+        for leak in ["playerId", "identityId", "5342-4c01", "elo", "audit"] {
+            assert!(!text.contains(leak), "{b:?}: answer must not carry {leak}: {text}");
+        }
+        // Unknown user: nothing, and nothing created.
+        let r = call(&srv, b, Some("steelnet"), method::GET_PILOT_CAMPAIGN, json!({"externalId": "77"})).await.unwrap();
+        assert_eq!(r["state"], json!("PILOT_CAMPAIGN_STATE_NO_PLAYER"));
+        assert_eq!(r.get("claims"), None);
+        // Malformed external id; no provider; missing scope.
+        let bad = call(&srv, b, Some("steelnet"), method::GET_PILOT_CAMPAIGN, json!({"externalId": "0042"})).await;
+        assert_eq!(bad, Err("invalid_argument".into()));
+        for who in ["stats", "admin", "slow"] {
+            let r = call(&srv, b, Some(who), method::GET_PILOT_CAMPAIGN, json!({"externalId": "42"})).await;
+            assert_eq!(r, Err("permission_denied".into()), "{b:?} {who}");
+        }
+        seen.push(call(&srv, b, Some("steelnet"), method::GET_PILOT_CAMPAIGN, json!({"externalId": "42"})).await);
+    }
+    assert_eq!(seen[0], seen[1], "bindings differ");
+    assert!(!srv.store.s.lock().unwrap().identities.keys().any(|(_, e)| e == "77"), "a read creates no identity");
+    assert!(srv.store.audit_rows().iter().all(|a| a.method != method::GET_PILOT_CAMPAIGN), "reads write no audit rows");
+}
+
+#[tokio::test]
+async fn choose_carryover_checks_picks_key_and_scope() {
+    let srv = start(Arc::new(pki())).await;
+    call(&srv, Binding::Json, Some("steelnet"), method::RESOLVE_IDENTITY, json!({"externalId": "42"})).await.unwrap();
+    let req = |key: &str, picks: Value| json!({"externalId": "42", "round": 2, "picks": picks, "idempotencyKey": key});
+    for b in BOTH {
+        let tag = format!("{b:?}").to_lowercase();
+        let k = |n: u32| format!("carry-{tag}-{n:04}");
+        let m = method::CHOOSE_CARRYOVER;
+        // Bad input never reaches the store.
+        for (n, picks) in [
+            json!([{"vtType": 1, "serial": "1"}, {"vtType": 2, "serial": "2"}, {"vtType": 3, "serial": "3"}, {"vtType": 5, "serial": "4"}, {"vtType": 6, "serial": "5"}]),
+            json!([{"vtType": 4, "serial": "1"}]),
+            json!([{"vtType": 32, "serial": "1"}]),
+            json!([{"vtType": 1, "serial": "0"}]),
+            json!([{"vtType": 1, "serial": "-5"}]),
+            json!([{"vtType": 1, "serial": "4294967296"}]),
+            json!([{"vtType": 1, "serial": "9"}, {"vtType": 1, "serial": "9"}]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = call(&srv, b, Some("steelnet"), m, req(&k(n as u32), picks.clone())).await;
+            assert_eq!(r, Err("invalid_argument".into()), "{b:?} {picks}");
+        }
+        let r = call(&srv, b, Some("steelnet"), m, json!({"externalId": "42", "round": 0, "picks": [], "idempotencyKey": k(20)})).await;
+        assert_eq!(r, Err("invalid_argument".into()), "round 0");
+        let r = call(&srv, b, Some("steelnet"), m, json!({"externalId": "42", "round": 2, "picks": []})).await;
+        assert_eq!(r, Err("invalid_argument".into()), "idempotency key required");
+        for who in ["stats", "admin", "slow"] {
+            let r = call(&srv, b, Some(who), m, req(&k(30), json!([]))).await;
+            assert_eq!(r, Err("permission_denied".into()), "{b:?} {who}");
+        }
+    }
+    // The first choice counts, the second is refused; a replayed key answers the first again.
+    let picks = json!([{"vtType": 1, "serial": "17"}, {"vtType": 2, "serial": "3"}]);
+    let first = call(&srv, Binding::Json, Some("steelnet"), method::CHOOSE_CARRYOVER, req("carry-ok-0001", picks.clone())).await.unwrap();
+    assert_eq!(first["status"], json!("ok"));
+    let again = call(&srv, Binding::Grpc, Some("steelnet"), method::CHOOSE_CARRYOVER, req("carry-ok-0001", picks.clone())).await.unwrap();
+    assert_eq!(again, first, "replay of the same key");
+    let second = call(&srv, Binding::Grpc, Some("steelnet"), method::CHOOSE_CARRYOVER, req("carry-ok-0002", picks)).await.unwrap();
+    assert_eq!(second["status"], json!("decided"));
+    let none = call(&srv, Binding::Json, Some("steelnet"), method::CHOOSE_CARRYOVER,
+        json!({"externalId": "77", "round": 2, "picks": [], "idempotencyKey": "carry-none-01"})).await.unwrap();
+    assert_eq!(none["status"], json!("no_player"));
+    let st = srv.store.s.lock().unwrap();
+    assert_eq!(st.carried.len(), 1);
+    assert_eq!(st.carried.values().next().unwrap(), &vec![(1, 17), (2, 3)]);
+    assert!(!st.identities.keys().any(|(_, e)| e == "77"), "a choice creates no identity");
+    drop(st);
+    let rows: Vec<_> = srv.store.audit_rows().into_iter().filter(|a| a.method == method::CHOOSE_CARRYOVER).collect();
+    let outcomes: Vec<&str> = rows.iter().map(|a| a.outcome.as_str()).collect();
+    assert!(outcomes.contains(&"ok") && outcomes.contains(&"decided") && outcomes.contains(&"no_player"), "{outcomes:?}");
+    assert!(rows.iter().filter(|a| a.outcome == "ok").all(|a| a.player_id.is_some()), "the audit names the pilot");
 }

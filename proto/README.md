@@ -12,6 +12,8 @@ use any Protobuf/gRPC tool chain, or plain HTTPS with JSON.
 | `PlayerService` | `CheckDisplayName` | `read:public` | no |
 | `PlayerService` | `SetDisplayName` | `profile:write` | yes (key required) |
 | `AdminService` | `SetIdentitySuspended` | `admin` | yes (key required) |
+| `CampaignService` | `GetPilotCampaign` | `campaign:read` | no (W838, own data of a user of the provider) |
+| `CampaignService` | `ChooseCarryover` | `campaign:write` | yes (key required, W838) |
 
 ## Bindings
 

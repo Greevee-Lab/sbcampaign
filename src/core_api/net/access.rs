@@ -22,10 +22,21 @@ pub enum Scope {
     ReadPublic,
     /// AdminService.
     Admin,
+    /// W838: GetPilotCampaign (own campaign data of the access's provider's users).
+    CampaignRead,
+    /// W838: ChooseCarryover for users of the access's provider.
+    CampaignWrite,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::IdentityWrite, Scope::ProfileWrite, Scope::ReadPublic, Scope::Admin];
+    pub const ALL: [Scope; 6] = [
+        Scope::IdentityWrite,
+        Scope::ProfileWrite,
+        Scope::ReadPublic,
+        Scope::Admin,
+        Scope::CampaignRead,
+        Scope::CampaignWrite,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -33,6 +44,8 @@ impl Scope {
             Scope::ProfileWrite => "profile:write",
             Scope::ReadPublic => "read:public",
             Scope::Admin => "admin",
+            Scope::CampaignRead => "campaign:read",
+            Scope::CampaignWrite => "campaign:write",
         }
     }
 
@@ -167,8 +180,11 @@ fn parse_access(t: &Table) -> Result<Access, String> {
             scopes.push(scope);
         }
     }
-    if (scopes.contains(&Scope::IdentityWrite) || scopes.contains(&Scope::ProfileWrite)) && provider.is_none() {
-        return Err(format!("core_api.access {name}: identity:write and profile:write need a provider"));
+    let needs_provider = [Scope::IdentityWrite, Scope::ProfileWrite, Scope::CampaignRead, Scope::CampaignWrite];
+    if needs_provider.iter().any(|s| scopes.contains(s)) && provider.is_none() {
+        return Err(format!(
+            "core_api.access {name}: identity:write, profile:write, campaign:read and campaign:write need a provider"
+        ));
     }
     let num = |k: &str, d: f64| -> Result<f64, String> {
         match t.get(k) {
@@ -280,6 +296,9 @@ mod tests {
         for bad in [
             format!("name = \"x\"\nprovider = \"steelbound\"\ncert_sha256 = \"{FP}\"\nscopes = []"),
             format!("name = \"stats\"\ncert_sha256 = \"{FP}\"\nscopes = [\"profile:write\"]"),
+            // W838: the pilot's own campaign data only through a provider
+            format!("name = \"stats\"\ncert_sha256 = \"{FP}\"\nscopes = [\"campaign:read\"]"),
+            format!("name = \"stats\"\ncert_sha256 = \"{FP}\"\nscopes = [\"campaign:write\"]"),
             format!("name = \"stats\"\ncert_sha256 = \"{FP}\"\nscopes = [\"everything\"]"),
             format!("name = \"stats\"\nprovider = \"nope\"\ncert_sha256 = \"{FP}\"\nscopes = []"),
             "name = \"stats\"\ncert_sha256 = \"abc\"\nscopes = []".to_owned(),

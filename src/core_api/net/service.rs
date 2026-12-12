@@ -11,7 +11,8 @@ use super::{
 use crate::core_api::{
     Provider,
     names::{NamePolicy, NameStatus, Verdict},
-    profile::{AuditEntry, IdempotencyClaim, PlayerView, ProfileCore, StoreError},
+    pilot::{CoreStore, MAX_PICKS, PilotCampaign, PilotState},
+    profile::{AuditEntry, IdempotencyClaim, PlayerView, StoreError},
 };
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -90,6 +91,8 @@ pub mod method {
     pub const CHECK_DISPLAY_NAME: &str = "steelcore.v1.PlayerService/CheckDisplayName";
     pub const SET_DISPLAY_NAME: &str = "steelcore.v1.PlayerService/SetDisplayName";
     pub const SET_IDENTITY_SUSPENDED: &str = "steelcore.v1.AdminService/SetIdentitySuspended";
+    pub const GET_PILOT_CAMPAIGN: &str = "steelcore.v1.CampaignService/GetPilotCampaign";
+    pub const CHOOSE_CARRYOVER: &str = "steelcore.v1.CampaignService/ChooseCarryover";
 }
 
 /// Clock in unix seconds (replaceable in tests).
@@ -99,7 +102,7 @@ pub fn system_clock() -> Clock {
     Arc::new(|| chrono::Utc::now().timestamp())
 }
 
-pub struct CoreApi<S: ProfileCore> {
+pub struct CoreApi<S: CoreStore> {
     store: Arc<S>,
     policy: NamePolicy,
     limiter: RateLimiter,
@@ -151,7 +154,7 @@ struct AuditInfo {
     outcome: &'static str,
 }
 
-impl<S: ProfileCore> CoreApi<S> {
+impl<S: CoreStore> CoreApi<S> {
     pub fn new(store: Arc<S>, policy: NamePolicy, clock: Clock) -> Self {
         Self { store, policy, limiter: RateLimiter::default(), clock }
     }
@@ -433,5 +436,146 @@ impl<S: ProfileCore> CoreApi<S> {
             }
         })
         .await
+    }
+
+    // ---- CampaignService (W838) ---------------------------------------------
+
+    /// The pilot's own campaign data. Read only, no audit row (nothing is
+    /// written); the provider comes from the access.
+    pub async fn get_pilot_campaign(
+        &self,
+        caller: &Caller,
+        req: pb::GetPilotCampaignRequest,
+    ) -> ApiResult<pb::GetPilotCampaignResponse> {
+        let access = self.admit(caller, Scope::CampaignRead)?;
+        let provider = access.provider.ok_or_else(|| ApiError::new(Code::PermissionDenied, "access has no provider"))?;
+        let view = self.store.pilot_campaign(provider, &req.external_id).await?;
+        Ok(pilot_pb(view))
+    }
+
+    /// Carry-over choice (K12). A refusal is an answer (`status`), not an error.
+    pub async fn choose_carryover(
+        &self,
+        caller: &Caller,
+        req: pb::ChooseCarryoverRequest,
+    ) -> ApiResult<pb::ChooseCarryoverResponse> {
+        let key = req.idempotency_key.clone();
+        let mut keyless = req.clone();
+        keyless.idempotency_key.clear();
+        let fail = |code, msg: &str| (ApiError::new(code, msg), AuditInfo { outcome: Code::as_str(code), ..Default::default() });
+        self.write(caller, Scope::CampaignWrite, method::CHOOSE_CARRYOVER, &key, true, &keyless, |access| async move {
+            let provider: Provider = access.provider.ok_or_else(|| fail(Code::PermissionDenied, "access has no provider"))?;
+            let picks = carryover_picks(&req).map_err(|m| fail(Code::InvalidArgument, m))?;
+            let round = i16::try_from(req.round)
+                .ok()
+                .filter(|r| *r >= 1)
+                .ok_or_else(|| fail(Code::InvalidArgument, "round out of range"))?;
+            let out = self.store.choose_carryover(provider, &req.external_id, round, &picks).await.map_err(|e| {
+                let e = ApiError::from(e);
+                let outcome = e.code.as_str();
+                (e, AuditInfo { outcome, ..Default::default() })
+            })?;
+            Ok((
+                pb::ChooseCarryoverResponse { status: out.status.to_owned() },
+                AuditInfo { identity_id: out.identity_id, player_id: out.player_id, outcome: out.status },
+            ))
+        })
+        .await
+    }
+}
+
+/// The picks of a carry-over choice: at most [`MAX_PICKS`], playable VT types
+/// (0..31 without 4), serials 1..2^31, no VT twice.
+pub fn carryover_picks(req: &pb::ChooseCarryoverRequest) -> Result<Vec<(i16, i64)>, &'static str> {
+    if req.picks.len() > MAX_PICKS {
+        return Err("too many picks");
+    }
+    let mut out: Vec<(i16, i64)> = Vec::with_capacity(req.picks.len());
+    for p in &req.picks {
+        let t = u16::try_from(p.vt_type).ok().filter(|t| crate::core_api::ext::vt_playable(*t)).ok_or("vt_type out of range")?;
+        if !(1..=i64::from(i32::MAX)).contains(&p.serial) {
+            return Err("serial out of range");
+        }
+        let pick = (t as i16, p.serial);
+        if out.contains(&pick) {
+            return Err("a VT twice");
+        }
+        out.push(pick);
+    }
+    Ok(out)
+}
+
+fn pilot_state_pb(s: PilotState) -> pb::PilotCampaignState {
+    match s {
+        PilotState::Ok => pb::PilotCampaignState::Ok,
+        PilotState::NoPlayer => pb::PilotCampaignState::NoPlayer,
+        PilotState::Suspended => pb::PilotCampaignState::Suspended,
+        PilotState::RulesOff => pb::PilotCampaignState::RulesOff,
+    }
+}
+
+/// The answer of GetPilotCampaign. The audit ids of the view stay behind.
+pub fn pilot_pb(v: PilotCampaign) -> pb::GetPilotCampaignResponse {
+    pb::GetPilotCampaignResponse {
+        state: pilot_state_pb(v.state) as i32,
+        round: v.round,
+        turn: v.turn,
+        turn_ends_at: v.turn_ends_at,
+        side: v.side,
+        claims: v
+            .claims
+            .into_iter()
+            .map(|c| pb::PilotClaim { side: c.side, tier: c.tier, value: c.value, place: c.place, of: c.of })
+            .collect(),
+        vouchers: v
+            .vouchers
+            .into_iter()
+            .map(|x| pb::PilotVoucher {
+                side: x.side,
+                tier: x.tier,
+                source: x.source,
+                held_since: x.held_since,
+                expires_at: x.expires_at,
+            })
+            .collect(),
+        hangars: v
+            .hangars
+            .into_iter()
+            .map(|h| pb::PilotHangar {
+                side: h.side,
+                used: h.used,
+                capacity: h.capacity,
+                vts: h.vts.into_iter().map(|t| pb::PilotVt { vt_type: t.vt_type, serial: t.serial, space: t.space }).collect(),
+                count: h.count,
+            })
+            .collect(),
+        carryover: v.carryover.map(|c| pb::PilotCarryover {
+            round: c.round,
+            ranked: c.ranked,
+            winner_side: c.winner_side,
+            deadline: c.deadline,
+            decided: c.decided,
+            max_gen1: c.max_gen1,
+            max_gen2: c.max_gen2,
+            candidates: c
+                .candidates
+                .into_iter()
+                .map(|k| pb::CarryoverCandidate {
+                    vt_type: k.vt_type,
+                    serial: k.serial,
+                    side: k.side,
+                    generation: k.generation,
+                    space: k.space,
+                    chosen: k.chosen,
+                })
+                .collect(),
+            prize: c.prize.map(|(t, s, side)| pb::CarryoverPrize { vt_type: t, serial: s, side }),
+            supply: c.supply.into_iter().map(|(reason, amount)| pb::CarryoverSupply { reason, amount }).collect(),
+        }),
+        purchases: v
+            .purchases
+            .into_iter()
+            .map(|p| pb::PilotPurchase { side: p.side, class: p.class, state: p.state, from_turn: p.from_turn, left: p.left })
+            .collect(),
     }
 }

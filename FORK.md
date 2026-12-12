@@ -82,6 +82,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W835 integration 2 (W822 open war + W824 extension channel into W829/W830/W832): the turn change decides the open war after **every** turn (step `war` -> `meta_store::turn_hook` with `[public] map_base`, idempotent in the step's transaction) and opens war 1 when the campaign starts (`TaktHooks::war_open`, one `EXISTS` read when a war exists); the 5-round season war of W821 (round-end step `meta_map`, season end after 5 rounds) is removed: KONZEPT 11.5 replaces it, the war runs across rounds and season resets (schema `meta`), and the campaign season (economy wipe) ends only with `campaign_reset`. Tests with the server hooks hold `META_DB` and empty schema `meta` in their transaction | `src/campaign_core/takt.rs`, `src/campaign_core/meta_store.rs` (`ensure_war`, `init`, `map_base`), `src/campaign_core/public.rs` (`parse_map_base`), `src/main.rs` (`meta_store::init`), `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/integration_tests.rs`, `src/campaign_core/w832_tests.rs`, `src/campaign_core/meta_export_tests.rs` (`META_DB`, `isolate_meta`), `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules) |
 | Bot results (W835, K17) and the wired extension channel: `ExtCore::bot_plan` -> `bot_plan::bot_plan_linked` (host's Elo only, other accounts as placeholders; wire id, table tag, reuse of the same request, cleanup of unused plans), `ExtCore::bot_result` -> `bot_result::take` (plan by wire id and host, once, turn/map/sides from the plan, bots = plan VTs, time window, never a fallback; audit `bot_result_refused`); settlement with the W820 pairing (bot side as a party, cross-check with the humans' reports, war points per bot with the host's farm brake, enemy bot VTs in the pay check, audit `bot_result_rejected`), Elo with the plan's bot anchors and plan id; `[campaign] bot_win_war_points` / `bot_loss_war_points` / `bot_min_battle_secs` / `bot_only_battles_per_turn` (follow-up review: fixed bot war points, minimum mission time, cap of bot-only battles per host and turn, bot side a party only when the plan had no human there; request key = lobby shape, one open plan per host and turn). Review of the extension channel: side counts without `Ext*` audit rows, cached 45 s per gateway, partial index on `audit_log`; plan requests limited per identity (`identity_plan_rate`/`_burst`, 1/30 s, 3); 4 frames per connection; no audit row per throttled frame. All behind `[campaign] steelbound_rules` | `src/campaign_core/bot_result.rs`, `src/campaign_core/bot_result_tests.rs`, `src/campaign_core/ext.rs`, `src/campaign_core/ext_tests.rs`, `src/campaign_core/bot_plan.rs` (`bot_plan_linked`, `PlanLink`, `wire_id_of`), `src/campaign_core/battle.rs` (`settle_one`, `settle_due_on`, `rated_battle`, `rate_due_on`), `src/campaign_core/checks.rs` (`bot_win_war_points`), `src/campaign_core/mod.rs` (`SbCampaignCore::with_checks`, side counts cache, modules), `src/campaign_core/gateway_tests.rs` (`generous_limits`), `src/campaign_core/integration_tests.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `sql/fork/k17_bot_result.sql`, `sql/fork/migrations.list`, `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules) |
 | W837: the map is part of the plan's request key (`ext::request_key(host, map, req)`). A plan reused across a map change in the lobby kept its old map, and the result was refused (`map`); now another map is another shape: a new plan that supersedes the open one (asking for the old map again reopens the old plan). No new re-roll: the map is bounded by `max_map` (0..=3), plan requests stay limited per identity (1/30 s, burst 3), one open plan per host and turn, the minimum mission time per plan. Plans opened before the update are not found under the new key (one new plan per open lobby). The bot part of the war point trend in the public export leaves out suspended reporting identities like `{open}` does for the reports | `src/campaign_core/ext.rs`, `src/campaign_core/ext_tests.rs`, `src/campaign_core/bot_plan.rs` (doc), `src/campaign_core/public.rs`, `src/campaign_core/public_tests.rs` | no (Steelbound rules) |
+| W838: the pilot's own campaign data over the Core API, `steelcore.v1.CampaignService`: `GetPilotCampaign` (scope `campaign:read`; claims with place, open vouchers with expiry, hangar per side, carry-over with deadline, purchase states per side and class; read only, never creates a player) and `ChooseCarryover` (scope `campaign:write`, idempotency key; `carryover::choose` in one transaction, refusal = status word). The player is named by (provider of the access, external id); both scopes need a provider. Core boundary trait `PilotCampaignCore` (`CoreStore` = `ProfileCore` + it) | `proto/steelcore/v1/campaign.proto`, `proto/README.md`, `build.rs`, `src/core_api/pilot.rs`, `src/core_api/mod.rs` (module), `src/core_api/net/access.rs` (scopes), `src/core_api/net/service.rs`, `src/core_api/net/grpc.rs`, `src/core_api/net/json.rs`, `src/core_api/net/server.rs` (bound), `src/core_api/net/tests.rs`, `src/campaign_core/pilot_view.rs`, `src/campaign_core/pilot_view_tests.rs`, `src/campaign_core/mod.rs` (modules), `deploy/config/steelcore.toml.example` | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -245,6 +246,54 @@ instance is therefore split into two parts (`sql/fork/core_split.sql`):
   of the campaign only, refusal of a pre-split dump, way back, split again,
   way back through a pre-split backup), `tools/test_activate.sh` (test-first
   deploy). All other tests run unchanged against the split schema.
+
+## Pilot campaign data (W838)
+
+The launcher shows a pilot's own campaign state (KONZEPT 3.3, 3.4, 8, K12,
+K40). steelnet signs the player in and asks the Core API for exactly that
+account; there is no other way to this data.
+
+- **Contract:** `proto/steelcore/v1/campaign.proto`, service
+  `CampaignService`. The request names the user by `external_id` at the
+  calling provider; the provider comes from the client certificate, so an
+  access only reaches its own users. Both new scopes (`campaign:read`,
+  `campaign:write`) are refused in the configuration for an access without a
+  provider.
+- **`GetPilotCampaign`** (read only, no audit row): the identity is looked up
+  without creating anything (`NO_PLAYER` otherwise); a suspended identity or
+  a campaign ban answers `SUSPENDED`, a campaign without
+  `[campaign] steelbound_rules` `RULES_OFF`. The data is read in one
+  `REPEATABLE READ, READ ONLY` transaction: claims of the round (value,
+  place and length of the side's list, `supply::claim_place`), open vouchers
+  held (expiry), garage per side (`hangar` value, capacity 600, at most 64
+  VTs listed), the carry-over offer into the running round
+  (`carryover::offer`, deadline = end of turn 1) and the purchase state per
+  side and class (`economy::release_turn`, `limit_state`/`remaining`,
+  vouchers held: `open`, `limit`, `locked`, `voucher`, `no_voucher`).
+  Never in the answer: player, identity or account ids, Elo, audit details,
+  other pilots' rows (the only number about others is the claim list
+  length).
+- **`ChooseCarryover`** (write, idempotency key required, audit row with the
+  status word as outcome): picks checked before the store (at most 4, VT
+  type 0..31 without 4, serial 1..2^31-1, no VT twice, round >= 1), then
+  `carryover::choose` (own candidates only, before the deadline, once,
+  Gen 1/Gen 2 limits, hangar) in one transaction; a refusal is a status
+  (`no_carryover`, `decided`, `too_late`, `not_candidate`, `too_many_gen1`,
+  `too_many_gen2`, `hangar`, `no_player`, `suspended`, `rules_off`) and
+  changes nothing.
+- **Core boundary:** trait `core_api::pilot::PilotCampaignCore`
+  (implemented in `campaign_core::pilot_view`); the network API needs
+  `CoreStore` = `ProfileCore` + `PilotCampaignCore`. No SQL outside
+  `campaign_core` (rule test).
+- **steelnet side:** account API actions `campaign_pilot` and
+  `campaign_carryover` (Steelbound repo, `PROTOKOLL.md` W838), which pass on
+  only a fixed field list.
+
+Tests: `core_api::net::tests` (both bindings alike, only own users, no
+identity created by a read or a choice, scopes, picks, key, audit),
+`access` (scopes need a provider), `campaign_core::pilot_view_tests`
+(purchase state table; own rows only with place, expiry, hangar, carry-over
+and purchases; lookup read only, rules off, suspended).
 
 ## Steelbound gateway
 

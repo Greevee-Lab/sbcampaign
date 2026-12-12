@@ -29,6 +29,7 @@ pub mod rating;
 pub mod scoring;
 pub mod awards;
 pub mod carryover;
+pub mod pilot_view;
 pub mod supply;
 pub mod takt;
 pub mod turn;
@@ -78,6 +79,8 @@ mod bot_result_tests;
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;
+#[cfg(test)]
+mod pilot_view_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},

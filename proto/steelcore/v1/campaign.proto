@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// steelcore.v1 – a pilot's own campaign data (W838, KONZEPT 3.3, 3.4, 8,
+// K12; launcher page "My pilot", K40).
+//
+// The caller names the pilot by the user's id at the calling provider; the
+// provider comes from the client certificate. So a provider only ever reaches
+// its own users, and it must only ask for the user that signed in to it.
+// The answers carry the pilot's own data only: no player, identity or account
+// ids, no Elo, no audit details, no data of other pilots (a claim place is a
+// place and a list length, nothing else).
+syntax = "proto3";
+
+package steelcore.v1;
+
+service CampaignService {
+  // The pilot's own campaign data. Read only: never creates a player or an
+  // identity. Scope: campaign:read.
+  rpc GetPilotCampaign(GetPilotCampaignRequest) returns (GetPilotCampaignResponse);
+  // Choose the VTs to carry over into a round (K12). Only the pilot's own
+  // candidates, only until the end of turn 1 of the round, once. Scope:
+  // campaign:write. Idempotency key required.
+  rpc ChooseCarryover(ChooseCarryoverRequest) returns (ChooseCarryoverResponse);
+}
+
+enum PilotCampaignState {
+  PILOT_CAMPAIGN_STATE_UNSPECIFIED = 0;
+  // Data below.
+  PILOT_CAMPAIGN_STATE_OK = 1;
+  // The user has no player here yet (never played this campaign).
+  PILOT_CAMPAIGN_STATE_NO_PLAYER = 2;
+  // The identity is suspended or the pilot is banned from the campaign.
+  PILOT_CAMPAIGN_STATE_SUSPENDED = 3;
+  // The campaign runs without the Steelbound rules: nothing to show.
+  PILOT_CAMPAIGN_STATE_RULES_OFF = 4;
+}
+
+message GetPilotCampaignRequest {
+  // The user's id at the calling provider (Steelbound: account id in decimal).
+  string external_id = 1;
+}
+
+// Sides are "hsd", "prf", "rb", "jar"; tiers "gen2_strong", "gen3".
+message PilotClaim {
+  string side = 1;
+  string tier = 2;
+  // Claim points (KONZEPT 3.3).
+  double value = 3;
+  // Place on the side's list for this tier (1 = next voucher) and the length
+  // of the list.
+  uint32 place = 4;
+  uint32 of = 5;
+}
+
+message PilotVoucher {
+  string side = 1;
+  string tier = 2;
+  // "convoy" or "time_of_death".
+  string source = 3;
+  // Unix seconds: held since; after expires_at unused it moves on.
+  int64 held_since = 4;
+  int64 expires_at = 5;
+}
+
+message PilotVt {
+  uint32 vt_type = 1;
+  int64 serial = 2;
+  // Hangar value of the VT (0 = unknown).
+  uint32 space = 3;
+}
+
+message PilotHangar {
+  string side = 1;
+  uint32 used = 2;
+  uint32 capacity = 3;
+  // At most 64 VTs per side.
+  repeated PilotVt vts = 4;
+  // Number of VTs on this side (may be more than listed).
+  uint32 count = 5;
+}
+
+message CarryoverCandidate {
+  uint32 vt_type = 1;
+  int64 serial = 2;
+  string side = 3;
+  uint32 generation = 4;
+  uint32 space = 5;
+  bool chosen = 6;
+}
+
+message CarryoverPrize {
+  uint32 vt_type = 1;
+  int64 serial = 2;
+  string side = 3;
+}
+
+message CarryoverSupply {
+  // "carryover_sp" or "winner_side" (the ledger reason).
+  string reason = 1;
+  int32 amount = 2;
+}
+
+message PilotCarryover {
+  int32 round = 1;
+  bool ranked = 2;
+  bool winner_side = 3;
+  // Unix seconds, end of turn 1 of the round; 0 = not known yet.
+  int64 deadline = 4;
+  // "" = open, "pilot" or "auto".
+  string decided = 5;
+  uint32 max_gen1 = 6;
+  uint32 max_gen2 = 7;
+  repeated CarryoverCandidate candidates = 8;
+  CarryoverPrize prize = 9;
+  repeated CarryoverSupply supply = 10;
+}
+
+message PilotPurchase {
+  string side = 1;
+  // "gen1", "gen2_weak", "gen2_strong", "gen3", "jar_n", "jar_claim".
+  string class = 2;
+  // "open", "limit" (limit of the turn or garage reached), "locked" (not
+  // released yet, see from_turn), "voucher" (holds a voucher), "no_voucher".
+  string state = 3;
+  // First turn of the round in which the class is sold on this side.
+  int32 from_turn = 4;
+  // How many more now; -1 = no limit of the rules.
+  int32 left = 5;
+}
+
+message GetPilotCampaignResponse {
+  PilotCampaignState state = 1;
+  int32 round = 2;
+  int32 turn = 3;
+  // Unix seconds, end of the running turn.
+  int64 turn_ends_at = 4;
+  // The pilot's side now ("none" if none).
+  string side = 5;
+  repeated PilotClaim claims = 6;
+  repeated PilotVoucher vouchers = 7;
+  repeated PilotHangar hangars = 8;
+  // Absent: nothing to carry over into the running round.
+  PilotCarryover carryover = 9;
+  repeated PilotPurchase purchases = 10;
+}
+
+message CarryoverPick {
+  uint32 vt_type = 1;
+  int64 serial = 2;
+}
+
+message ChooseCarryoverRequest {
+  string external_id = 1;
+  // The round the VTs are carried into (the running round).
+  int32 round = 2;
+  // At most 4 (3 Gen 1 + 1 Gen 2); empty = carry nothing.
+  repeated CarryoverPick picks = 3;
+  // 8..64 characters of A-Z a-z 0-9 _ -.
+  string idempotency_key = 4;
+}
+
+message ChooseCarryoverResponse {
+  // "ok" or the refusal: "no_player", "suspended", "rules_off",
+  // "no_carryover", "decided", "too_late", "not_candidate", "too_many_gen1",
+  // "too_many_gen2", "hangar". A refusal changes nothing.
+  string status = 1;
+}

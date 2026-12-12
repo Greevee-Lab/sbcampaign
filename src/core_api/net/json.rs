@@ -15,7 +15,7 @@ use super::{
     pb,
     service::{ApiError, ApiResult, Caller, Code, CoreApi, method},
 };
-use crate::core_api::profile::ProfileCore;
+use crate::core_api::pilot::CoreStore;
 use axum::{
     Router,
     body::Bytes,
@@ -92,13 +92,15 @@ macro_rules! route {
 }
 
 /// The Connect-JSON routes.
-pub fn router<S: ProfileCore>(api: Arc<CoreApi<S>>) -> Router {
+pub fn router<S: CoreStore>(api: Arc<CoreApi<S>>) -> Router {
     let r: Router<Arc<CoreApi<S>>> = Router::new();
     let r = route!(r, method::RESOLVE_IDENTITY, resolve_identity, pb::ResolveIdentityRequest);
     let r = route!(r, method::GET_PLAYER, get_player, pb::GetPlayerRequest);
     let r = route!(r, method::CHECK_DISPLAY_NAME, check_display_name, pb::CheckDisplayNameRequest);
     let r = route!(r, method::SET_DISPLAY_NAME, set_display_name, pb::SetDisplayNameRequest);
     let r = route!(r, method::SET_IDENTITY_SUSPENDED, set_identity_suspended, pb::SetIdentitySuspendedRequest);
+    let r = route!(r, method::GET_PILOT_CAMPAIGN, get_pilot_campaign, pb::GetPilotCampaignRequest);
+    let r = route!(r, method::CHOOSE_CARRYOVER, choose_carryover, pb::ChooseCarryoverRequest);
     r.fallback(|| async { error_response(StatusCode::NOT_FOUND, "unimplemented", "no such method") })
         .layer(DefaultBodyLimit::max(MAX_MESSAGE))
         .with_state(api)
