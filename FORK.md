@@ -446,15 +446,31 @@ points per bot are fixed, never derived from the host's report: `[campaign]
 bot_win_war_points` for a winning bot (default 60: live data 26.11.2026,
 every won match brought its side 60), `bot_loss_war_points` otherwise
 (default 0); with the farm brake of the host's battle number in the sector
-and turn (the same factor for both sides). The host's own war point report
-stays under the gateway bound (`max_mission_points`) and the pay check.
+and turn (the same factor for both sides). In a battle without a human
+opponent (the bots were a party) the humans' own war point reports are
+fixed the same way (win `bot_win_war_points`, otherwise
+`bot_loss_war_points`): nobody pairs their number. With human opponents the
+humans' reports count as reported (pairing, gateway bound
+`max_mission_points`).
 **Cap:** bot-only battles (no human opponent) count fully up to `[campaign]
 bot_only_battles_per_turn` (default 6) per host and turn; above it the
 battle is scored for the Elo only (`battle.ranked = false`, audit
 `battle_unranked`, `bot_result.note = over_cap`): no war points at all (audit
 `war_points_dropped ... bot_cap`), no ranking points, and it is not in the
 views `battle_scored` / `battle_scored_pilot` (no awards, claims, underdog
-activity). The bots' VTs are enemy
+activity). The cap holds under a per-host advisory lock in the settlement
+(two settlements at once count one after the other). **On purpose, the Elo
+goes on above the cap** (bot anchors): the rating is only an estimate for
+the bot strength, never public, and more battles make it better; a host who
+loses on purpose to get weaker bots is the audit case of §12.1.
+
+**Known limit (re-rolling by shape):** the plan is fixed per lobby shape
+(host, per side faction, humans and slots, host's VT). A host can still get
+a different plan by changing the shape, e.g. his own VT or the number of bot
+slots; every such plan is a real different battle (the result must match
+it), at most one plan is open per host and turn, and results come no sooner
+than 5 minutes after the plan. So the choice is among a few real line-ups,
+not free re-rolling. The bots' VTs are enemy
 VTs of the mission pay check (K02). The Elo update gets the bots of each
 side as fixed anchors with the plan's strength, their VT values in the VT
 sum, and the plan id in `core.rating_event`.

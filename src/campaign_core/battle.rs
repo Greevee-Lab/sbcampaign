@@ -545,6 +545,9 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     // turn (W835): scored for the Elo only, no war or ranking points, not in
     // the views of the scored battles (awards, claims, underdog).
     let mut ranked = true;
+    // A battle without a human opponent (the bots were a party): the humans'
+    // own war points are the fixed bot values too (W835 review 2).
+    let mut bot_only = false;
     let (d, bots) = match pending {
         None => (decide(&reports), None),
         Some(b) => {
@@ -558,8 +561,11 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 .collect();
             match super::bot_result::settle_decision(&b, &reports, &humans) {
                 Ok(bd) => {
-                    let bot_only = !bd.bot_parties.is_empty();
+                    bot_only = !bd.bot_parties.is_empty();
                     if bot_only {
+                        // One settlement per host at a time: two parallel
+                        // settlements must not both see the same count.
+                        sqlx::query("SELECT pg_advisory_xact_lock(8351, hashtext($1::text))").bind(b.host).execute(&mut *tx).await?;
                         let before = super::bot_result::bot_only_count(&mut tx, b.host, round, turn).await?;
                         ranked = before < c.bots.bot_only_per_turn;
                     }
@@ -642,7 +648,13 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
             None if m.faction == "jar" => reporter.and_then(|i| d.sides[i]),
             None => None,
         };
-        let points = m.points.first().copied().unwrap_or(0);
+        let points = if bot_only {
+            // W835 review 2: the reporter's own number would be unchecked
+            // here (no human opponent pairs it): fixed like a bot's.
+            if !d.draw && side.is_some() && side == d.winner { c.bots.win_war_points } else { c.bots.loss_war_points }
+        } else {
+            m.points.first().copied().unwrap_or(0)
+        };
         match (agrees, side) {
             (true, Some(side)) => {
                 // W832 (K13): farm brake under the campaign rules, with the

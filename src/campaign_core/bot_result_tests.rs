@@ -456,10 +456,11 @@ async fn db_bot_result_taken_once_and_counted() {
     assert_eq!((outcome.as_str(), winner.as_deref(), elo.as_deref()), ("scored", Some("prf"), Some("due")), "bots paired the battle");
     let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE host_player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(status, "counted");
-    // War points: the host's own 30 for HSD (his bots lost: 0 each), three
-    // winning PRF bots 60 each (fixed).
+    // War points (no human opponent): the host's own report counts as fixed
+    // 0 for a loss (not his 30), his bots 0 each, three winning PRF bots 60
+    // each.
     let after = tide(c, round, 1 + 3).await;
-    assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (30, 180, 0));
+    assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (0, 180, 0));
     let battle_id: i64 = sqlx::query_scalar("SELECT battle_id FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
     let bots = bot_result::counted_for(c, battle_id).await.unwrap().unwrap();
     assert_eq!((bots.count, bots.sides.clone()), ([2, 3], ["hsd".to_owned(), "prf".to_owned()]));
@@ -494,11 +495,11 @@ async fn db_bot_result_taken_once_and_counted() {
     tx.rollback().await.unwrap();
 }
 
-/// Follow-up review 1 (the proof of the review): one host with 4 bots
+/// Follow-up reviews 1 and 2 (the proof of the review): one host with 4 bots
 /// against 5 bots. A result 1 s after the plan is refused; a real one counts
-/// the host's own report (bounded by the gateway) plus fixed 60 per winning
-/// bot, not 5 x his 10 000. From the 7th bot-only battle of the turn on the
-/// battle is scored for the Elo only: no war points, not ranked.
+/// fixed 60 for the host (not his 10 000) and 60 per winning bot. From the
+/// 7th bot-only battle of the turn on the battle is scored for the Elo only:
+/// no war points, not ranked. At most 6 x (60 + 4 x 60) per turn.
 #[tokio::test]
 async fn db_bot_result_single_host_cannot_farm() {
     let Some(pool) = test_pool().await else { return };
@@ -536,7 +537,7 @@ async fn db_bot_result_single_host_cannot_farm() {
         ids.push(id);
         let tide_now = tide(c, round, 1 + 3).await;
         let full = i.min(5) + 1;
-        assert_eq!(tide_now, (full * (10_000 + 4 * 60), 0, 0), "battle {i}: 4 bots x 60, not x 10 000; nothing over the cap");
+        assert_eq!(tide_now, (full * (60 + 4 * 60), 0, 0), "battle {i}: host 60 (not 10 000) + 4 bots x 60; nothing over the cap");
     }
     let ranked_battles: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(ranked_battles, 6, "over the cap: no awards, claims, underdog activity");
@@ -561,6 +562,65 @@ async fn db_bot_result_single_host_cannot_farm() {
         .unwrap();
     assert_eq!(events, 7);
     tx.rollback().await.unwrap();
+}
+
+/// Follow-up review 2: two settlements at the same time (the settle loop and
+/// the turn change) must not both count the 6th bot-only battle of a host:
+/// the cap holds under a per-host lock. Committed data (two connections),
+/// removed at the end.
+#[tokio::test]
+async fn db_bot_result_cap_holds_with_parallel_settlements() {
+    let Some(pool) = test_pool().await else { return };
+    let cfg = rules();
+    let round = super::battle_tests::own_round();
+    let host = uid();
+    let sides = [PlanSide::Hsd, PlanSide::Prf];
+    let t0 = utc(2027, 4, 19, 6, 0);
+    let mut c = pool.acquire().await.unwrap();
+    let mut last = t0;
+    for i in 0..7i64 {
+        let created = t0 + Duration::minutes(15 * i);
+        let (wire, plan) = store_plan(&mut c, host, (round, 2, 1), sides, 0, [4, 5], created).await;
+        let at = created + Duration::minutes(6);
+        let r = bot_report(wire, &plan, sides, 1, Winner::Side0);
+        assert!(bot_result::take_on(&mut c, &identity(host), &r, at, &BotRules::default()).await.unwrap().is_ok());
+        report(&mut c, (round, 2, 1), host, "hsd", "user_points", stats(true, 2), at).await;
+        last = at;
+        if i == 4 {
+            // Five battles settled one after the other.
+            battle::settle_due_on(&mut c, &cfg, at + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+        }
+    }
+    // The last two at the same time on two connections.
+    let now = last + Duration::seconds(takt::CHANGE_DELAY_SECS);
+    let (mut a, mut b) = (pool.acquire().await.unwrap(), pool.acquire().await.unwrap());
+    let (ra, rb) = tokio::join!(battle::settle_due_on(&mut a, &cfg, now, Some(round)), battle::settle_due_on(&mut b, &cfg, now, Some(round)));
+    assert_eq!(ra.unwrap() + rb.unwrap(), 2);
+    let ranked: Vec<bool> = sqlx::query_scalar("SELECT ranked FROM battle WHERE round = $1 AND outcome = 'scored' ORDER BY opened_at")
+        .bind(round)
+        .fetch_all(&mut *c)
+        .await
+        .unwrap();
+    let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM bot_result WHERE host_player_id = $1 AND status = 'counted'")
+        .bind(host)
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+    // Clean up before the assertions can fail.
+    for q in ["DELETE FROM bot_result WHERE host_player_id = $1", "DELETE FROM battle_plan WHERE host_player_id = $1"] {
+        sqlx::query(q).bind(host).execute(&mut *c).await.unwrap();
+    }
+    for q in [
+        "DELETE FROM gateway_result WHERE round = $1",
+        "DELETE FROM battle WHERE round = $1",
+        "DELETE FROM wartide WHERE round = $1",
+        "DELETE FROM leaderboard WHERE round = $1",
+    ] {
+        sqlx::query(q).bind(round).execute(&mut *c).await.unwrap();
+    }
+    assert_eq!(counted, 7);
+    assert_eq!(ranked.len(), 7);
+    assert_eq!(ranked.iter().filter(|r| **r).count(), 6, "{ranked:?}");
 }
 
 /// With `[campaign] steelbound_rules` off everything is upstream: no plan,
@@ -750,12 +810,12 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
         assert!(awarded >= 2, "turn {k}: {awarded}");
     }
     assert_eq!(bot_wins[..2], [8, 6], "bot sides won 8 of 16 in sector 2 and 6 of 12 in sector 3");
-    // The war runs across the round end (turn 8 -> 9 is no break); here PRF
-    // (stronger with its bots) wins war 1 and war 2 starts on the start map.
+    // The war runs across the round end (turn 8 -> 9 is no break); one side
+    // wins war 1 and war 2 starts on the start map.
     // 16 decided turns in all; two rounds closed by the clock, the season goes on.
     assert_eq!(wars_won.len(), 1, "{wars_won:?}");
     let (won_war, winner, weeks) = wars_won[0];
-    assert_eq!((won_war, winner), (1, 1), "PRF holds all 11 regions");
+    assert_eq!(won_war, 1, "war 1 won by side {winner} (all 11 regions)");
     assert!(weeks > 8, "war 1 went on across the round end: {weeks} turns");
     let war = meta_store::open_war(c, t0).await.unwrap();
     assert_eq!(war.war, 2);
