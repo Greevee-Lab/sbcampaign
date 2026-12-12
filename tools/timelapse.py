@@ -1078,12 +1078,13 @@ class Run:
             kills = kills_total // len(win) + (1 if i < kills_total % len(win) else 0)
             p.sp += 8000
             self.save(p)
-            self.report(p, rnd, turn, mp, self.stats(True, kills, 0, self.rng.randint(0, 1)), 100 + 10 * kills)
+            # W865: war points like the game (RE W848 §3, W849): floor(60 / n) for a win, n = humans of the side.
+            self.report(p, rnd, turn, mp, self.stats(True, kills, 0, self.rng.randint(0, 1)), 60 // len(win))
             p.battles += 1
         for p in lose:
             p.sp += 6000
             self.save(p)
-            self.report(p, rnd, turn, mp, self.stats(False, 0, 1), 25)
+            self.report(p, rnd, turn, mp, self.stats(False, 0, 1), 0)
             p.battles += 1
         # Loot: a winner captures a destroyed Gen 1 of the same battle; the rest is lost (VtDel) or returns.
         for p in destroyed:
@@ -1207,12 +1208,13 @@ class Run:
         for i, p in enumerate(humans[winner_side]):
             p.sp += 8000
             self.save(p)
-            self.report(p, rnd, turn, mp, self.stats(True, hk[i] if i < len(hk) else 0, 0), 100)
+            # W865: floor(60 / n) like the game, n = humans of the side (bots have no place in the count).
+            self.report(p, rnd, turn, mp, self.stats(True, hk[i] if i < len(hk) else 0, 0), 60 // len(humans[winner_side]))
             p.battles += 1
         for p in humans[1 - winner_side]:
             p.sp += 6000
             self.save(p)
-            self.report(p, rnd, turn, mp, self.stats(False, 0, 1), 25)
+            self.report(p, rnd, turn, mp, self.stats(False, 0, 1), 0)
             p.battles += 1
         if wrong_vts:
             fake = [(s, (vt + 1) % 31 or 1, k, l, bs) for s, vt, k, l, bs in bots]
@@ -1314,7 +1316,7 @@ class Run:
                         self.events["cheater_battles"] += 1
                         # Double report of the battle he fought.
                         st = self.stats(True, 2, 0)
-                        self.report(p, rnd, turn, mp, st, 100)
+                        self.report(p, rnd, turn, mp, st, 60 // len(ta if p in ta else tb))
                         self.cheat("double_report")
 
         off = lambda x: start + x * self.turn_len / 600.0  # noqa: E731  offsets are for 10-minute turns
