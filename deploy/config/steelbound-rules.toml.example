@@ -15,11 +15,12 @@
 # Elo of scored battles (K15), bot plans over the extension channel (K16) and
 # bot results (K17).
 steelbound_rules = true
-# K17 bot results (defaults shown): fixed war points per bot (win / loss or
-# draw), shortest time from bot plan to result in seconds, bot-only battles
-# per host and turn that count fully (above: Elo only).
+# K17 bot results (defaults shown): war points of a winning bot side without
+# humans, once per battle (at most 60, W849; bots on a side with humans and
+# a side that does not win get 0), shortest time from bot plan to result in
+# seconds, bot-only battles per host and turn that count fully (above: Elo
+# only).
 #bot_win_war_points = 60
-#bot_loss_war_points = 0
 #bot_min_battle_secs = 300
 #bot_only_battles_per_turn = 6
 

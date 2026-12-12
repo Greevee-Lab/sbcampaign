@@ -174,7 +174,8 @@ async fn report(
 
 /// One battle: every pilot of `winners` reports a win (and war points for his
 /// side when `paired` is false they count at once), every pilot of `losers` a
-/// loss. Returns the battle id.
+/// loss. `war_points`: of the winning side; each of the n winners reports
+/// ⌊war_points / n⌋ like the game (W849). Returns the battle id.
 async fn fight(
     c: &mut PgConnection,
     key: (i16, i16, i16),
@@ -185,6 +186,7 @@ async fn fight(
     paired: bool,
 ) -> i64 {
     let mut first = 0;
+    let war_points = war_points / winners.1.len().max(1) as i64;
     for (i, &p) in winners.1.iter().enumerate() {
         let id = report(c, key, p, winners.0, "user_points", stats(true), at + Duration::seconds(i as i64), true).await;
         if first == 0 {
@@ -270,13 +272,13 @@ async fn db_paired_battle_war_points_and_elo() {
     let (h1, h2, p1, p2) = (core_player(&core).await, core_player(&core).await, core_player(&core).await, core_player(&core).await);
     let t0 = Utc::now() + Duration::days(1);
 
-    // Campaign rules on: HSD wins 2:2, 100 war points per winner.
+    // Campaign rules on: HSD wins 2:2, 30 war points per winner (60 for the side).
     let on = cfg_of(true, Mode::Observe);
     let round = own_round();
-    let id = fight(c, (round, 2, 1), ("hsd", &[h1, h2]), ("prf", &[p1, p2]), 100, t0, true).await;
+    let id = fight(c, (round, 2, 1), ("hsd", &[h1, h2]), ("prf", &[p1, p2]), 60, t0, true).await;
     battle::settle_due_on(c, &on, t0 + Duration::seconds(200), Some(round)).await.unwrap();
     assert_eq!(elo_state(c, id).await, (Some("scored".into()), Some("due".into())));
-    assert_eq!(tide(c, round, 2, 1).await, (200, 0, 0), "war points of the scored battle");
+    assert_eq!(tide(c, round, 2, 1).await, (60, 0, 0), "war points of the scored battle");
     battle::rate_due_on(c, &core, table).await.unwrap();
     assert_eq!(elo_state(c, id).await.1.as_deref(), Some("done"));
     // All new (veteran 1379), equal teams: E = 0.5, K = 40 -> +-20.
@@ -302,10 +304,10 @@ async fn db_paired_battle_war_points_and_elo() {
     let (h3, p3) = (core_player(&core).await, core_player(&core).await);
     let off = cfg_of(false, Mode::Observe);
     let round = own_round();
-    let id = fight(c, (round, 2, 1), ("hsd", &[h3]), ("prf", &[p3]), 100, t0, true).await;
+    let id = fight(c, (round, 2, 1), ("hsd", &[h3]), ("prf", &[p3]), 60, t0, true).await;
     battle::settle_due_on(c, &off, t0 + Duration::seconds(200), Some(round)).await.unwrap();
     assert_eq!(elo_state(c, id).await, (Some("scored".into()), None));
-    assert_eq!(tide(c, round, 2, 1).await, (100, 0, 0));
+    assert_eq!(tide(c, round, 2, 1).await, (60, 0, 0));
     battle::rate_due_on(c, &core, table).await.unwrap();
     assert_eq!(ratings(&core, &[h3, p3]).await, [None, None]);
 
@@ -314,7 +316,7 @@ async fn db_paired_battle_war_points_and_elo() {
     // settlement adds nothing; no Elo.
     let (h4, p4) = (core_player(&core).await, core_player(&core).await);
     let round = own_round();
-    let id = fight(c, (round, 2, 1), ("hsd", &[h4]), ("prf", &[p4]), 100, t0, false).await;
+    let id = fight(c, (round, 2, 1), ("hsd", &[h4]), ("prf", &[p4]), 60, t0, false).await;
     battle::settle_due_on(c, &ServerChecks::default(), t0 + Duration::seconds(200), Some(round)).await.unwrap();
     assert_eq!(elo_state(c, id).await, (Some("scored".into()), None));
     assert_eq!(tide(c, round, 2, 1).await, (0, 0, 0), "nothing added at the settlement");
@@ -486,11 +488,11 @@ async fn db_time_lapse_round_with_pairing_elo_and_purchases() {
         // unpaired battle of H1 alone in sector 3.
         let (w, l): ((&str, &[Uuid]), (&str, &[Uuid])) =
             if turn <= 6 { (("hsd", &[h1, h2]), ("prf", &[p1, p2])) } else { (("prf", &[p1, p2]), ("hsd", &[h1, h2])) };
-        fight(c, (round, turn, 1), w, l, 100, start + Duration::minutes(1), true).await;
+        fight(c, (round, turn, 1), w, l, 60, start + Duration::minutes(1), true).await;
         let (w2, l2): ((&str, &[Uuid]), (&str, &[Uuid])) =
             if turn <= 6 { (("hsd", &[h1, h2]), ("prf", &[p1])) } else { (("prf", &[p1]), ("hsd", &[h1, h2])) };
-        fight(c, (round, turn, 2), w2, l2, 100, start + Duration::minutes(2), true).await;
-        fight(c, (round, turn, 3), ("hsd", &[h1]), ("prf", &[]), 100, start + Duration::minutes(3), true).await;
+        fight(c, (round, turn, 2), w2, l2, 60, start + Duration::minutes(2), true).await;
+        fight(c, (round, turn, 3), ("hsd", &[h1]), ("prf", &[]), 60, start + Duration::minutes(3), true).await;
 
         // The service: settle, Elo, then the change (CHANGE_DELAY_SECS after the end).
         let end = period.period;
@@ -503,8 +505,9 @@ async fn db_time_lapse_round_with_pairing_elo_and_purchases() {
 
     // Purchases: nothing before turn 4, two in turn 4, then the garage holds two.
     assert_eq!(granted, [0, 0, 0, 2, 0, 0, 0, 0]);
-    // War tide: per turn 200 + 200 for the winner of A and B (HSD 6 turns,
-    // PRF 2 turns: B has one PRF winner -> 100); the unpaired battle gives nothing.
+    // War tide: per turn 60 + 60 for the winning side of A and B (W849: a
+    // side gets 60 per battle; HSD 6 turns, PRF 2 turns); the unpaired battle
+    // gives nothing.
     let mut sum = (0, 0, 0);
     for turn in 1..=8 {
         for map in 1..=3 {
@@ -512,7 +515,7 @@ async fn db_time_lapse_round_with_pairing_elo_and_purchases() {
             sum = (sum.0 + t.0, sum.1 + t.1, sum.2 + t.2);
         }
     }
-    assert_eq!(sum, (6 * 400, 2 * 300, 0));
+    assert_eq!(sum, (6 * 120, 2 * 120, 0));
     // Underdog: HSD 4 pilot battles a turn, PRF 3 -> PRF sqrt(4/3) from turn 2.
     assert_eq!(economy::underdog_factor(c, round, 1, Faction::Prf).await.unwrap(), 1.0);
     for turn in 2..=8 {

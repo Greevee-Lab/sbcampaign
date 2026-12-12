@@ -4,7 +4,7 @@
 //! foreign battle.
 
 use super::{
-    battle::{self, SettledPilot},
+    battle::{self, Enemy, SettledPilot},
     battle_tests::{checks_on, future, own_round, pl, report, stats},
     checks::{self, Mode, PurchaseCheck, SaveCheck, ServerChecks},
     tests::test_pool,
@@ -15,36 +15,41 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-fn pilot(won: bool, kills: i64, base_caps: i64, own: Option<i16>, enemy: &[i16]) -> SettledPilot {
+fn pilot(won: bool, kills: i64, base_caps: i64, own: Option<i16>, enemies: &[(&[i16], i64)]) -> SettledPilot {
     SettledPilot {
         player_id: Uuid::nil(),
         won: Some(won),
         points: stats(won, kills, base_caps),
         own_vt: own,
-        enemy_vts: enemy.to_vec(),
+        enemies: enemies.iter().map(|(vts, lives)| Enemy { vts: vts.to_vec(), lives: *lives }).collect(),
     }
 }
 
-/// Rechenbeispiele aus KONZEPT_KAMPAGNE §3.1 / KONZEPT_KAMPAGNE_VERLAUF §4.6a
-/// with synthetic VT values (Gen 1 = 10, a Gen 3 = 80).
+/// Bound of the mission pay (W849, RE W848 §2/§4.2) with synthetic VT values
+/// (Gen 1 = 10, a Gen 1 = 20, a Gen 3 = 80): base, result, captures, kills
+/// with the best enemy VT, damage share ⌈V²k/V_own⌉·g per opponent life plus
+/// one per opponent, item bonus 150 %.
 #[test]
 fn mission_pay_table() {
     let c = checks_on(Mode::Enforce);
     let cases: Vec<(&str, SettledPilot, Option<i64>)> = vec![
-        // 5000 + 3000 + 2 x floor(10^2 x 50 / 10) = 9000
-        ("Gen 1 gegen Gen 1, Sieg, 2 Abschüsse", pilot(true, 2, 0, Some(0), &[0]), Some(9_000)),
-        // 5000 + 1000 + floor(10^2 x 10 / 10) = 6100
-        ("Gen 1 gegen Gen 1, Niederlage, 1 Abschuss", pilot(false, 1, 0, Some(0), &[0]), Some(6_100)),
-        ("Unentschieden ohne Abschuss", pilot(false, 0, 0, None, &[]), Some(6_000)),
-        // Jackpot: floor(80^2 x 50 / 10) x (1 + 2) = 96 000 on top of 8 000.
-        ("Gen 1 schießt Gen 3 ab, Sieg", pilot(true, 1, 0, Some(0), &[15]), Some(104_000)),
-        // Every kill counts with the most valuable enemy VT of the battle.
-        ("gemischte Gegner", pilot(true, 1, 0, Some(0), &[0, 5]), Some(8_000 + 2_000)),
-        ("Basiseroberungen Sieg", pilot(true, 0, 3, None, &[]), Some(8_000 + 1_500)),
-        ("Basiseroberungen Niederlage", pilot(false, 0, 3, None, &[]), Some(6_000 + 300)),
-        ("eigener VT unbekannt", pilot(true, 1, 0, None, &[0]), None),
-        ("Gegner-VT unbekannt", pilot(true, 1, 0, Some(0), &[]), None),
-        ("VT-Wert fehlt", pilot(true, 1, 0, Some(0), &[7]), None),
+        // (8000 + 2 x 500 + 500 x (2 lives + 1 opponent)) x 1.5
+        ("Gen 1 gegen Gen 1, Sieg, 2 Abschüsse", pilot(true, 2, 0, Some(0), &[(&[0, 0], 2)]), Some(15_750)),
+        // (6000 + 100 + 100 x (1 + 1)) x 1.5
+        ("Gen 1 gegen Gen 1, Niederlage, 1 Abschuss", pilot(false, 1, 0, Some(0), &[(&[0], 1)]), Some(9_450)),
+        ("Unentschieden ohne Abschuss", pilot(false, 0, 0, Some(0), &[(&[0], 1)]), Some(9_300)),
+        // Jackpot: floor(80^2 x 50 / 10) x (1 + 2) = 96 000 per kill and per life.
+        ("Gen 1 schießt Gen 3 ab, Sieg", pilot(true, 1, 0, Some(0), &[(&[15], 1)]), Some((8_000 + 96_000 + 96_000 * 2) * 3 / 2)),
+        // Every kill and life counts with the most valuable enemy VT (20: 2 000).
+        ("gemischte Gegner", pilot(true, 1, 0, Some(0), &[(&[0], 1), (&[5], 1)]), Some((8_000 + 2_000 + 2_000 * 4) * 3 / 2)),
+        ("Basiseroberungen Sieg", pilot(true, 0, 3, Some(0), &[(&[0], 1)]), Some((8_000 + 1_500 + 500 * 2) * 3 / 2)),
+        ("Basiseroberungen Niederlage", pilot(false, 0, 3, Some(0), &[(&[0], 1)]), Some((6_000 + 300 + 100 * 2) * 3 / 2)),
+        // 10^2 x 50 / 80 = 62.5: a kill floor 62, a life ceil 63.
+        ("Gen 3 gegen Gen 1, gerundet", pilot(true, 1, 0, Some(15), &[(&[0], 1)]), Some((8_000 + 62 + 63 * 2) * 3 / 2)),
+        ("kein Gegner bekannt", pilot(false, 0, 0, Some(0), &[]), None),
+        ("eigener VT unbekannt", pilot(true, 1, 0, None, &[(&[0], 1)]), None),
+        ("Gegner-VT unbekannt", pilot(true, 1, 0, Some(0), &[(&[], 1)]), None),
+        ("VT-Wert fehlt", pilot(true, 1, 0, Some(0), &[(&[7], 1)]), None),
     ];
     for (name, p, want) in cases {
         assert_eq!(checks::mission_pay_max(&c, &p), want, "{name}");
@@ -52,7 +57,66 @@ fn mission_pay_table() {
     let mut m = c.clone();
     m.pay_margin_pct = 10;
     m.pay_margin_abs = 500;
-    assert_eq!(checks::mission_pay_max(&m, &pilot(true, 2, 0, Some(0), &[0])), Some(9_000 + 900 + 500));
+    assert_eq!(checks::mission_pay_max(&m, &pilot(true, 2, 0, Some(0), &[(&[0, 0], 2)])), Some(15_750 + 1_575 + 500));
+}
+
+/// The game's pay (RE W848 §2, `FUN_000F3AC0`): kills per enemy VT, the
+/// damage share as one float item (V_j²·k/V_own·D_j/LP_j, cut per opponent,
+/// × g_j), item bonus, at least 5 000. `hits`: (VT, damage / life points,
+/// kills of it).
+fn game_pay(c: &ServerChecks, won: bool, base_caps: i64, own: i16, hits: &[(i16, f64, i64)], item_pct: i64) -> i64 {
+    let (own_v, own_g) = c.vt[&own];
+    let k = if won { 50 } else { 10 };
+    let mut t = 5_000 + if won { 3_000 } else { 1_000 } + base_caps * if won { 500 } else { 100 };
+    let mut share = 0;
+    for &(vt, dmg, kills) in hits {
+        let (v, g) = c.vt[&vt];
+        let gap = if g > own_g { 1 + g - own_g } else { 1 };
+        t += kills * (v * v * k / own_v) * gap;
+        share += ((v * v * k) as f64 / own_v as f64 * dmg) as i64 * gap;
+    }
+    ((t + share) * item_pct / 100).max(5_000)
+}
+
+/// Lohn-Obergrenze mit Schadensanteil (W849): the W848 example (Gen 1 against
+/// Gen 1, win, both enemy VTs destroyed: 10 000, with the 150 % item 15 000)
+/// and other game pays stay within the bound; the old bound without the
+/// damage share and the item (W820) was below them.
+#[test]
+fn mission_pay_bound_covers_damage_share_and_item() {
+    let c = checks_on(Mode::Enforce);
+    // W848 §2: 5 000 + 3 000 + 2 x 500 + damage 2 x 500 = 10 000.
+    assert_eq!(game_pay(&c, true, 0, 0, &[(0, 1.0, 1), (0, 1.0, 1)], 100), 10_000);
+    assert_eq!(game_pay(&c, true, 0, 0, &[(0, 1.0, 1), (0, 1.0, 1)], 150), 15_000);
+    let old_bound = 9_000; // W820: 5 000 + 3 000 + 2 kills x 500
+    // (case, settled pilot, game pay with the largest item)
+    let cases: Vec<(&str, SettledPilot, i64)> = vec![
+        (
+            "W848: 2 Gegner zerstört, Item 150 %",
+            pilot(true, 2, 0, Some(0), &[(&[0], 1), (&[0], 1)]),
+            game_pay(&c, true, 0, 0, &[(0, 1.0, 1), (0, 1.0, 1)], 150),
+        ),
+        (
+            "1 Gegner, 3 Leben, alle zerstört, Sonderwaffe +500",
+            pilot(true, 3, 0, Some(0), &[(&[0, 0, 0], 3)]),
+            game_pay(&c, true, 0, 0, &[(0, 3.0 + 500.0 / 1_000.0, 3)], 150),
+        ),
+        (
+            "Schaden ohne Abschuss, Niederlage",
+            pilot(false, 0, 0, Some(0), &[(&[15], 1)]),
+            game_pay(&c, false, 0, 0, &[(15, 0.99, 0)], 150),
+        ),
+        (
+            "Gen 3 gegen Gen 1, Bruchteile",
+            pilot(true, 1, 0, Some(15), &[(&[0], 2)]),
+            game_pay(&c, true, 0, 15, &[(0, 1.999, 1)], 150),
+        ),
+    ];
+    for (name, p, pay) in cases {
+        let bound = checks::mission_pay_max(&c, &p).unwrap();
+        assert!(pay <= bound, "{name}: game {pay} > bound {bound}");
+    }
+    assert!(game_pay(&c, true, 0, 0, &[(0, 1.0, 1), (0, 1.0, 1)], 100) > old_bound, "the damage share alone was missing");
 }
 
 #[test]
@@ -179,10 +243,11 @@ async fn db_sp_account_honest_and_manipulated() {
     assert_eq!(audits(&pool, me, "sp_over_bound").await, 0);
 
     // Manipulated: +50 000 on top of the next battle's pay -> corrected to
-    // 14 000 + 9 000 in the stored record, audit row.
+    // 14 000 + the bound 15 000 in the stored record, audit row (W849: 8 000
+    // + 2 kills x 500 + damage share 500 x (1 life + 1 opponent), x 1.5 item).
     let t1 = t0 + Duration::minutes(10);
     battle_with_save(&pool, &c, round, 1, me, foe, t1, 14_000 + 9_000 + 50_000).await;
-    assert_eq!(stored_sp(&pool, me).await, 23_000);
+    assert_eq!(stored_sp(&pool, me).await, 29_000);
     assert_eq!(audits(&pool, me, "sp_over_bound").await, 1);
 
     // A save without any battle: checked at once.

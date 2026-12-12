@@ -319,7 +319,7 @@ fn db_gateway_results_plausibility_annul() {
         let ok = |cmd: u16| (cmd + 0x1000, 0u8);
         let (cmd, p) = transact(&gw, &ticket, 0, 0x5026, &add_user_point(round, turn, map, [5; 10])).await;
         assert_eq!((cmd, p[0]), ok(0x5026));
-        let (cmd, p) = transact(&gw, &ticket, 0, 0x5027, &add_mission_point(round, turn, map, 100, HSD)).await;
+        let (cmd, p) = transact(&gw, &ticket, 0, 0x5027, &add_mission_point(round, turn, map, 60, HSD)).await;
         assert_eq!((cmd, p[0]), ok(0x5027));
         // Implausible: answered like a success, not applied.
         let (cmd, p) = transact(&gw, &ticket, 0, 0x5026, &add_user_point(round, turn, map, [1_000_000; 10])).await;
@@ -328,7 +328,7 @@ fn db_gateway_results_plausibility_annul() {
         assert_eq!((cmd, p[0]), ok(0x5027));
 
         assert_eq!(stat1().await, 5);
-        assert_eq!(wartide().await, tide_before + 100);
+        assert_eq!(wartide().await, tide_before + 60);
         let ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway_result WHERE player_id = $1")
             .bind(player)
             .fetch_one(&pool)
