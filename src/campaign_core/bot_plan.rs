@@ -455,8 +455,10 @@ fn choose_strength(
             let t0 = rating::team_strength(humans[0], bots[0], ea);
             let t1 = rating::team_strength(humans[1], bots[1], eb);
             let p = rating::expectation(t0, t1, table.vt_factor, table.vt_diff_cap, vt_sums, size);
-            // Win chance to 0.1 percentage points: closer is no better (§12.2 tie).
-            let off = ((p - 0.5).abs() * 1000.0).round() as i64;
+            // §12.2 with the tolerance of the table (W841): a win chance within
+            // `plan_tolerance_pp` of 50 % counts as exact, beyond it the excess
+            // counts to 0.1 percentage points (tolerance 0 = the rule before W841).
+            let off = (((p - 0.5).abs() * 100.0 - table.plan_tolerance_pp).max(0.0) * 10.0).round() as i64;
             let near = ((ea - h_mean).abs() * f64::from(bots[0]) + (eb - h_mean).abs() * f64::from(bots[1]))
                 / f64::from((bots[0] + bots[1]).max(1));
             let key = (off, near);
