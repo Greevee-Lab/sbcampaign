@@ -1317,23 +1317,19 @@ class Run:
                         self.cheat("double_report")
 
         off = lambda x: start + x * self.turn_len / 600.0  # noqa: E731  offsets are for 10-minute turns
-        if farm_turn and farmer:
-            def first_slot():
-                self.sleep_until(off(160))
-                human_slot(0)
-            self.farm(rnd, turn, farmer, start, first_slot)
-        else:
+        bot_battles = []
+
+        def plan_bots():
             # Bot plans first (the result comes after the shortest battle time).
-            self.sleep_until(off(150))
-            bot_battles = self.plan_bot_battles(rnd, turn, fighters, in_war, cheater)
+            bot_battles.extend(self.plan_bot_battles(rnd, turn, fighters, in_war, cheater))
             for b in bot_battles:
                 in_lobby.update([b["host"]] + b["mates"] + b["foes"])
-            self.sleep_until(off(160))
-            human_slot(0)
-            self.sleep_until(off(290))
+
+        def slot1():
             human_slot(1)
             self.voucher_sweep(active, turn)
-            self.sleep_until(off(420))
+
+        def bots_and_cheats():
             in_lobby.clear()
             for b in bot_battles:
                 if b["host"] is cheater:
@@ -1346,10 +1342,26 @@ class Run:
                     self.map_outside_turn(cheater, farmer, rnd, turn)
                 self.cheater_capture(cheater, [p for p in self.pilots if p.cur != cheater.cur and p.registered])
                 self.forged_bot_results(cheater, rnd, turn)
-            # 570: 150 s after the bot slot (a battle groups 120 s), settled before the change at 730.
-            self.sleep_until(off(570))
+
+        def slot2():
             human_slot(2)
             self.voucher_sweep(active, turn)
+
+        # 570: 150 s after the bot slot (a battle groups 120 s), settled before the change (CHANGE_DELAY after the end).
+        steps = [(off(150), plan_bots), (off(160), lambda: human_slot(0)), (off(290), slot1), (off(420), bots_and_cheats),
+                 (off(570), slot2)]
+        # W862: the farm turn is a whole turn; the farmer plays his bot farm beside it (he is in nothing else).
+        farm = self.farm(rnd, turn, farmer, start) if farm_turn and farmer else iter(())
+        wake = next(farm, None)
+        for t, step in steps:
+            while wake is not None and wake <= t:
+                self.sleep_until(wake)
+                wake = next(farm, None)
+            self.sleep_until(t)
+            step()
+        while wake is not None:
+            self.sleep_until(wake)
+            wake = next(farm, None)
 
     def plan_bot_battles(self, rnd, turn, fighters, in_war, cheater):
         out = []
@@ -1392,14 +1404,15 @@ class Run:
         self.bot_result(p, fake, 1, turn, 1, p.cur, "hsd" if p.cur != "hsd" else "prf", [], "cheat_unknown_plan")
         self.cheat("bot_unknown_plan")
 
-    def farm(self, rnd, turn, farmer, start, first_slot):
-        """Bot farm: bot-only battles one after the other, more than the cap of a turn.
+    def farm(self, rnd, turn, farmer, start):
+        """Bot farm: bot-only battles one after the other, more than the cap of a turn. A generator: it
+        yields the time it wants to go on at, the turn's other steps run meanwhile.
 
         W862: a result comes at least bot_min_battle_secs (>= 250 s, the window that assigns a bot result
         to its battle) after its plan, and the next plan only after the result (one open plan per host),
-        so the battles follow each other: the first plan right after the setup, the human slot while it
-        runs, each result as early as the rule allows. The last result must come 25 s before the end of
-        the turn, so that its battle is settled before the change (CHANGE_DELAY after the end)."""
+        so the battles follow each other: the first plan right after the setup, each result as early as
+        the rule allows. The last result must come 25 s before the end of the turn, so that its battle is
+        settled before the change (CHANGE_DELAY after the end)."""
         enemy = "prf" if farmer.cur != "prf" else "hsd"
         last = start + self.turn_len - 25
         n = 0
@@ -1408,16 +1421,11 @@ class Run:
             if now() + self.a.bot_min_secs + 2 > last:
                 break
             b = self.bot_battle_plan(rnd, turn, mp, farmer, [], [], enemy, "farm")
-            if i == 0:
-                first_slot()
-                first_slot = None
             if not b:
                 continue
-            self.sleep_until(b["planned_at"] + self.a.bot_min_secs + 2)
+            yield b["planned_at"] + self.a.bot_min_secs + 2
             self.bot_battle_play(b, winner_side=0, tag="farm")
             n += 1
-        if first_slot:
-            first_slot()
         self.events["farmer_bot_battles"] += n
         log("farmer: %d bot-only battles in turn %d" % (n, turn))
 
