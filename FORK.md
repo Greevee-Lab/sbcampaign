@@ -87,6 +87,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W841 (K16/K18, §12.2): plan tolerance. New table field `plan_tolerance_pp` = 0.5 (default `PLAN_TOLERANCE_PP_DEFAULT` = 0.5 when a table has none, must be finite and in 0..5), table version `w738-pw8-w828-w841-2026-12-12` (same table, other plans). `choose_strength`: a win chance within the tolerance of 50 % counts as exact, beyond it the excess counts to 0.1 percentage points, then the bots nearest the players' Elo mean; tolerance 0 = the rule before W841. Reason (W840): with c = 3.5 nearly every lobby has some strength pair at 50.0 %, so the nearness rule hardly applied (turn 1, two veterans: 50 against 20; now 130 against 100 at 49.9 %). The concept's §12.2 table (c = 0, equal VT sums) changes in one row: 2 x 1 550 + 1 bot against 3 bots gets 90 against 300 (49.8 %) instead of 50 against 110 | `data/bot_strength_table.toml`, `src/campaign_core/bot_strength.rs` (`plan_tolerance_pp`, `PLAN_TOLERANCE_PP_DEFAULT`, `PLAN_TOLERANCE_PP_MAX`), `src/campaign_core/bot_plan.rs` (`choose_strength`), `src/campaign_core/bot_plan_tests.rs` | no (Steelbound rules) |
 | W845 (K34) test only: a side change under the campaign rules as the game reloads after the transfer (W515 client patch): a connection of the new side gets the shop offer, the purchase limits and the VtAdd refusal (status 2) of that side, the old side keeps its garage and its used limit; the client shows a hint for a refused purchase (status 2, shorter list) and a shorter VtCapture answer, the protocol is unchanged | `src/campaign_core/w845_swap_tests.rs`, `src/campaign_core/mod.rs` (test module) | no |
 | W849 (K02, K17, K32; RE W848): war points and mission pay like the game. War points: the game sends ⌊60/n⌋ for a win (n = humans of the side), 0 otherwise, so a side gets at most 60 per battle: `max_mission_points` 60 (was 10 000); in the settlement a report above 0 counts only with the same pilot's own win (`war_points_dropped ... not_won`), at most 60 per side and battle (`battle::SIDE_WAR_POINTS_MAX`, in the order of arrival, `war_points_capped`); bots: a plan side **without humans** that wins gets `bot_win_war_points` (60, at most 60) once, bots on a side with humans 0 (was 60 per winning bot); in a bot-only battle each human of the winning side gets ⌊60/n⌋ (was 60 each); `bot_loss_war_points` removed (only 0 accepted). Time end: decided by points like the game (K32 client, W849), no longer assumed a draw. Mission pay bound (`checks::mission_pay_max`): damage share and item bonus (150 %) added, opponents with their lives (`battle::Enemy`), no known opponent = unbounded; supply points handed over in a trade move on the accounts (`checks::credit_trade`). See "Mission pay and war points (W849)" | `src/campaign_core/battle.rs`, `src/campaign_core/bot_result.rs`, `src/campaign_core/checks.rs`, `src/command.rs` (`trade_user_info`), `src/gateway_steelbound/limits.rs`, `src/campaign_core/w849_points_tests.rs`, `src/campaign_core/mod.rs` (test module), tests adjusted to the game values (`battle_tests`, `bot_result_tests`, `checks_tests`, `gateway_tests`, `integration_tests`, `w832_tests`, `gateway_steelbound/tests.rs`), `deploy/README.md`, `deploy/config/*.example` | no (game rule; the side limit needs `paired_results`) |
+| W852 (user decisions 12.12.2026; §2.1, §3.3, §12): **combat value per VT type** ("Kampfwert", Elo-like, never public): start values per class in the strength table (`[vt_combat]`, provisional from W828: lineup values x 5/4 = weak Gen 2 -458.75, strong Gen 2 +192.5, Gen 3 +213.75, Gen 1 0), tracked in every rated battle in the Elo transaction (`core.vt_rating` per start value version and type, `core.vt_rating_event`; rate 8 x (result - expectation) per side, each type by its share of the side's members, at most 400 from the start value). With `[vt_combat]` the expectation uses the combat value difference per member instead of `c` x value (players' Elo and bot plan alike). **Efficient bot VT choice**: VTs and strengths together; the lineups that reach 50 % within the plan tolerance, then the fewest Gen 3, then the smallest bot value sum (then the side's weights, bots nearest the players, plan id); the cap "no bot above the strongest player VT" is gone (the cheapest lineup keeps the bots below unless the strength needs more); the plan stores the combat values it used. **Claims from bot battles**: the claim step counts the battles against a bot party up to the cap (`battle_counted_pilot`, 6 per host and turn, 300 s, one open plan); active pilots and underdog activity unchanged. **Faction per side in the plan**: extension frame version 2 (`bot_plan_resp` with `u8 faction` per side), the server answers in the request's version (version 1 clients unchanged). Table version `w738-pw8-w828-w841-w852-2026-12-12`. See "Combat values and the efficient bot VT choice (W852)" | `src/campaign_core/vt_combat.rs`, `src/campaign_core/bot_plan.rs`, `src/campaign_core/rating.rs` (`vt_part`, `battle_expectation`, `RatedSide::vt_types`, tracking in `apply_rated_battle`), `src/campaign_core/bot_strength.rs` (`vt_combat`), `src/campaign_core/battle.rs`, `src/campaign_core/bot_result.rs` (`BattleBots::vt_types`), `src/campaign_core/economy.rs` (`claim_battles_by_pilot`), `src/campaign_core/supply.rs`, `src/campaign_core/ext.rs`, `src/core_api/ext.rs` (`PlanSide::faction`), `src/gateway_steelbound/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `src/campaign_core/mod.rs` (modules), `data/bot_strength_table.toml`, `sql/fork/w852_vt_rating.sql`, `sql/fork/migrations.list`, `src/campaign_core/w852_tests.rs`, tests adjusted (`bot_plan_tests`, `rating_tests`, `bot_result_tests`, `ext_tests`, `gateway_steelbound/ext_tests.rs`, `integration_tests`, `w849_points_tests`) | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -377,7 +378,8 @@ with pin, ticket, identity known), never mixed into the original protocol:
   with `limits.ext_channel = false`) answers `3` unsupported; the client then
   knows it talks to an older server and uses its fallback. Other flag bits
   are still refused.
-- **Frames** (both directions, big-endian): `"SBXF"`, version `1`, `u8`
+- **Frames** (both directions, big-endian): `"SBXF"`, version `1` or `2`
+  (W852; the server answers in the version of the request), `u8`
   type, `u32` request id (echoed), `u16` payload length (at most 256), payload.
   The header is checked before any payload byte is read; nothing is allocated
   from a length above the limit. Every payload has a fixed layout, is parsed
@@ -389,7 +391,7 @@ with pin, ticket, identity known), never mixed into the original protocol:
 | Type | Direction | Payload |
 |---|---|---|
 | `0x01` bot_plan_req | C→S | `u16 turn, u8 map, u8 0`, 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u8 bot_slots, u8 n_humans, n x (u32 account, u16 vt_type)`; side 0 = host's side |
-| `0x81` bot_plan_resp | S→C | `u64 plan_id (≠ 0), u16 table_version`, 2 x side: `u16 power 0..300, u8 n, n x u16 vt_type` (n = bot_slots) |
+| `0x81` bot_plan_resp | S→C | `u64 plan_id (≠ 0), u16 table_version`, 2 x side: `u16 power 0..300, u8 n, n x u16 vt_type` (n = bot_slots); version 2 (W852): 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u16 power, u8 n, n x u16 vt_type` |
 | `0x02` bot_result | C→S | `u64 plan_id, u8 flags (bit 0 fallback ⇔ plan_id 0), u8 winner (0 draw, 1 side 0, 2 side 1), u16 turn, u8 map, u8 faction side 0, u8 faction side 1, u8 n ≤ 9`, n x `u8 side, u16 vt_type, u16 kills ≤ 200, u16 losses ≤ 200, u8 bases ≤ 16` |
 | `0x82` bot_result_ack | S→C | `u8` 0 recorded, 1 not counted |
 | `0x03` side_counts_req | C→S | empty |
@@ -508,7 +510,8 @@ without a human opponent, so they count for nothing that rests on them):
 | Battle count of the purchase limits (K07) | yes | yes (`battle_counted_pilot`) | no |
 | Ranking / statistics points (leaderboard, war leaderboard) | yes | no | no |
 | Turn awards, round rank, round prizes | yes | no | no |
-| Claims, active pilots, underdog activity | yes | no | no |
+| Claims (W852, user decision 12.12.2026: active turn and split by side) | yes | yes (`battle_counted_pilot`) | no |
+| Active pilots, underdog activity | yes | no | no |
 | Farm brake count | yes | no (the cap of 6 ends before the brake at 7) | no |
 | Mission pay check (K02): enemy bot VTs | yes | yes | yes |
 | Public export schema 1 | booked stats | entry marked `"unrated": true`, raw numbers, not in the VT statistics | as bot-only |
@@ -927,15 +930,9 @@ strong they play (fine balance), from an internal Elo of the players.
   start. The table also carries the VT factor `c` of the expectation and the
   limit of the VT difference per member (`vt_factor`, `vt_diff_cap`; W840:
   c = 3.5 from the bot lab W828, limit +-50 value points, measured up to 48).
-  **Note for §12.3 (W828, not built):** in Conquest the VT value counts
-  twice: an expensive VT wins more kills, but every own loss costs its value
-  from the side's points. Measured per lineup (win Elo, Gen 1 = 0): weak
-  Gen 2 -367, strong Gen 2 +154, Gen 3 +171, so a "weak Gen 2" side (Blade,
-  Prominence M1, Scare Face II, Yellow Jacket) is weaker than a Gen 1 side
-  despite a higher VT sum. The bot VT choice evens out VT sums only; a later
-  step could avoid weak Gen 2 as filler or use a measured combat value per VT
-  (bot lab) instead of the value `+0xA0`. Modes without the deduction
-  (CTC/Battle Royal) would rather follow the kill factor (c about 9).
+  W852: with a `[vt_combat]` section the VT part of the expectation is the
+  combat value per VT type instead (see "Combat values and the efficient bot
+  VT choice (W852)"); `vt_factor`/`vt_diff_cap` then do not count.
 - **Internal Elo** (`rating.rs`, K15): `core.rating` (player_id, rating,
   games, provisional_left, updated_at = time of the newest rated battle) and
   `core.rating_event` (battle id + time, plan id, side, before, after,
@@ -952,16 +949,14 @@ strong they play (fine balance), from an internal Elo of the players.
   request)` (or `SbCampaignCore::bot_plan`) takes the lobby (players per side
   with their VT, free places per side, turn), checks it (two different sides,
   3..5 members each, at least one player, each player once, known VTs, turn =
-  campaign turn), picks the bot VTs (§2.1/§12.3: own catalog of the side,
-  released by the turn in `shop`, no round prizes, no Jaralaccs, not above the
-  strongest player VT; smallest |sum A - sum B| + 0.5 x distance to the
-  player mean - 2 x ln(weight), weight = share of the type in the side's
-  sorties of the last 7 days of this turn in `battle_vt`, Gen 1 at least 5 %,
-  others at least 1 %) and then the bot strength per side (§12.2: grid of 10,
-  win chances within the table's `plan_tolerance_pp` (0.5, W841) of 50 % count
-  as equal, beyond it the excess counts to 0.1 points; then bots closest to
-  the players' mean Elo). Ties of the VT choice: lower VT values first, then a draw from
-  the plan id. The plan is a pure function of input and plan id; `battle_plan`
+  campaign turn), picks the bot VTs and the bot strength per side together
+  (W852, see below; candidates: own catalog of the side, released by the turn
+  in `shop`, no round prizes, no Jaralaccs; strength §12.2: grid of 10, win
+  chances within the table's `plan_tolerance_pp` (0.5, W841) of 50 % count as
+  equal, beyond it the excess counts to 0.1 points; then bots closest to the
+  players' mean Elo; weight = share of the type in the side's sorties of the
+  last 7 days of this turn in `battle_vt`, Gen 1 at least 5 %, others at
+  least 1 %, a tie-break between lineups of the same cost). The plan is a pure function of input and plan id; `battle_plan`
   stores input, plan, predicted win chance of side 0, "at the limit" (a bot
   side at 0 or 300) and the table version; `recompute_stored_plan` checks a
   stored plan. The transport (`bot_plan_req/resp`) is the extension channel
@@ -985,6 +980,73 @@ the database; no cross-schema keys; Elo not in the export) and
 §12.2 table; the seven lobbies of the §2.1 table; catalog rules; the weights
 of §12.3; determinism from the plan id; refused requests; storage and
 recomputation; calibration summary and report file).
+
+## Combat values and the efficient bot VT choice (W852)
+
+User decisions 12.12.2026 (Steelbound campaign concept §2.1, §3.3, §12.3).
+
+- **Combat value per VT type** (`vt_combat.rs`): an Elo-like number per VT
+  type, Gen 1 = 0. The VT value `+0xA0` is a price (Conquest points, hangar
+  place), not a strength: the bot lab (W828) measured a weak Gen 2 lineup
+  (Blade, Prominence M1, Scare Face II, Yellow Jacket) 367 Elo **below** a
+  Gen 1 lineup. Start values per class (`[vt_combat]` in the strength table,
+  version `w828-vorlaeufig-2026-12-12`, until W853 measures them): the W828
+  lineups were 4 VTs of the class + 1 Vitzh, one member moves the team mean
+  by a fifth, so a VT is worth 5/4 of its lineup: weak Gen 2 -458.75, strong
+  Gen 2 +192.5, Gen 3 +213.75 (classes as `sql/fork/k06_economy.sql`;
+  unmeasured: Jaralaccs N 0, claim Jaralaccs as strong Gen 2, round prizes as
+  Gen 3; single types can be set with `types = [[type, value]]`).
+- **Expectation** (§12.1): D = team 0 - team 1 + (combat sum 0 - combat sum
+  1) / team size, over every member with a known VT (players from
+  `battle_vt`, bots from the plan); it replaces `c` x value
+  (`rating::vt_part`). Without `[vt_combat]` the rule of W840 holds.
+- **Tracking** like Elo in every rated battle, in the Elo transaction under
+  the same lock and order (`rating::apply_rated_battle`): side i moves by
+  `rate` (8) x (result - expectation); each VT type of the side gets its share
+  (members of the type / members of the side, members without a known VT
+  count); a tracked value stays within `max_drift` (400) of its start value.
+  Pure function `vt_combat::track`, deterministic. `core.vt_rating`
+  (seed_version, vt_type, rating, games, updated_at) holds the values per
+  start value version (a new version starts from its start values, the old
+  rows stay as history), `core.vt_rating_event` one row per type and battle.
+  **Never public** (not in the export; guard test).
+- **Bot plan** (`bot_plan::choose`): every pair of lineups (multisets of the
+  candidates, grouped by Gen-3 count, value sum and combat sum) is tried; a
+  pair **reaches the strength** when some strength pair of the grid brings
+  the win chance within the plan tolerance (found by a binary search over the
+  sorted team differences). Order: distance beyond the tolerance, fewest
+  Gen 3 (a Gen 3 only when nothing else reaches it), smallest **value sum of
+  the bot VTs** (a cheap bot gives the enemy fewer points and costs its side
+  less when it falls), the side's weights (§12.3), bots nearest the players'
+  Elo, a draw from the plan id. A weak Gen 2 is weaker and dearer than a
+  Gen 1, so it never comes as a reinforcement; it only comes where a side must
+  be weaker than its strengths alone allow (players in weak Gen 2 on the other
+  side). The cap "no bot above the strongest player VT" is gone. The combat
+  values in use are part of the stored input (`vt_combat` in
+  `battle_plan.input`), so a plan is recomputed exactly.
+- **Faction per side**: the plan names each side's faction (side 0 the
+  host's, side 1 its opponent, as paired in the request and checked by the
+  gateway); frame version 2 carries it (`bot_plan_resp`), the gateway refuses
+  a core answer whose factions differ from the request. Version 1 clients
+  get the layout of W824.
+- **Claims** (§3.3): `supply::credit_claims` counts the battles of
+  `battle_counted_pilot` (`economy::claim_battles_by_pilot`): scored battles
+  plus battles against a bot party up to the cap (6 per host and turn, at
+  least `bot_min_battle_secs`, one open plan per host). A turn with only bot
+  battles is an active turn. Active pilots of the circulation limit and the
+  underdog activity still read the scored battles.
+
+Tests: `campaign_core::w852_tests` (classes = shop migration; start values
+give back the W828 lineup values; the `[vt_combat]` checks; expectation with
+combat values; tracking: zero sum, damped, bounded, deterministic over 300
+battles; tracking in the Elo transaction once per battle and per version;
+brute force: in 29 lobbies the plan is the cheapest pair that reaches the
+strength, with combat values and with `c`; Gen 3 only when needed (3 x 1 660:
+three Prominence M2, 3 x 1 680: two Quasar); weak Gen 2 never a
+reinforcement (turns 4..8, three sides); the faction of each side in the
+plan and on the wire; stored combat values recompute the plan; claims count
+6 of 7 bot battles of a host), frame version 2 in
+`gateway_steelbound/ext_tests.rs` and `campaign_core/ext_tests.rs`.
 
 ## Integration of the campaign rules (W829)
 
