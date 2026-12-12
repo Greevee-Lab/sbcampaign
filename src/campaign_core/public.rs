@@ -452,7 +452,9 @@ pub async fn collect(pool: &PgPool, battles: usize, round: Option<i16>) -> Resul
     // Trend: war points of the last 24 hours against the 24 hours before.
     // W835: the booked war points (after the pairing and the farm brake,
     // `applied_points`; a report that never reached the war tide does not
-    // count) plus the war points of counted bot results (K17).
+    // count) plus the war points of counted bot results (K17). W837: the bot
+    // part leaves out hidden hosts and suspended reporting identities like
+    // `{open}` does for the reports.
     let trend: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT t.faction,
                 COALESCE(SUM(t.points) FILTER (WHERE t.at > now() - INTERVAL '24 hours'), 0)::bigint,
@@ -467,6 +469,7 @@ pub async fn collect(pool: &PgPool, battles: usize, round: Option<i16>) -> Resul
              FROM public.bot_result r JOIN public.bot_result_bot b ON b.result_id = r.result_id
              WHERE r.status = 'counted' AND r.round = $1 AND r.settled_at > now() - INTERVAL '48 hours'
                AND b.war_points IS NOT NULL AND r.host_player_id NOT IN {HIDDEN}
+               AND NOT EXISTS (SELECT 1 FROM core.identity i WHERE i.identity_id = r.identity_id AND i.suspended)
          ) t
          GROUP BY t.faction"
     )))

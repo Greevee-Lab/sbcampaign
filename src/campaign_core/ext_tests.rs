@@ -10,7 +10,7 @@ use super::{
 use crate::{
     core_api::{
         Provider, ResolvedIdentity,
-        ext::{BotOutcome, BotPlanRequest, BotResultReport, ExtCore, PlanHuman, PlanSideRequest, SideFaction, Winner},
+        ext::{BotOutcome, BotPlan, BotPlanRequest, BotResultReport, ExtCore, PlanHuman, PlanSideRequest, SideFaction, Winner},
     },
     gateway_steelbound::{
         Gateway,
@@ -139,16 +139,21 @@ fn plan_request_only_the_host_is_real() {
     assert!(plan_request(&host, &other).is_none());
     // Follow-up review 2: the key is the lobby's shape (host, sides, humans
     // and slots per side, host's VT); free fields of the host do not change it.
-    let key = |r: &BotPlanRequest| request_key(host.player_id, &plan_request(&host, r).unwrap());
+    let key = |r: &BotPlanRequest| request_key(host.player_id, r.map, &plan_request(&host, r).unwrap());
     let k = key(&req);
     assert_eq!(k.len(), 32);
-    assert_ne!(k, request_key(Uuid::from_u128(3), &p), "per host");
+    assert_ne!(k, request_key(Uuid::from_u128(3), req.map, &p), "per host");
     let mut free = req.clone();
     free.sides[0].humans[1].account = 13_500_999;
     free.sides[0].humans[1].vt_type = 15;
     free.sides[1].humans[0].vt_type = 12;
-    free.map = 3;
-    assert_eq!(key(&free), k, "other accounts, their VTs and the map do not re-roll the plan");
+    assert_eq!(key(&free), k, "other accounts and their VTs do not re-roll the plan");
+    // W837: the map is part of the shape (the result must name the plan's map).
+    let mut map = req.clone();
+    map.map = 2;
+    assert_ne!(key(&map), k, "the map is part of the shape");
+    map.map = req.map;
+    assert_eq!(key(&map), k);
     let mut shape = req.clone();
     shape.sides[0].humans[0].vt_type = 1;
     assert_ne!(key(&shape), k, "the host's VT is part of the shape");
@@ -504,6 +509,89 @@ fn db_ext_k17_plan_result_battle_elo() {
         assert_eq!((event_plan, result), (Some(plan_uuid), 0.0), "Elo with the plan's bot anchors");
         assert!((0.3..=0.7).contains(&expected), "the plan balanced the battle: {expected}");
         tx.rollback().await.unwrap();
+    });
+}
+
+/// W837: the map is part of the plan's key. A plan for map 1, then the host
+/// changes the mission in the lobby (map 2): a new plan that supersedes the
+/// first; the result with map 2 is counted, the old plan with map 1 is
+/// refused (superseded).
+#[test]
+fn db_ext_plan_map_change_supersedes() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), generous_limits());
+        let host = synthetic_account(50);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17Map", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let player = player_of(&pool, host).await.unwrap();
+        let turn = current_turn(&pool).await;
+
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let on_map = |map: u8| BotPlanRequest { map, ..lobby(host, turn) };
+        let f = ask(&mut c, FrameType::BotPlanReq, 1, &ext::encode_bot_plan_req(&on_map(1))).await.unwrap();
+        let first = ext::parse_bot_plan_resp(&f.payload).unwrap();
+        let f = ask(&mut c, FrameType::BotPlanReq, 2, &ext::encode_bot_plan_req(&on_map(2))).await.unwrap();
+        let second = ext::parse_bot_plan_resp(&f.payload).unwrap();
+        drop(c);
+        task.await.unwrap();
+        assert_ne!(first.plan_id, second.plan_id, "another map is a new plan");
+        let rows: Vec<(i64, Option<i16>, bool)> = sqlx::query_as(
+            "SELECT wire_id, \"map\", superseded_at IS NOT NULL FROM battle_plan WHERE host_player_id = $1 ORDER BY created_at",
+        )
+        .bind(player)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(first.plan_id as i64, Some(1), true), (second.plan_id as i64, Some(2), false)]);
+
+        // Both missions took 10 minutes (the minimum mission time is not the reason).
+        sqlx::query("UPDATE battle_plan SET created_at = created_at - interval '10 minutes' WHERE host_player_id = $1")
+            .bind(player)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let report = |plan: &BotPlan, map: u8| {
+            let mut bots = Vec::new();
+            for (i, s) in plan.sides.iter().enumerate() {
+                for &vt in &s.bot_vts {
+                    bots.push(BotOutcome { side: i as u8, vt_type: vt, kills: (i == 1) as u16, losses: 0, bases: 0 });
+                }
+            }
+            BotResultReport {
+                plan_id: plan.plan_id,
+                fallback: false,
+                winner: Winner::Side1,
+                turn,
+                map,
+                factions: [SideFaction::Hsd, SideFaction::Prf],
+                bots,
+            }
+        };
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotResult, 1, &ext::encode_bot_result(&report(&first, 1))).await.unwrap();
+        assert_eq!((f.kind, f.payload.clone()), (FrameType::BotResultAck, vec![1u8]), "the old plan of map 1 is not counted");
+        let f = ask(&mut c, FrameType::BotResult, 2, &ext::encode_bot_result(&report(&second, 2))).await.unwrap();
+        assert_eq!((f.kind, f.payload.clone()), (FrameType::BotResultAck, vec![0u8]), "the plan of map 2 is recorded");
+        drop(c);
+        task.await.unwrap();
+        let refused: Vec<String> =
+            sqlx::query_scalar("SELECT detail FROM audit_log WHERE player_id = $1 AND action = 'bot_result_refused'")
+                .bind(player)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(refused, vec![format!("plan {:016x} superseded", first.plan_id)]);
+        let stored: (i64, Option<i16>) = sqlx::query_as(
+            "SELECT p.wire_id, r.\"map\" FROM bot_result r JOIN battle_plan p ON p.plan_id = r.plan_id WHERE r.host_player_id = $1",
+        )
+        .bind(player)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (second.plan_id as i64, Some(2)));
     });
 }
 

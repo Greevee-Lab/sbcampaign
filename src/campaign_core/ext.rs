@@ -13,7 +13,7 @@
 //!   nothing about them (no Elo oracle, no existence check). The plan id on
 //!   the wire is the low 64 bits of the random plan uuid ([`wire_plan`]),
 //!   the table version a 16-bit tag of the version string. The same lobby
-//!   shape of the same host ([`request_key`]) gets the same plan while it is
+//!   shape and map of the same host ([`request_key`], W837) gets the same plan while it is
 //!   open ([`bot_plan::REUSE_SECS`]); at most one open plan per host and turn
 //!   (review M2 and follow-up).
 //! - `bot_result` (K17): [`bot_result::take`]: looked up by wire id and host,
@@ -104,13 +104,22 @@ pub fn plan_request(host: &ResolvedIdentity, req: &BotPlanRequest) -> Option<bot
 }
 
 /// Key of a lobby's shape for the reuse of plans (W835 review): the host,
-/// and per side the faction, the number of humans and of bot slots, and the
-/// host's VT. Nothing a host can change freely without changing the battle
-/// (other accounts, their VTs, the map field) goes in, so the same shape
-/// always gets the same open plan (no re-rolling of bot VTs).
-pub fn request_key(host: Uuid, req: &bot_plan::BotPlanRequest) -> String {
+/// the map, and per side the faction, the number of humans and of bot slots,
+/// and the host's VT. Nothing a host can change freely without changing the
+/// battle (other accounts, their VTs) goes in, so the same shape always gets
+/// the same open plan (no re-rolling of bot VTs).
+///
+/// W837: the map is part of the shape. The result must name the plan's map
+/// (`bot_result`, reason `map`), so a plan reused across a map change in the
+/// lobby could never be counted. Another map is another battle like another
+/// VT or slot count: a new plan that supersedes the open one, and asking for
+/// the old map again reopens the old plan. The gateway bounds the map to
+/// `max_map` (0..=3), plans stay limited per identity (1/30 s) with one open
+/// plan per host and turn, and every plan needs the minimum mission time.
+pub fn request_key(host: Uuid, map: u8, req: &bot_plan::BotPlanRequest) -> String {
     let mut h = Sha256::new();
     h.update(host.as_bytes());
+    h.update([map]);
     for s in &req.sides {
         h.update(s.side.as_str().as_bytes());
         h.update([s.humans.len() as u8, s.bot_slots]);
@@ -155,7 +164,7 @@ impl ExtCore for SbCampaignCore {
             return Ok(None);
         }
         let Some(plan_req) = plan_request(host, req) else { return Ok(None) };
-        let link = bot_plan::PlanLink { request_key: request_key(host.player_id, &plan_req), map: i16::from(req.map) };
+        let link = bot_plan::PlanLink { request_key: request_key(host.player_id, req.map, &plan_req), map: i16::from(req.map) };
         match bot_plan::bot_plan_linked(
             self.pool(),
             self.core_pool(),

@@ -690,8 +690,8 @@ pub async fn bot_plan(
 
 /// W835: how a plan of the extension channel is found again (K17): wire id
 /// (low 64 bits of the random plan id, never 0), the key of the request (same
-/// host, same lobby shape -> same plan while it is open, [`REUSE_SECS`]) and
-/// the map.
+/// host, same lobby shape and map -> same plan while it is open,
+/// [`REUSE_SECS`]; W837: the map is part of the key) and the map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanLink {
     pub request_key: String,

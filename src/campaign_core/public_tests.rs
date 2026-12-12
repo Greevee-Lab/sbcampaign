@@ -1495,3 +1495,50 @@ async fn db_public_vts() {
     assert!(newest.iter().any(|b| b["pilot"] == ace.as_str() && b["vt"] == "Vortex"));
     assert!(newest.iter().any(|b| b["pilot"] == bob_name.as_str() && b["vt"].is_null()), "bob's last battle has no VT");
 }
+
+/// W837: the bot part of the war point trend leaves out what `{open}` leaves
+/// out of the reports: hidden hosts and suspended reporting identities (an
+/// identity that was suspended after it reported for another player, e.g.
+/// moved by a link).
+#[tokio::test]
+async fn db_public_trend_bot_results_skip_suspended_identities() {
+    let Some(pool) = test_pool().await else { return };
+    let round = 2000 + (fresh() % 28000) as i16;
+    let a = player(&pool, "hsd", None, false, false).await;
+    let s = player(&pool, "hsd", None, false, true).await;
+    for (host, identity, points) in [(a.0, a.1, 60), (a.0, s.1, 700), (s.0, s.1, 800)] {
+        let plan: Uuid = sqlx::query_scalar(
+            "INSERT INTO battle_plan (plan_id, host_player_id, round, turn, table_version, win_chance, at_limit, input, plan)
+             VALUES (gen_random_uuid(), $1, $2, 1, 'w837', 0.5, false, '{}', '{}') RETURNING plan_id",
+        )
+        .bind(host)
+        .bind(round)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let result: i64 = sqlx::query_scalar(
+            "INSERT INTO bot_result (plan_id, host_player_id, identity_id, received_at, round, turn, \"map\", side0, side1,
+                                     humans0, humans1, winner, status, settled_at)
+             VALUES ($1, $2, $3, now(), $4, 1, 1, 'hsd', 'rb', 1, 0, 2, 'counted', now()) RETURNING result_id",
+        )
+        .bind(plan)
+        .bind(host)
+        .bind(identity)
+        .bind(round)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO bot_result_bot (result_id, idx, side, vt_type, kills, losses, bases, war_points)
+             VALUES ($1, 0, 1, 27, 1, 0, 0, $2)",
+        )
+        .bind(result)
+        .bind(points)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let snap = collect(&pool, 10, Some(round)).await.expect("collect");
+    let rb = &snap.sides["rb"];
+    assert_eq!((rb.last_24h, rb.prev_24h), (60, 0), "only the bot result of the open identity");
+}
