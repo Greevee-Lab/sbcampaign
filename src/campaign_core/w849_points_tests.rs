@@ -110,7 +110,7 @@ async fn store_plan_with(
         bot_slots: bots[i],
     };
     let request = bot_plan::BotPlanRequest { turn: turn as u16, sides: [side(0), side(1)] };
-    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()] };
+    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()], combat: None };
     let plan_id = loop {
         let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(&mut *c).await.unwrap();
         if bot_plan::wire_id_of(id) != 0 {

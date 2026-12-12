@@ -25,7 +25,9 @@
 //!   [`economy::rated_battles_by_pilot`] (result pairing of W820).
 //! - **Claims** ([`claim_increments`]): +1 per active turn, split by the
 //!   pilot's rated battles per side, x the side's underdog factor (<= 1.2),
-//!   credited by the turn change (step `supply`). Kept per round.
+//!   credited by the turn change (step `supply`). Kept per round. W852: the
+//!   battles against a bot party up to the cap count too
+//!   ([`economy::claim_battles_by_pilot`]).
 //! - **Vouchers** go to the highest claim of the side and tier among the
 //!   pilots without an open voucher of that tier (tie: a fixed lot per
 //!   voucher). Valid until the end of the turn, at least 3/7 of a turn
@@ -225,7 +227,8 @@ pub fn convoy_schedule(seed: &[u8; 32], start: DateTime<Utc>, len: ChronoDuratio
 /// turn change (runs once per change, see `takt`). Underdog factor of the
 /// side in that turn ([`economy::underdog_factor`]).
 pub async fn credit_claims(c: &mut PgConnection, round: i16, turn: i16) -> Result<u32, sqlx::Error> {
-    let rows = economy::rated_battles_by_pilot(c, round, turn).await?;
+    // W852: with the battles against a bot party up to the cap.
+    let rows = economy::claim_battles_by_pilot(c, round, turn).await?;
     let mut factors: Vec<(u8, f64)> = Vec::new();
     for f in SIDES {
         factors.push((f as u8, economy::underdog_factor(c, round, turn, f).await?));

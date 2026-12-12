@@ -264,6 +264,7 @@ fn bot_result_elo_with_bot_anchors() {
         count: [3, 2],
         strength: [Some(100), Some(100)],
         vt_sum: [60, 20],
+        vt_types: [vec![7, 7, 7], vec![0, 0]],
     };
     let b = battle::rated_battle(1, at, Some("hsd"), false, &pilots, Some(&bots)).unwrap();
     assert_eq!(b.plan_id, Some(Uuid::from_u128(42)));
@@ -271,7 +272,9 @@ fn bot_result_elo_with_bot_anchors() {
     assert_eq!((b.sides[0].humans.clone(), b.sides[0].bots, b.sides[0].bot_strength), (vec![HOST], 2, Some(100)));
     assert_eq!((b.sides[1].humans.len(), b.sides[1].bots, b.sides[1].bot_strength), (0, 3, Some(100)));
     assert_eq!((b.sides[0].vt_sum, b.sides[1].vt_sum), (10 + 20, 60));
-    let u = rating::rate_battle(table, &b, &HashMap::new()).unwrap();
+    // The rule of W840 (a table without `[vt_combat]`, W852): c x value.
+    let ct = super::bot_strength::StrengthTable { vt_combat: None, ..table.clone() };
+    let u = rating::rate_battle(&ct, &b, &HashMap::new(), None).unwrap();
     assert_eq!(u.len(), 1, "bots are anchors, never rated");
     // Equal teams; the VT sums 30 against 60 (3 per side) give c x (-10) =
     // -35 Elo with c = 3.5 (W840): E = 45.0 %, a win +22.0, a draw +2.0.
@@ -280,18 +283,23 @@ fn bot_result_elo_with_bot_anchors() {
     assert!((e - 0.4498).abs() < 1e-4, "{e}");
     assert!((u[0].after - (1379.0 + 40.0 * (1.0 - e))).abs() < 1e-9, "{}", u[0].after);
     let draw = battle::rated_battle(1, at, None, true, &pilots, Some(&bots)).unwrap();
-    let u = rating::rate_battle(table, &draw, &HashMap::new()).unwrap();
+    let u = rating::rate_battle(&ct, &draw, &HashMap::new(), None).unwrap();
     assert!((u[0].after - (1379.0 + 40.0 * (0.5 - e))).abs() < 1e-9);
     // Without c (the concept's example before the bot lab): 50 %, +20, draw 0.
-    let c0 = super::bot_strength::StrengthTable { vt_factor: 0.0, ..table.clone() };
-    let u = rating::rate_battle(&c0, &b, &HashMap::new()).unwrap();
+    let c0 = super::bot_strength::StrengthTable { vt_factor: 0.0, ..ct.clone() };
+    let u = rating::rate_battle(&c0, &b, &HashMap::new(), None).unwrap();
     assert!((u[0].expected - 0.5).abs() < 1e-9);
     assert!((u[0].after - (1379.0 + 20.0)).abs() < 1e-9, "{}", u[0].after);
     // A strong player (1600, not provisional) against the same bots: E > 50 %, a win brings less.
     let strong: HashMap<Uuid, PlayerRating> =
         [(HOST, PlayerRating { rating: 1600.0, games: 50, provisional_left: 0, updated_at: Some(at) })].into();
-    let u = rating::rate_battle(table, &b, &strong).unwrap();
+    let u = rating::rate_battle(&ct, &b, &strong, None).unwrap();
     assert!(u[0].expected > 0.5 && u[0].after - 1600.0 < 10.0, "{u:?}");
+    // W852: with combat values (built-in table) the VT types count, not the
+    // values: Vitzh + 2 Vitzh against 3 Decider are all Gen 1 (0) -> 50 %.
+    assert_eq!((b.sides[0].vt_types.clone(), b.sides[1].vt_types.clone()), (vec![0, 0, 0], vec![7, 7, 7]));
+    let u = rating::rate_battle(table, &b, &HashMap::new(), None).unwrap();
+    assert!((u[0].expected - 0.5).abs() < 1e-12, "{}", u[0].expected);
 }
 
 // ---- Database helpers ------------------------------------------------------------
@@ -320,7 +328,7 @@ pub(super) async fn store_plan(
             PlanSideRequest { side: sides[1], humans: vec![], bot_slots: bots[1] },
         ],
     };
-    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()] };
+    let input = PlanInput { request, elo: HashMap::new(), catalog: catalog(), sorties: [HashMap::new(), HashMap::new()], combat: None };
     let plan_id = loop {
         let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(&mut *c).await.unwrap();
         if bot_plan::wire_id_of(id) != 0 {
@@ -399,7 +407,7 @@ pub(super) async fn report(c: &mut PgConnection, key: (i16, i16, i16), player: U
     id
 }
 
-async fn account(c: &mut PgConnection, player: Uuid, faction: &str) {
+pub(super) async fn account(c: &mut PgConnection, player: Uuid, faction: &str) {
     let mut pilot = vec![0u8; checks::SP_OFFSET + 8];
     checks::set_sp(&mut pilot, 40_000);
     sqlx::query("INSERT INTO accounts (xuid, faction, pilot) VALUES ($1, $2::faction, $3)")
@@ -566,9 +574,9 @@ async fn db_bot_result_single_host_cannot_farm() {
         assert_eq!(tide_now, (full * 60, 0, 0), "battle {i}: host 60 (not 10 000), his 4 bots 0 (W849); nothing over the cap");
     }
     let scored: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
-    assert_eq!(scored, 0, "bot-only battles: no awards, round rank, claims, underdog activity");
+    assert_eq!(scored, 0, "bot-only battles: no awards, round rank, underdog activity");
     let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_counted_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
-    assert_eq!(counted, 6, "purchase limits count the battles up to the cap");
+    assert_eq!(counted, 6, "purchase limits and (W852) claims count the battles up to the cap");
     let note: Option<String> = sqlx::query_scalar("SELECT note FROM bot_result WHERE battle_id = $1").bind(ids[6]).fetch_one(&mut *c).await.unwrap();
     assert_eq!(note.as_deref(), Some("over_cap"));
     let dropped: i64 = sqlx::query_scalar(
@@ -595,8 +603,9 @@ async fn db_bot_result_single_host_cannot_farm() {
 /// Third review: what a bot-only battle does (FORK.md "Bot results").
 /// A solo host with 4 bots against 5 bots reports absurd stats and 10 000
 /// war points and wins: fixed 60 war points for the side (W849: his bots 0), the Elo with bot
-/// anchors, one battle for the purchase limits; nothing in the ranking
-/// (leaderboard), turn awards, round rank, claims or underdog activity.
+/// anchors, one battle for the purchase limits and (W852, user decision
+/// 12.12.2026) for the claims; nothing in the ranking (leaderboard), turn
+/// awards, round rank, active pilots or underdog activity.
 #[tokio::test]
 async fn db_bot_only_battle_effects() {
     use super::{awards, economy};
@@ -628,13 +637,15 @@ async fn db_bot_only_battle_effects() {
     // Ranking/statistics: nothing booked.
     let lb: i64 = sqlx::query_scalar("SELECT count(*) FROM leaderboard WHERE xuid = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(lb, 0, "no ranking points");
-    // Turn awards, round rank, claims, underdog: the battle is not there.
+    // Turn awards, round rank, active pilots, underdog: the battle is not there.
     assert!(!awards::turn_stats(c, round, 2).await.unwrap().iter().any(|s| s.player == host));
     awards::turn_awards(c, round, 2).await.unwrap();
     let places: i64 = sqlx::query_scalar("SELECT count(*) FROM award_place WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(places, 0);
     assert!(!awards::round_entries(c, round).await.unwrap().iter().any(|e| e.player == host));
-    assert!(!economy::rated_battles_by_pilot(c, round, 2).await.unwrap().iter().any(|r| r.0 == host), "no claim activity");
+    assert!(!economy::rated_battles_by_pilot(c, round, 2).await.unwrap().iter().any(|r| r.0 == host), "no active pilot");
+    // W852: the claims count it (an active turn).
+    assert!(economy::claim_battles_by_pilot(c, round, 2).await.unwrap().iter().any(|r| r.0 == host && r.2 == 1), "claim activity");
     assert!(economy::rated_battles_by_side(c, round, 2).await.unwrap().is_empty(), "no underdog activity");
     // Purchase limits: one battle.
     assert_eq!(economy::rated_battles(c, host, crate::client::Faction::Hsd, round, 2).await.unwrap(), 1);

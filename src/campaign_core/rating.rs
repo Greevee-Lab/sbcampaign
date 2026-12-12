@@ -21,7 +21,10 @@
 //!   not annulled, not aborted. The caller hands them in as [`RatedBattle`]
 //!   and [`apply_rated_battles`] applies them in time order, once each.
 
-use super::bot_strength::{StrengthTable, win_chance};
+use super::{
+    bot_strength::{StrengthTable, win_chance},
+    vt_combat::{self, CombatValues},
+};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -71,6 +74,9 @@ pub struct RatedSide {
     /// Sum of the VT values (`+0xA0`) of the side, humans and bots; only used
     /// with a VT factor c other than 0.
     pub vt_sum: i32,
+    /// W852: VT types of the members with a known VT (humans and bots), for
+    /// the combat values (`[vt_combat]` in the strength table).
+    pub vt_types: Vec<u16>,
 }
 
 /// A paired, rated battle: the input of the Elo update.
@@ -149,6 +155,24 @@ pub fn expectation(team0: f64, team1: f64, vt_factor: f64, vt_diff_cap: f64, vt_
     win_chance(team0 - team1 + vt_term(vt_factor, vt_diff_cap, vt_sums, team_size))
 }
 
+/// The VT part of D (§12.1; W852): with `[vt_combat]` in the table the
+/// combat value difference per member ([`vt_combat::combat_term`]; `values`,
+/// or the table's start values when None), otherwise `c` x value
+/// ([`vt_term`]).
+pub fn vt_part(
+    table: &StrengthTable,
+    values: Option<&CombatValues>,
+    vt_sums: [i32; 2],
+    vt_types: [&[u16]; 2],
+    team_size: f64,
+) -> f64 {
+    match (&table.vt_combat, values) {
+        (Some(_), Some(v)) => vt_combat::combat_term(v, vt_types, team_size),
+        (Some(cfg), None) => vt_combat::combat_term(&CombatValues::seeds(cfg), vt_types, team_size),
+        (None, _) => vt_term(table.vt_factor, table.vt_diff_cap, vt_sums, team_size),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RatingError {
     #[error("rated battle {0}: {1}")]
@@ -198,15 +222,15 @@ pub fn check_battle(b: &RatedBattle) -> Result<(), RatingError> {
     Ok(())
 }
 
-/// The Elo update of one battle (pure): ratings before (missing = new
-/// player) -> one update per player. All players are rated against the
-/// ratings before the battle.
-pub fn rate_battle(
+/// Expectation of side 0 of a battle: team strengths from the ratings before
+/// (missing = new player) and the bots' anchors, plus the VT part
+/// ([`vt_part`]; W852: `values` = the combat values in use).
+pub fn battle_expectation(
     table: &StrengthTable,
     battle: &RatedBattle,
     before: &HashMap<Uuid, PlayerRating>,
-) -> Result<Vec<RatingUpdate>, RatingError> {
-    check_battle(battle)?;
+    values: Option<&CombatValues>,
+) -> f64 {
     let get = |p: &Uuid| before.get(p).copied().unwrap_or_else(|| PlayerRating::new_player(table));
     let mut team = [0.0; 2];
     for (i, s) in battle.sides.iter().enumerate() {
@@ -216,7 +240,23 @@ pub fn rate_battle(
     }
     let size = battle.sides.iter().map(|s| s.humans.len() + usize::from(s.bots)).sum::<usize>() as f64 / 2.0;
     let vt_sums = [battle.sides[0].vt_sum, battle.sides[1].vt_sum];
-    let e0 = expectation(team[0], team[1], table.vt_factor, table.vt_diff_cap, vt_sums, size);
+    let types = [battle.sides[0].vt_types.as_slice(), battle.sides[1].vt_types.as_slice()];
+    win_chance(team[0] - team[1] + vt_part(table, values, vt_sums, types, size))
+}
+
+/// The Elo update of one battle (pure): ratings before (missing = new
+/// player) -> one update per player. All players are rated against the
+/// ratings before the battle. `values`: the combat values in use (W852; None
+/// = the table's start values; unused without `[vt_combat]`).
+pub fn rate_battle(
+    table: &StrengthTable,
+    battle: &RatedBattle,
+    before: &HashMap<Uuid, PlayerRating>,
+    values: Option<&CombatValues>,
+) -> Result<Vec<RatingUpdate>, RatingError> {
+    check_battle(battle)?;
+    let get = |p: &Uuid| before.get(p).copied().unwrap_or_else(|| PlayerRating::new_player(table));
+    let e0 = battle_expectation(table, battle, before, values);
     let mut out = Vec::new();
     for (i, s) in battle.sides.iter().enumerate() {
         let expected = if i == 0 { e0 } else { 1.0 - e0 };
@@ -280,7 +320,20 @@ pub async fn apply_rated_battle(core: &PgPool, table: &StrengthTable, battle: &R
             (p, PlayerRating { rating, games, provisional_left, updated_at: Some(at) })
         })
         .collect();
-    let updates = rate_battle(table, battle, &before)?;
+    // W852: the combat values in use, read under the same lock: the order of
+    // the battles is the order of the updates, as for the players.
+    let values = match &table.vt_combat {
+        Some(cfg) => Some(vt_combat::load_values(&mut *tx, cfg).await?),
+        None => None,
+    };
+    let updates = rate_battle(table, battle, &before, values.as_ref())?;
+    if let (Some(cfg), Some(v)) = (&table.vt_combat, &values) {
+        let e0 = battle_expectation(table, battle, &before, Some(v));
+        let types = [battle.sides[0].vt_types.as_slice(), battle.sides[1].vt_types.as_slice()];
+        let members = [0, 1].map(|i| battle.sides[i].humans.len() + usize::from(battle.sides[i].bots));
+        let steps = vt_combat::track(cfg, v, types, members, e0, battle.outcome);
+        vt_combat::apply_steps(&mut *tx, cfg, battle.battle_id, battle.fought_at, e0, &steps).await?;
+    }
     for u in &updates {
         sqlx::query(
             "INSERT INTO rating (player_id, rating, games, provisional_left, updated_at)

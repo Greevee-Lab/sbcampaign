@@ -35,6 +35,7 @@ mod trade_view;
 pub mod supply;
 pub mod takt;
 pub mod turn;
+pub mod vt_combat;
 
 #[cfg(test)]
 mod tests;
@@ -84,6 +85,8 @@ mod bot_result_tests;
 mod w849_points_tests;
 #[cfg(test)]
 mod w862_fix_tests;
+#[cfg(test)]
+mod w852_tests;
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;

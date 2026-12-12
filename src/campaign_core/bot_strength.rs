@@ -55,6 +55,11 @@ pub struct StrengthTable {
     /// Measured points (strength, Elo above `base`), strictly increasing in
     /// strength, non-decreasing in Elo, from 0 to 300.
     pub points: Vec<(u16, f64)>,
+    /// W852: combat value per VT type (`[vt_combat]`). With it the VT part of
+    /// the expectation is the combat value difference
+    /// ([`super::vt_combat::combat_term`]) instead of `c` x value; without it
+    /// the rule of W840 (`vt_factor`, `vt_diff_cap`).
+    pub vt_combat: Option<super::vt_combat::VtCombatConfig>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -70,7 +75,7 @@ fn invalid(msg: impl Into<String>) -> StrengthTableError {
 impl StrengthTable {
     /// Parse and check a table (TOML: `version`, `base`, `vt_factor`,
     /// `vt_diff_cap`, `plan_tolerance_pp`, `points = [[strength, elo, runs],
-    /// ...]`; missing `vt_factor` = 0, missing `vt_diff_cap` =
+    /// ...]`, optional `[vt_combat]` (W852); missing `vt_factor` = 0, missing `vt_diff_cap` =
     /// [`VT_DIFF_CAP_DEFAULT`], missing `plan_tolerance_pp` =
     /// [`PLAN_TOLERANCE_PP_DEFAULT`]).
     pub fn parse(text: &str) -> Result<Self, StrengthTableError> {
@@ -107,7 +112,14 @@ impl StrengthTable {
             let e = num(&row[1]).ok_or_else(|| invalid("elo is not a number"))?;
             points.push((s, e));
         }
-        let t = Self { version, base, vt_factor, vt_diff_cap, plan_tolerance_pp, points };
+        let vt_combat = match root.get("vt_combat") {
+            Some(v) => Some(
+                super::vt_combat::VtCombatConfig::parse(v.as_table().ok_or_else(|| invalid("vt_combat is not a table"))?)
+                    .map_err(invalid)?,
+            ),
+            None => None,
+        };
+        let t = Self { version, base, vt_factor, vt_diff_cap, plan_tolerance_pp, points, vt_combat };
         t.check()?;
         Ok(t)
     }
@@ -153,6 +165,12 @@ impl StrengthTable {
     /// Elo of a veteran (strength 100): the start value of every player (§12.1).
     pub fn veteran(&self) -> f64 {
         self.elo(100)
+    }
+
+    /// W852: the start values of the combat values (None: the table has no
+    /// `[vt_combat]`, the VT part is `c` x value).
+    pub fn combat_seeds(&self) -> Option<super::vt_combat::CombatValues> {
+        self.vt_combat.as_ref().map(super::vt_combat::CombatValues::seeds)
     }
 
     /// The strength grid of the bot plan: 0, 10, ..., 300.

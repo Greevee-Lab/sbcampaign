@@ -42,3 +42,4 @@ once        fork/k17_bot_result.sql
 once        fork/w850_trade_market.sql
 once        fork/w862_sp_pending_peak.sql
 once        fork/w862_battle_plan_link.sql
+once        fork/w852_vt_rating.sql

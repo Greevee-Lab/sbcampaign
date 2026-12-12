@@ -5,30 +5,39 @@
 //!
 //! When the mission starts and every player has picked a VT, the host asks
 //! with the lobby: players per side with their VTs, free places (bots) per
-//! side, turn. The server answers with
-//! 1. the **bot VTs** (§12.3, coarse balance): only VTs of the bot's side,
-//!    released in this turn, never round prizes (Juggernaut, Earth Shaker),
-//!    never Jaralaccs, never above the strongest player VT of the lobby
-//!    (unless the side has nothing weaker). Every combination of the
-//!    candidates is tried; the pair with the smallest
-//!    |sum A - sum B| + 0.5 x sum |bot value - player mean| - 2 x sum ln(weight)
-//!    wins; weight = share of the type in the sorties of the side's players
-//!    in the last 7 days of this turn (`battle_vt`).
-//! 2. the **bot strength** per side (§12.2, fine balance): grid 0..300 in
-//!    steps of 10, the pair with the win chance closest to 50 %; on a tie the
-//!    pair whose bots are closest to the mean Elo of the lobby's players.
-//! 3. a **plan id**. The plan is a pure function of its input and the plan id
-//!    ([`compute_plan`]); the input is stored with the plan in `battle_plan`,
-//!    so the server can recompute every plan ([`recompute_stored_plan`]).
+//! side, turn. The server answers with the **bot VTs** and the **bot
+//! strength** per side, chosen together (W852, user decision 12.12.2026):
 //!
-//! Ties of the VT choice: first the lower VT values (side 0, then side 1, in
-//! ascending order; the rule of the concept's tool `bot_vt.py`, so its table
-//! in §2.1 comes out exactly), then, between types of the same value and
-//! weight, a draw from the plan id (§12.3).
+//! - Candidates: only VTs of the bot's side, released in this turn, never
+//!   round prizes (Juggernaut, Earth Shaker), never Jaralaccs. No longer
+//!   capped at the strongest player VT: the cheapest lineup that reaches the
+//!   strength keeps the bots at or below the players' VTs unless the strength
+//!   needs more.
+//! - The **expectation** uses the combat value per VT type
+//!   ([`super::vt_combat`], tracked like Elo) when the strength table has a
+//!   `[vt_combat]` section, otherwise `c` x VT value (W840).
+//! - Every pair of lineups is tried. A lineup **reaches the strength** when
+//!   some pair of bot strengths (grid 0..300 in steps of 10) brings the win
+//!   chance within the tolerance of 50 % (W841). Among those the plan takes
+//!   the fewest Gen 3, then the **smallest value sum** of the bot VTs:
+//!   a cheap bot VT gives the enemy fewer points and costs its side less when
+//!   it falls (Conquest). So a weak Gen 2 (combat value below Gen 1, W828)
+//!   never comes as a reinforcement, and a Gen 3 only when nothing cheaper
+//!   reaches the strength. Then what the side flies (§12.3: weight = share
+//!   of the type in the sorties of the side's players in the last 7 days of
+//!   this turn, `battle_vt`), then the bots nearest to the players' Elo mean
+//!   (§12.2), then a draw from the plan id.
+//! - The plan names the faction of each side (W852): side 0 the host's side,
+//!   side 1 its opponent, as the request paired them.
+//! - A **plan id**. The plan is a pure function of its input (with the combat
+//!   values in use) and the plan id ([`compute_plan`]); the input is stored
+//!   with the plan in `battle_plan`, so the server can recompute every plan
+//!   ([`recompute_stored_plan`]).
 
 use super::{
     bot_strength::{StrengthTable, win_chance},
     rating,
+    vt_combat::{CombatValues, VT_SLOTS},
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -107,10 +116,6 @@ pub const MIN_WEIGHT_GEN1: f64 = 0.05;
 /// (ln 0) and could never be picked, which can break the balance. Open
 /// question for the concept (report W823).
 pub const MIN_WEIGHT_OTHER: f64 = 0.01;
-/// Factor of the weight term (§12.3).
-pub const WEIGHT_FACTOR: f64 = 2.0;
-/// Factor of the distance to the player mean (§2.1).
-pub const MEAN_FACTOR: f64 = 0.5;
 
 /// Weights of the candidate types of a side: share of each type in the
 /// sorties of the side's players (`counts`, every type the side flew), with
@@ -206,11 +211,17 @@ pub struct PlanInput {
     /// Sorties per VT type of the players of each side (same order as
     /// `request.sides`), for the weights.
     pub sorties: [HashMap<u16, u32>; 2],
+    /// W852: the combat values per VT type in use when the plan was asked for
+    /// (None: the start values of the table; unused without `[vt_combat]`).
+    pub combat: Option<CombatValues>,
 }
 
 /// Result for one side.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanSideResult {
+    /// W852: the faction of this side (the request's pairing: side 0 the
+    /// host's side, side 1 its opponent), sent to the host with the plan.
+    pub side: PlanSide,
     /// VT type of every bot (sorted by value, then type).
     pub bot_vts: Vec<u16>,
     /// Strength of the bots 0..300 (None without bots).
@@ -309,15 +320,17 @@ impl PlanRng {
     }
 }
 
-// ---- VT choice (§2.1, §12.3) -----------------------------------------------
+// ---- VT choice (§2.1, §12.3; W852) -------------------------------------------
 
 /// Scores closer than this are equal.
 const EPS: f64 = 1e-9;
 
-/// Candidate types of a side: released by `turn`, not a round prize, of the
-/// side's catalog (no Jaralaccs), at most `cap` (the strongest player VT of
-/// the lobby) unless the side has nothing weaker. Sorted by value, then type.
-pub fn candidates(catalog: &[CatalogEntry], side: PlanSide, turn: u16, top: i32) -> Vec<VtData> {
+/// Candidate types of a side: of the side's catalog (no Jaralaccs), released
+/// by `turn`, not a round prize. Sorted by value, then type. W852: no longer
+/// capped at the strongest player VT of the lobby (§2.1 before 12.12.2026):
+/// the choice takes the cheapest lineup that reaches the strength, so a bot
+/// flies a VT above the players' only when the strength needs it.
+pub fn candidates(catalog: &[CatalogEntry], side: PlanSide, turn: u16) -> Vec<VtData> {
     let mut released: Vec<VtData> = catalog
         .iter()
         .filter(|c| c.side == side && c.release_turn <= turn && !ROUND_PRIZES.contains(&c.vt_type))
@@ -325,37 +338,58 @@ pub fn candidates(catalog: &[CatalogEntry], side: PlanSide, turn: u16, top: i32)
         .collect();
     released.sort_by_key(|v| (v.value, v.vt_type));
     released.dedup_by_key(|v| v.vt_type);
-    let Some(weakest) = released.first().map(|v| v.value) else { return released };
-    let cap = top.max(weakest);
-    released.retain(|v| v.value <= cap);
     released
 }
 
-/// Best combinations of one side per total: total -> (score part, combos).
-type SideBest = BTreeMap<i32, (f64, Vec<Vec<VtData>>)>;
+/// The bot lineups of one side with the same cost and the same strength:
+/// Gen-3 VTs, value sum and combat sum of the bots.
+#[derive(Debug, Clone)]
+struct SideGroup {
+    gen3: u32,
+    value: i32,
+    combat: f64,
+    /// Smallest weight term (-sum ln weight, §12.3) in the group, and the
+    /// lineups with it (enumeration order).
+    weight: f64,
+    combos: Vec<Vec<VtData>>,
+}
 
-fn side_options(cands: &[VtData], weights: &HashMap<u16, f64>, bots: usize, human_sum: i32, mean: f64) -> SideBest {
-    let mut best: SideBest = BTreeMap::new();
+/// Every lineup of `bots` places from `cands` (multisets), grouped by cost
+/// and combat sum (W852). Deterministic order (by the group key).
+fn side_groups(
+    cands: &[VtData],
+    weights: &HashMap<u16, f64>,
+    bots: usize,
+    values: Option<&CombatValues>,
+) -> Vec<SideGroup> {
+    let mut groups: BTreeMap<(u32, i32, i64), SideGroup> = BTreeMap::new();
+    if bots == 0 {
+        return vec![SideGroup { gen3: 0, value: 0, combat: 0.0, weight: 0.0, combos: vec![Vec::new()] }];
+    }
     let mut idx = vec![0usize; bots];
     loop {
         let combo: Vec<VtData> = idx.iter().map(|&i| cands[i]).collect();
-        let total = human_sum + combo.iter().map(|v| v.value).sum::<i32>();
-        let dev: f64 = combo.iter().map(|v| (f64::from(v.value) - mean).abs()).sum();
-        let lw: f64 = combo.iter().map(|v| weights[&v.vt_type].ln()).sum();
-        let part = MEAN_FACTOR * dev - WEIGHT_FACTOR * lw;
-        match best.get_mut(&total) {
+        let gen3 = combo.iter().filter(|v| v.generation >= 3).count() as u32;
+        let value: i32 = combo.iter().map(|v| v.value).sum();
+        let combat: f64 = values.map_or(0.0, |c| combo.iter().map(|v| c.get(v.vt_type)).sum());
+        let weight: f64 = -combo.iter().map(|v| weights[&v.vt_type].ln()).sum::<f64>();
+        let key = (gen3, value, (combat * 1e6).round() as i64);
+        match groups.get_mut(&key) {
             None => {
-                best.insert(total, (part, vec![combo]));
+                groups.insert(key, SideGroup { gen3, value, combat, weight, combos: vec![combo] });
             }
-            Some(e) if part < e.0 - EPS => *e = (part, vec![combo]),
-            Some(e) if part <= e.0 + EPS => e.1.push(combo),
+            Some(g) if weight < g.weight - EPS => {
+                g.weight = weight;
+                g.combos = vec![combo];
+            }
+            Some(g) if weight <= g.weight + EPS => g.combos.push(combo),
             Some(_) => {}
         }
         // Next non-decreasing index sequence (multisets in canonical order).
         let mut k = bots;
         loop {
             if k == 0 {
-                return best;
+                return groups.into_values().collect();
             }
             k -= 1;
             if idx[k] + 1 < cands.len() {
@@ -369,110 +403,84 @@ fn side_options(cands: &[VtData], weights: &HashMap<u16, f64>, bots: usize, huma
     }
 }
 
-/// Bot VTs of both sides (§2.1, §12.3). `None` for a side: no candidate VT.
-fn choose_vts(input: &PlanInput, rng: &mut PlanRng) -> Result<[Vec<VtData>; 2], BotPlanError> {
-    let req = &input.request;
-    let human_values: Vec<i32> =
-        req.sides.iter().flat_map(|s| s.humans.iter().map(|h| vt_data(h.vt_type).map_or(0, |v| v.value))).collect();
-    let top = human_values.iter().copied().max().unwrap_or(0);
-    let mean = f64::from(human_values.iter().sum::<i32>()) / human_values.len().max(1) as f64;
-    let mut opts: Vec<SideBest> = Vec::with_capacity(2);
-    for (i, s) in req.sides.iter().enumerate() {
-        let human_sum: i32 = s.humans.iter().map(|h| vt_data(h.vt_type).map_or(0, |v| v.value)).sum();
-        let bots = usize::from(s.bot_slots);
-        if bots == 0 {
-            opts.push(BTreeMap::from([(human_sum, (0.0, vec![Vec::new()]))]));
-            continue;
-        }
-        let cands = candidates(&input.catalog, s.side, req.turn, top);
-        if cands.is_empty() {
-            return Err(BotPlanError::Invalid("a side with bots has no released VT"));
-        }
-        let w = weights(&cands, &input.sorties[i]);
-        opts.push(side_options(&cands, &w, bots, human_sum, mean));
-    }
-    // Smallest score over all pairs of totals.
-    let mut best = f64::INFINITY;
-    let mut pairs: Vec<(i32, i32)> = Vec::new();
-    for (&ta, (pa, _)) in &opts[0] {
-        for (&tb, (pb, _)) in &opts[1] {
-            let score = f64::from((ta - tb).abs()) + pa + pb;
-            if score < best - EPS {
-                best = score;
-                pairs.clear();
-                pairs.push((ta, tb));
-            } else if score <= best + EPS {
-                pairs.push((ta, tb));
-            }
-        }
-    }
-    // Ties: lower values first (side 0, then side 1), then a draw between
-    // types of the same values.
-    let values = |c: &[VtData]| c.iter().map(|v| v.value).collect::<Vec<i32>>();
-    let mut tied: Vec<(&Vec<VtData>, &Vec<VtData>)> = Vec::new();
-    let mut best_vals: Option<(Vec<i32>, Vec<i32>)> = None;
-    for (ta, tb) in pairs {
-        for ca in &opts[0][&ta].1 {
-            for cb in &opts[1][&tb].1 {
-                let key = (values(ca), values(cb));
-                match &best_vals {
-                    Some(b) if key > *b => {}
-                    Some(b) if key == *b => tied.push((ca, cb)),
-                    _ => {
-                        best_vals = Some(key);
-                        tied.clear();
-                        tied.push((ca, cb));
-                    }
-                }
-            }
-        }
-    }
-    let (ca, cb) = tied[if tied.len() > 1 { rng.below(tied.len()) } else { 0 }];
-    Ok([ca.clone(), cb.clone()])
-}
-
 // ---- Strength (§12.2) ------------------------------------------------------
 
-/// Bot strength per side for the chosen VTs: (strength 0, strength 1, win
-/// chance of side 0, team Elo 0, team Elo 1).
-fn choose_strength(
-    table: &StrengthTable,
-    humans: [&[f64]; 2],
-    bots: [u8; 2],
-    vt_sums: [i32; 2],
-) -> (Option<u16>, Option<u16>, f64, f64, f64) {
+/// Distance of a win chance from 50 % beyond the tolerance of the table
+/// (W841), in 0.1 percentage points (0 = within the tolerance).
+fn off_of(table: &StrengthTable, p: f64) -> i64 {
+    (((p - 0.5).abs() * 100.0 - table.plan_tolerance_pp).max(0.0) * 10.0).round() as i64
+}
+
+/// Team strengths of both sides for every pair of bot strengths of the grid
+/// (one entry for a side without bots): (team 0 - team 1, sorted).
+fn strength_differences(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2]) -> Vec<f64> {
+    let grid = |n: u8| -> Vec<f64> {
+        if n == 0 { vec![0.0] } else { StrengthTable::grid().map(|s| table.elo(s)).collect() }
+    };
+    let mut d: Vec<f64> = Vec::new();
+    for ea in grid(bots[0]) {
+        for eb in grid(bots[1]) {
+            d.push(rating::team_strength(humans[0], bots[0], ea) - rating::team_strength(humans[1], bots[1], eb));
+        }
+    }
+    d.sort_by(f64::total_cmp);
+    d
+}
+
+/// The smallest distance from 50 % (beyond the tolerance) any strength pair
+/// reaches with VT part `x`: the win chance is monotone and symmetric in D, so
+/// it is the team difference nearest to -x.
+fn best_off(table: &StrengthTable, diffs: &[f64], x: f64) -> i64 {
+    let i = diffs.partition_point(|&d| d + x < 0.0);
+    [i.checked_sub(1), (i < diffs.len()).then_some(i)]
+        .into_iter()
+        .flatten()
+        .map(|j| off_of(table, win_chance(diffs[j] + x)))
+        .min()
+        .unwrap_or(i64::MAX)
+}
+
+/// The strength pair chosen for VT part `x`: smallest distance from 50 %
+/// beyond the tolerance, then the bots nearest to the players' Elo mean.
+struct StrengthChoice {
+    strength: [Option<u16>; 2],
+    win_chance: f64,
+    team: [f64; 2],
+    off: i64,
+    near: f64,
+}
+
+/// Bot strength per side (§12.2) for a VT part `x` of D.
+fn choose_strength(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2], x: f64) -> StrengthChoice {
     let all: Vec<f64> = humans[0].iter().chain(humans[1].iter()).copied().collect();
     let h_mean = all.iter().sum::<f64>() / all.len().max(1) as f64;
-    let size = (humans[0].len() + humans[1].len() + usize::from(bots[0]) + usize::from(bots[1])) as f64 / 2.0;
     let grid = |n: u8| -> Vec<Option<u16>> {
         if n == 0 { vec![None] } else { StrengthTable::grid().map(Some).collect() }
     };
-    let mut best: Option<((i64, f64), Option<u16>, Option<u16>, f64, f64, f64)> = None;
+    let mut best: Option<StrengthChoice> = None;
     for sa in grid(bots[0]) {
         let ea = sa.map_or(0.0, |s| table.elo(s));
         for sb in grid(bots[1]) {
             let eb = sb.map_or(0.0, |s| table.elo(s));
             let t0 = rating::team_strength(humans[0], bots[0], ea);
             let t1 = rating::team_strength(humans[1], bots[1], eb);
-            let p = rating::expectation(t0, t1, table.vt_factor, table.vt_diff_cap, vt_sums, size);
+            let p = win_chance(t0 - t1 + x);
             // §12.2 with the tolerance of the table (W841): a win chance within
             // `plan_tolerance_pp` of 50 % counts as exact, beyond it the excess
             // counts to 0.1 percentage points (tolerance 0 = the rule before W841).
-            let off = (((p - 0.5).abs() * 100.0 - table.plan_tolerance_pp).max(0.0) * 10.0).round() as i64;
+            let off = off_of(table, p);
             let near = ((ea - h_mean).abs() * f64::from(bots[0]) + (eb - h_mean).abs() * f64::from(bots[1]))
                 / f64::from((bots[0] + bots[1]).max(1));
-            let key = (off, near);
-            if best.as_ref().is_none_or(|b| key.0 < b.0.0 || (key.0 == b.0.0 && key.1 < b.0.1)) {
-                best = Some((key, sa, sb, p, t0, t1));
+            if best.as_ref().is_none_or(|b| off < b.off || (off == b.off && near < b.near)) {
+                best = Some(StrengthChoice { strength: [sa, sb], win_chance: p, team: [t0, t1], off, near });
             }
         }
     }
-    let (_, sa, sb, p, t0, t1) = best.expect("grid is never empty");
-    (sa, sb, p, t0, t1)
+    best.expect("grid is never empty")
 }
 
-/// Win chance of side 0 for given bot strengths, without choosing (for tests
-/// and the calibration).
+/// Win chance of side 0 for given bot strengths, without choosing and without
+/// a VT part (for tests and the calibration).
 pub fn plan_win_chance(table: &StrengthTable, humans: [&[f64]; 2], bots: [(u8, u16); 2]) -> f64 {
     let t0 = rating::team_strength(humans[0], bots[0].0, table.elo(bots[0].1));
     let t1 = rating::team_strength(humans[1], bots[1].0, table.elo(bots[1].1));
@@ -481,12 +489,100 @@ pub fn plan_win_chance(table: &StrengthTable, humans: [&[f64]; 2], bots: [(u8, u
 
 // ---- The plan --------------------------------------------------------------
 
+/// Bot VTs and bot strengths of both sides together (W852, §2.1/§12.2/§12.3):
+/// every pair of lineups is tried; the order of the choice is
+/// 1. the win chance the bot strengths can reach (0 = within the tolerance):
+///    the lineups that reach the strength,
+/// 2. fewest Gen-3 bot VTs (a Gen 3 only when nothing else reaches it),
+/// 3. smallest value sum of the bot VTs (a cheap bot VT gives the enemy fewer
+///    points and costs its side less when it falls),
+/// 4. what the side flies (-sum ln weight, §12.3),
+/// 5. bots nearest to the players' Elo mean (§12.2),
+/// 6. a draw from the plan id.
+/// A weak Gen 2 has a combat value below Gen 1 (W828) and costs more, so it
+/// never comes as a reinforcement; it can only make a side weaker where the
+/// strengths alone cannot.
+fn choose(
+    input: &PlanInput,
+    table: &StrengthTable,
+    elos: [&[f64]; 2],
+    values: Option<&CombatValues>,
+    rng: &mut PlanRng,
+) -> Result<([Vec<VtData>; 2], StrengthChoice), BotPlanError> {
+    let req = &input.request;
+    let mut groups: Vec<Vec<SideGroup>> = Vec::with_capacity(2);
+    for (i, s) in req.sides.iter().enumerate() {
+        let bots = usize::from(s.bot_slots);
+        let cands = if bots == 0 { Vec::new() } else { candidates(&input.catalog, s.side, req.turn) };
+        if bots > 0 && cands.is_empty() {
+            return Err(BotPlanError::Invalid("a side with bots has no released VT"));
+        }
+        let w = weights(&cands, &input.sorties[i]);
+        groups.push(side_groups(&cands, &w, bots, values));
+    }
+    let bots = [req.sides[0].bot_slots, req.sides[1].bot_slots];
+    let size = (req.sides.iter().map(|s| s.humans.len() + usize::from(s.bot_slots)).sum::<usize>()) as f64 / 2.0;
+    let human_value: [i32; 2] =
+        std::array::from_fn(|i| req.sides[i].humans.iter().map(|h| vt_data(h.vt_type).map_or(0, |v| v.value)).sum());
+    let human_combat: [f64; 2] = std::array::from_fn(|i| values.map_or(0.0, |c| req.sides[i].humans.iter().map(|h| c.get(h.vt_type)).sum()));
+    // The VT part of D for a pair of lineups: combat values (W852) or c x value (W840).
+    let x_of = |a: &SideGroup, b: &SideGroup| -> f64 {
+        match values {
+            Some(_) if size > 0.0 => (human_combat[0] + a.combat - human_combat[1] - b.combat) / size,
+            Some(_) => 0.0,
+            None => rating::vt_term(table.vt_factor, table.vt_diff_cap, [human_value[0] + a.value, human_value[1] + b.value], size),
+        }
+    };
+    let diffs = strength_differences(table, elos, bots);
+    type Key = (i64, u32, i32);
+    let mut best: Option<(Key, f64)> = None;
+    let mut tied: Vec<(usize, usize)> = Vec::new();
+    for (a, ga) in groups[0].iter().enumerate() {
+        for (b, gb) in groups[1].iter().enumerate() {
+            let key: Key = (best_off(table, &diffs, x_of(ga, gb)), ga.gen3 + gb.gen3, ga.value + gb.value);
+            let w = ga.weight + gb.weight;
+            match &best {
+                Some((k, bw)) if key > *k || (key == *k && w > *bw + EPS) => {}
+                Some((k, bw)) if key == *k && w >= *bw - EPS => tied.push((a, b)),
+                _ => {
+                    best = Some((key, w));
+                    tied.clear();
+                    tied.push((a, b));
+                }
+            }
+        }
+    }
+    // Among the tied pairs of lineups: the bots nearest to the players, then a draw.
+    let mut near_best = f64::INFINITY;
+    let mut chosen: Vec<(usize, usize, StrengthChoice)> = Vec::new();
+    for (a, b) in tied {
+        let sc = choose_strength(table, elos, bots, x_of(&groups[0][a], &groups[1][b]));
+        if sc.near < near_best - EPS {
+            near_best = sc.near;
+            chosen.clear();
+            chosen.push((a, b, sc));
+        } else if sc.near <= near_best + EPS {
+            chosen.push((a, b, sc));
+        }
+    }
+    let mut pick: Vec<(usize, usize, usize)> = Vec::new();
+    for (k, (a, b, _)) in chosen.iter().enumerate() {
+        for ca in 0..groups[0][*a].combos.len() {
+            for cb in 0..groups[1][*b].combos.len() {
+                pick.push((k, ca, cb));
+            }
+        }
+    }
+    let (k, ca, cb) = pick[if pick.len() > 1 { rng.below(pick.len()) } else { 0 }];
+    let (a, b, sc) = chosen.swap_remove(k);
+    Ok(([groups[0][a].combos[ca].clone(), groups[1][b].combos[cb].clone()], sc))
+}
+
 /// The plan: a pure function of the input, the strength table and the plan id.
 pub fn compute_plan(input: &PlanInput, table: &StrengthTable, plan_id: Uuid) -> Result<BotPlan, BotPlanError> {
     check_request(&input.request)?;
     let req = &input.request;
     let mut rng = PlanRng::new(plan_id);
-    let vts = choose_vts(input, &mut rng)?;
     let veteran = table.veteran();
     // Elo to 0.001: the stored input (JSON) gives back exactly the same plan.
     let milli = |e: f64| (e * 1000.0).round() / 1000.0;
@@ -495,25 +591,31 @@ pub fn compute_plan(input: &PlanInput, table: &StrengthTable, plan_id: Uuid) -> 
         .iter()
         .map(|s| s.humans.iter().map(|h| milli(input.elo.get(&h.player_id).copied().unwrap_or(veteran))).collect())
         .collect();
+    // W852: the combat values the plan was asked with (stored with the input),
+    // else the start values of the table; none without `[vt_combat]`.
+    let values: Option<CombatValues> = table.vt_combat.as_ref().map(|_| match &input.combat {
+        Some(c) => c.clone(),
+        None => table.combat_seeds().expect("table has vt_combat"),
+    });
+    let (vts, sc) = choose(input, table, [&elos[0], &elos[1]], values.as_ref(), &mut rng)?;
     let vt_sums: [i32; 2] = std::array::from_fn(|i| {
         req.sides[i].humans.iter().map(|h| vt_data(h.vt_type).map_or(0, |v| v.value)).sum::<i32>()
             + vts[i].iter().map(|v| v.value).sum::<i32>()
     });
-    let bots = [req.sides[0].bot_slots, req.sides[1].bot_slots];
-    let (sa, sb, p, t0, t1) = choose_strength(table, [&elos[0], &elos[1]], bots, vt_sums);
-    let at_limit = [sa, sb].iter().flatten().any(|&s| s == 0 || s == super::bot_strength::STRENGTH_MAX);
-    let side = |i: usize, s: Option<u16>, t: f64| PlanSideResult {
+    let at_limit = sc.strength.iter().flatten().any(|&s| s == 0 || s == super::bot_strength::STRENGTH_MAX);
+    let side = |i: usize| PlanSideResult {
+        side: req.sides[i].side,
         bot_vts: vts[i].iter().map(|v| v.vt_type).collect(),
-        bot_strength: s,
+        bot_strength: sc.strength[i],
         vt_sum: vt_sums[i],
-        team_elo: t,
+        team_elo: sc.team[i],
     };
     Ok(BotPlan {
         plan_id,
         table_version: table.version.clone(),
         turn: req.turn,
-        sides: [side(0, sa, t0), side(1, sb, t1)],
-        win_chance: p,
+        sides: [side(0), side(1)],
+        win_chance: sc.win_chance,
         at_limit,
     })
 }
@@ -546,11 +648,19 @@ pub fn input_to_json(input: &PlanInput) -> Value {
     let mut catalog: Vec<(u16, &str, u16)> =
         input.catalog.iter().map(|c| (c.vt_type, c.side.as_str(), c.release_turn)).collect();
     catalog.sort();
-    json!({
+    let mut v = json!({
         "turn": input.request.turn,
         "sides": sides,
         "catalog": catalog.iter().map(|(t, s, r)| json!([t, s, r])).collect::<Vec<_>>(),
-    })
+    });
+    // W852: the combat values in use (admin data like the Elo, never exported).
+    if let Some(c) = &input.combat {
+        v["vt_combat"] = json!({
+            "version": c.version,
+            "values": c.values.iter().enumerate().map(|(t, x)| json!([t, x])).collect::<Vec<_>>(),
+        });
+    }
+    v
 }
 
 /// Read a stored input back.
@@ -588,7 +698,18 @@ pub fn input_from_json(v: &Value) -> Option<PlanInput> {
     }
     let sides: [PlanSideRequest; 2] = sides.try_into().ok()?;
     let sorties: [HashMap<u16, u32>; 2] = sorties.try_into().ok()?;
-    Some(PlanInput { request: BotPlanRequest { turn, sides }, elo, catalog, sorties })
+    let combat = match v.get("vt_combat") {
+        None => None,
+        Some(c) => {
+            let mut values = [0.0; VT_SLOTS];
+            for row in c.get("values")?.as_array()? {
+                let t = usize::try_from(row.get(0)?.as_u64()?).ok().filter(|&t| t < VT_SLOTS)?;
+                values[t] = row.get(1)?.as_f64()?;
+            }
+            Some(CombatValues { version: c.get("version")?.as_str()?.to_owned(), values })
+        }
+    };
+    Some(PlanInput { request: BotPlanRequest { turn, sides }, elo, catalog, sorties, combat })
 }
 
 /// The plan as JSON (stored, and the content of `bot_plan_resp`).
@@ -600,6 +721,7 @@ pub fn plan_to_json(plan: &BotPlan) -> Value {
         "win_chance": plan.win_chance,
         "at_limit": plan.at_limit,
         "sides": plan.sides.iter().map(|s| json!({
+            "side": s.side.as_str(),
             "bot_vts": s.bot_vts,
             "bot_strength": s.bot_strength,
             "vt_sum": s.vt_sum,
@@ -764,7 +886,12 @@ pub async fn bot_plan_linked(
     }
     let players: Vec<Uuid> = req.sides.iter().flat_map(|s| s.humans.iter().map(|h| h.player_id)).collect();
     let elo = rating::load_ratings(core, &players).await?;
-    let input = PlanInput { request: req.clone(), elo, catalog, sorties };
+    // W852: the combat values in use (start values overlaid with the tracked ones).
+    let combat = match &table.vt_combat {
+        Some(cfg) => Some(super::vt_combat::load_values(&mut *core.acquire().await?, cfg).await?),
+        None => None,
+    };
+    let input = PlanInput { request: req.clone(), elo, catalog, sorties, combat };
     // A random (v4) plan id; with a link its low 64 bits are the wire id, never 0.
     let plan_id: Uuid = loop {
         let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()").fetch_one(campaign).await?;
