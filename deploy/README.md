@@ -715,6 +715,8 @@ python3 tools/timelapse.py --binary target/release/sbcampaign \
   about 3 h 20 min). The rule itself is checked with the cheater's early
   result. Pilots of a bot lobby play nothing else until its result, as in
   the game.
+- Honest pilots report war points like the game (W865): ⌊60 / n⌋ for a win,
+  n = humans of the side, 0 otherwise (the gateway takes at most 60).
 - VT values are synthetic by catalog class; `--vt-doc
   <steelbound>/orchestra/kampagne/LOC_BOTS_VT_WAFFEN_DATEN.md` uses the real
   table (game data, stays in the temporary configuration).
