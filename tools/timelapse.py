@@ -1460,6 +1460,11 @@ class Run:
         if turn == 1 and rnd >= 2:
             for t, sr in self.pg.q("SELECT type, serial FROM carryover_vt WHERE round = %s AND chosen", rnd):
                 self.events["provenance"][(int(t), int(sr))] = "carryover"
+        if last:
+            # Round prizes go straight into the hangar; *_round_awards are mostly strong Gen 2 / Gen 3.
+            for t, sr in self.pg.q("SELECT prize_type, prize_serial FROM carryover WHERE round = %s "
+                                   "AND prize_type IS NOT NULL", rnd + 1):
+                self.events["provenance"][(int(t), int(sr))] = "prize"
         if rnd >= 2 and turn == 1:
             undecided = self.pg.one("SELECT count(*) FROM carryover WHERE round = %s AND decided IS NULL", rnd)
             self.check("carry-over r%d decided after turn 1" % rnd, undecided == "0", "%s undecided" % undecided)
@@ -1595,7 +1600,7 @@ class Run:
         """A weak Gen 2 can also come from a capture, an award or the carry-over."""
         rows = self.pg.q("SELECT g.type, g.serial FROM garage g JOIN shop s USING (type) WHERE s.class = 'gen2_weak' "
                          "AND g.xuid = %s AND g.faction = %s", xuid, fac)
-        other = sum(1 for t, s in rows if self.events["provenance"].get((int(t), int(s))) in ("capture", "award", "carryover"))
+        other = sum(1 for t, s in rows if self.events["provenance"].get((int(t), int(s))) in ("capture", "award", "carryover", "prize"))
         return len(rows) - other <= 2
 
     def check_vouchers(self, rnd, turn):
@@ -1620,9 +1625,11 @@ class Run:
         # Circulation: every tier VT in a garage came through a voucher, an award, a capture or Time of Death.
         rows = self.pg.q("SELECT g.type, g.serial, g.faction FROM garage g JOIN shop s USING (type) WHERE s.claim_tier IS NOT NULL")
         unknown = [(int(t), int(s), f) for t, s, f in rows
-                   if self.events["provenance"].get((int(t), int(s))) not in ("voucher", "award", "capture", "carryover")]
+                   if self.events["provenance"].get((int(t), int(s))) not in ("voucher", "award", "capture", "carryover",
+                                                                               "prize")]
         tod = int(self.pg.one("SELECT count(*) FROM time_of_death WHERE state = 'returned'"))
-        self.check("circulation: tier VTs only by voucher/award/capture r%dt%d" % (rnd, turn), not unknown,
+        self.check("circulation: tier VTs only by voucher/award/capture/carry-over/round prize r%dt%d" % (rnd, turn),
+                   not unknown,
                    "%d without a source (%d Time of Death returns): %s" % (len(unknown), tod, unknown[:5]))
         circ = self.pg.q("SELECT faction, tier, \"limit\", carry, active, underdog, "
                          "(SELECT count(*) FROM voucher v WHERE v.round = c.round AND v.faction = c.faction AND v.tier = c.tier "
@@ -1850,7 +1857,9 @@ class Run:
             side_mean["hsd"] >= (side_mean[s] or 0) for s in SIDES), "%s" % side_mean)
         # War.
         if self.sim is not None:
-            self.check("war: at least one war ended", ev.get("wars_ended", 0) >= 1 or self.a.rounds < 2,
+            # Expected only for a whole season of two rounds or more (HSD takes one region per turn at best).
+            played = self.a.rounds * TURNS_PER_ROUND - self.a.start_turn + 1
+            self.check("war: at least one war ended", ev.get("wars_ended", 0) >= 1 or played < 2 * TURNS_PER_ROUND,
                        "%d ended" % ev.get("wars_ended", 0))
         # Rounds and carry-over.
         if self.a.rounds >= 2:
