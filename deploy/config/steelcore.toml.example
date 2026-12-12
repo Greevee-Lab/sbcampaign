@@ -164,8 +164,9 @@ max_connections = 64
 #   profile:write   SetDisplayName for players of that provider
 #   read:public     GetPlayer, CheckDisplayName
 #   admin           AdminService (no provider)
-#   campaign:read   GetPilotCampaign: own campaign data of the provider's users (W838)
-#   campaign:write  ChooseCarryover for the provider's users (W838)
+#   campaign:read   GetPilotCampaign: own campaign data of the provider's users (W838); GetTradeBoard (W850)
+#   campaign:write  ChooseCarryover for the provider's users (W838); CreateTradeOffer, WithdrawTradeOffer,
+#                   AcceptTradeOffer (W850)
 [[core_api.access]]
 name = "steelnet-eu"
 provider = "steelbound"

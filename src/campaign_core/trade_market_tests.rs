@@ -292,9 +292,20 @@ async fn db_market_withdraw_and_board() {
     // A VT that left the offerer's garage hides the offer from others.
     sqlx::query("UPDATE garage SET xuid = $3 WHERE \"type\" = $1 AND \"serial\" = $2").bind(11i16).bind(s11).bind(x).execute(&mut *c).await.unwrap();
     assert!(board(c, b, now).await.unwrap().offers.is_empty());
+    // ... and a's own list says why (read only, the row is still open).
+    let ab = board(c, a, now).await.unwrap();
+    let h_state: Vec<(&str, Option<&str>)> =
+        ab.offers.iter().filter(|o| o.handle == h).map(|o| (o.state.as_str(), o.reason.as_deref())).collect();
+    assert_eq!(h_state, vec![("failed", Some("vt_not_owned"))]);
+    // The new holder (x plays prf, the VT is on hsd: give it to b on hsd) can offer it: the stale
+    // offer of a does not block the VT's slot, it is closed now.
+    sqlx::query("UPDATE garage SET xuid = $3 WHERE \"type\" = $1 AND \"serial\" = $2").bind(11i16).bind(s11).bind(b).execute(&mut *c).await.unwrap();
+    let hb = create(c, b, (11, s11), 15, now).await.unwrap().expect("the VT's slot is free for its new holder");
+    assert_eq!(offer_state(c, h).await, ("failed".into(), Some("vt_not_owned".into())));
+    assert_eq!(offer_state(c, hb).await.0, "open");
     // After the turn: trading closed, no offers of others.
     let late = board(c, b, now + Duration::days(31)).await.unwrap();
-    assert!(!late.open && late.offers.is_empty());
+    assert!(!late.open && late.offers.iter().all(|o| o.from_player == b), "only b's own offers after the turn");
     tx.rollback().await.unwrap();
 }
 
@@ -302,15 +313,47 @@ async fn db_market_withdraw_and_board() {
 // Races (committed rows, separate connections)
 
 const RACE_ROUND: i16 = 9859;
+/// Pilots of the race test: a uuid range of their own (prefix 57383530).
+const RACE_PREFIX: u64 = 0x5738_3530_0000_0000;
+/// VT serials of the race test: a range of their own.
+const RACE_SERIAL: i64 = 850_000_000;
+
+/// Committed rows of an earlier, aborted race test (a panic skips the cleanup at the end).
+async fn race_clean(pool: &PgPool) {
+    sqlx::query("DELETE FROM trade_market WHERE round = $1").bind(RACE_ROUND).execute(pool).await.unwrap();
+    sqlx::query("DELETE FROM garage WHERE \"serial\" >= $1 AND \"serial\" < $1 + 1000000")
+        .bind(RACE_SERIAL)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM accounts WHERE xuid >= $1 AND xuid <= $2")
+        .bind(Uuid::from_u64_pair(RACE_PREFIX, 0))
+        .bind(Uuid::from_u64_pair(RACE_PREFIX | 0xFFFF_FFFF, u64::MAX))
+        .execute(pool)
+        .await
+        .unwrap();
+}
 
 async fn commit_pilot(pool: &PgPool, side: &str) -> Uuid {
-    let mut c = pool.acquire().await.unwrap();
-    pilot(&mut c, side).await
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let p = Uuid::from_u64_pair(RACE_PREFIX | (nanos & 0xFFFF_FFFF), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    sqlx::query("INSERT INTO accounts (xuid, faction) VALUES ($1, $2::faction)").bind(p).bind(side).execute(pool).await.unwrap();
+    p
 }
 
 async fn commit_vt(pool: &PgPool, p: Uuid, f: Faction, t: i16) -> i64 {
-    let mut c = pool.acquire().await.unwrap();
-    own(&mut c, p, f, t).await
+    static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let serial = RACE_SERIAL + N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction) VALUES ($1, $2, $3, $4)")
+        .bind(t)
+        .bind(serial)
+        .bind(p)
+        .bind(f)
+        .execute(pool)
+        .await
+        .unwrap();
+    serial
 }
 
 async fn commit_offer(pool: &PgPool, from: Uuid, give: (i16, i64), want: i16, now: DateTime<Utc>) -> Uuid {
@@ -342,6 +385,7 @@ async fn db_market_races_have_one_winner() {
     let Some(pool) = test_pool().await else { return };
     values();
     let _g = W821_DB.lock().await;
+    race_clean(&pool).await;
     let now = Utc::now();
     let turn = Period { round: RACE_ROUND, turn: 1, period: now + Duration::days(3) };
     let mut players = Vec::new();
@@ -391,9 +435,8 @@ async fn db_market_races_have_one_winner() {
         assert_eq!(n, 1, "run {i}");
     }
     // Clean up the committed rows.
-    sqlx::query("DELETE FROM trade_market WHERE from_player = ANY($1)").bind(&players).execute(&pool).await.unwrap();
-    sqlx::query("DELETE FROM garage WHERE xuid = ANY($1)").bind(&players).execute(&pool).await.unwrap();
-    sqlx::query("DELETE FROM accounts WHERE xuid = ANY($1)").bind(&players).execute(&pool).await.unwrap();
+    assert_eq!(players.len(), 48);
+    race_clean(&pool).await;
 }
 
 // ---------------------------------------------------------------------------

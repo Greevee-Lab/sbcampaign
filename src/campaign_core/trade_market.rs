@@ -169,6 +169,10 @@ pub async fn create(
     let Some(turn) = running_turn(&mut tx, now).await? else { return Ok(Err(MarketRefusal::NoTurn)) };
     hangar::lock_pilot(&mut tx, player).await?;
     let Some(side) = side_of(&mut tx, player).await? else { return Ok(Err(MarketRefusal::Side)) };
+    // Open offers of this VT by a pilot who no longer holds it (it moved by the
+    // game's trade, a capture or a loss) would block its slot: close them
+    // first, before the garage row is locked (lock order offer row -> garage).
+    close_stale(&mut tx, give, now).await?;
     let Some(row) = garage_row(&mut tx, give.0, give.1).await? else { return Ok(Err(MarketRefusal::NotOwned)) };
     if row.owner != player {
         return Ok(Err(MarketRefusal::NotOwned));
@@ -213,6 +217,23 @@ pub async fn create(
     let Some(handle) = handle else { return Ok(Err(MarketRefusal::AlreadyOffered)) };
     tx.commit().await?;
     Ok(Ok(handle))
+}
+
+/// Close the open offers of a VT whose offering pilot no longer holds it on
+/// the offer's side (`failed`, `vt_not_owned`).
+async fn close_stale(c: &mut PgConnection, vt: (i16, i64), now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE trade_market m SET state = 'failed', reason = 'vt_not_owned', closed_at = $3
+         WHERE m.state = 'open' AND m.give_type = $1 AND m.give_serial = $2
+           AND NOT EXISTS (SELECT 1 FROM garage g WHERE g.\"type\" = m.give_type AND g.\"serial\" = m.give_serial
+                           AND g.xuid = m.from_player AND g.faction = m.side)",
+    )
+    .bind(vt.0)
+    .bind(vt.1)
+    .bind(now)
+    .execute(c)
+    .await?;
+    Ok(())
 }
 
 /// Close the pilot's open offers that ran out (time or round).
@@ -494,13 +515,20 @@ pub async fn board(c: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Re
         .fetch_all(&mut *c)
         .await?;
     }
+    // Own offers as they stand now (read only): an open offer that ran out
+    // reads "expired", one whose VT left the garage "failed" / "vt_not_owned".
     let own: Vec<BoardOffer> = sqlx::query_as(
-        "SELECT handle, side::text AS side, from_player, give_type, want_type, created_at, expires_at,
-                CASE WHEN state = 'open' AND (expires_at <= $2 OR round <> $3) THEN 'expired' ELSE state END AS state,
-                reason
-         FROM trade_market
-         WHERE from_player = $1 AND (state = 'open' OR closed_at > $2 - make_interval(days => $4))
-         ORDER BY created_at DESC, offer_id DESC LIMIT $5",
+        "SELECT m.handle, m.side::text AS side, m.from_player, m.give_type, m.want_type, m.created_at, m.expires_at,
+                CASE WHEN m.state = 'open' AND (m.expires_at <= $2 OR m.round <> $3) THEN 'expired'
+                     WHEN m.state = 'open' AND g.xuid IS NULL THEN 'failed'
+                     ELSE m.state END AS state,
+                CASE WHEN m.state = 'open' AND m.expires_at > $2 AND m.round = $3 AND g.xuid IS NULL
+                     THEN 'vt_not_owned' ELSE m.reason END AS reason
+         FROM trade_market m
+         LEFT JOIN garage g ON g.\"type\" = m.give_type AND g.\"serial\" = m.give_serial
+                           AND g.xuid = m.from_player AND g.faction = m.side
+         WHERE m.from_player = $1 AND (m.state = 'open' OR m.closed_at > $2 - make_interval(days => $4))
+         ORDER BY m.created_at DESC, m.offer_id DESC LIMIT $5",
     )
     .bind(player)
     .bind(now)
