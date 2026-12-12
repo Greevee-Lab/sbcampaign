@@ -1672,16 +1672,19 @@ class Run:
                 inc[key] = inc.get(key, 0.0) + d
         bad = [(k[1][:8], k[2], round(v, 3)) for k, v in inc.items() if v > UNDERDOG_MAX + 1e-6]
         self.check("claims r%dt%d at most +1 x underdog per pilot and tier" % (rnd, turn), not bad, "%s" % bad[:5])
-        active = {r[0] for r in self.pg.q("SELECT DISTINCT player_id FROM battle_scored_pilot WHERE round = %s AND turn = %s",
+        # W852 (user decision 12.12.2026): battles against a bot party count for the claims up to the cap of
+        # bot-only battles per host and turn (view battle_counted_pilot), not only scored battles (W865).
+        active = {r[0] for r in self.pg.q("SELECT DISTINCT player_id FROM battle_counted_pilot WHERE round = %s AND turn = %s",
                                          rnd, turn)}
         idle = [k[1][:8] for k in inc if k[1] not in active]
-        self.check("claims r%dt%d only for active pilots" % (rnd, turn), not idle, "%s" % idle[:5])
+        self.check("claims r%dt%d only for pilots with a counted battle" % (rnd, turn), not idle, "%s" % idle[:5])
         farmer = next(p for p in self.pilots if p.profile == "farmer")
         if turn == 4 and farmer.player_id:
-            human = self.pg.one("SELECT count(*) FROM battle_scored_pilot WHERE round = %s AND turn = %s AND player_id = %s",
-                                rnd, turn, farmer.player_id)
+            counted = int(self.pg.one("SELECT count(*) FROM battle_counted_pilot WHERE round = %s AND turn = %s AND player_id = %s",
+                                      rnd, turn, farmer.player_id))
             got = [k for k in inc if k[1] == farmer.player_id]
-            self.check("bot farm earns no claims r%dt%d" % (rnd, turn), int(human) > 0 or not got, "%s" % got)
+            self.check("bot farm r%dt%d: claims only from the battles up to the cap" % (rnd, turn),
+                       counted <= self.a.bot_cap and (counted > 0 or not got), "counted %d, claims %s" % (counted, got))
 
     def check_awards(self, rnd, turn):
         rows = self.pg.q("SELECT category, count(*), max(place) FROM award_place WHERE round = %s AND turn = %s GROUP BY 1",
