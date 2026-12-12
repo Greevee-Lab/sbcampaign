@@ -85,6 +85,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W838: the pilot's own campaign data over the Core API, `steelcore.v1.CampaignService`: `GetPilotCampaign` (scope `campaign:read`; claims with place, open vouchers with expiry, hangar per side, carry-over with deadline, purchase states per side and class; read only, never creates a player) and `ChooseCarryover` (scope `campaign:write`, idempotency key; `carryover::choose` in one transaction, refusal = status word). The player is named by (provider of the access, external id); both scopes need a provider. Core boundary trait `PilotCampaignCore` (`CoreStore` = `ProfileCore` + it) | `proto/steelcore/v1/campaign.proto`, `proto/README.md`, `build.rs`, `src/core_api/pilot.rs`, `src/core_api/mod.rs` (module), `src/core_api/net/access.rs` (scopes), `src/core_api/net/service.rs`, `src/core_api/net/grpc.rs`, `src/core_api/net/json.rs`, `src/core_api/net/server.rs` (bound), `src/core_api/net/tests.rs`, `src/campaign_core/pilot_view.rs`, `src/campaign_core/pilot_view_tests.rs`, `src/campaign_core/mod.rs` (modules), `deploy/config/steelcore.toml.example` | no (Steelbound rules) |
 | W840 (K83 into K15/K16/K18): VT factor `c` = 3.5 from the bot lab (W828, mean of the measurement, linear ML estimate 3.35), table version `w738-pw8-w828-2026-12-12`, strength curve unchanged. New table field `vt_diff_cap` = 50 (default `VT_DIFF_CAP_DEFAULT` = 50 when a table has none, must be finite and >= 0): the VT difference per member that enters the expectation, (VT sum 0 - VT sum 1) / team size, is limited to +-50 value points (measured up to 48; not extrapolated). One place `rating::vt_term`, used by the Elo update (K15) and the bot strength of the plan (K16). The concept's §12.2 table (c = 0) is tested with a c = 0 copy of the table; with c = 3.5 the same lobbies stay at 50 % with other strengths | `data/bot_strength_table.toml`, `src/campaign_core/bot_strength.rs` (`vt_diff_cap`, `VT_DIFF_CAP_DEFAULT`), `src/campaign_core/rating.rs` (`vt_term`, `expectation`), `src/campaign_core/bot_plan.rs` (`choose_strength`), `src/campaign_core/rating_tests.rs`, `src/campaign_core/bot_plan_tests.rs`, `src/campaign_core/bot_result_tests.rs` | no (Steelbound rules) |
 | W841 (K16/K18, §12.2): plan tolerance. New table field `plan_tolerance_pp` = 0.5 (default `PLAN_TOLERANCE_PP_DEFAULT` = 0.5 when a table has none, must be finite and in 0..5), table version `w738-pw8-w828-w841-2026-12-12` (same table, other plans). `choose_strength`: a win chance within the tolerance of 50 % counts as exact, beyond it the excess counts to 0.1 percentage points, then the bots nearest the players' Elo mean; tolerance 0 = the rule before W841. Reason (W840): with c = 3.5 nearly every lobby has some strength pair at 50.0 %, so the nearness rule hardly applied (turn 1, two veterans: 50 against 20; now 130 against 100 at 49.9 %). The concept's §12.2 table (c = 0, equal VT sums) changes in one row: 2 x 1 550 + 1 bot against 3 bots gets 90 against 300 (49.8 %) instead of 50 against 110 | `data/bot_strength_table.toml`, `src/campaign_core/bot_strength.rs` (`plan_tolerance_pp`, `PLAN_TOLERANCE_PP_DEFAULT`, `PLAN_TOLERANCE_PP_MAX`), `src/campaign_core/bot_plan.rs` (`choose_strength`), `src/campaign_core/bot_plan_tests.rs` | no (Steelbound rules) |
+| W849 (K02, K17, K32; RE W848): war points and mission pay like the game. War points: the game sends ⌊60/n⌋ for a win (n = humans of the side), 0 otherwise, so a side gets at most 60 per battle: `max_mission_points` 60 (was 10 000); in the settlement a report above 0 counts only with the same pilot's own win (`war_points_dropped ... not_won`), at most 60 per side and battle (`battle::SIDE_WAR_POINTS_MAX`, in the order of arrival, `war_points_capped`); bots: a plan side **without humans** that wins gets `bot_win_war_points` (60, at most 60) once, bots on a side with humans 0 (was 60 per winning bot); in a bot-only battle each human of the winning side gets ⌊60/n⌋ (was 60 each); `bot_loss_war_points` removed (only 0 accepted). Time end: decided by points like the game (K32 client, W849), no longer assumed a draw. Mission pay bound (`checks::mission_pay_max`): damage share and item bonus (150 %) added, opponents with their lives (`battle::Enemy`), no known opponent = unbounded; supply points handed over in a trade move on the accounts (`checks::credit_trade`). See "Mission pay and war points (W849)" | `src/campaign_core/battle.rs`, `src/campaign_core/bot_result.rs`, `src/campaign_core/checks.rs`, `src/command.rs` (`trade_user_info`), `src/gateway_steelbound/limits.rs`, `src/campaign_core/w849_points_tests.rs`, `src/campaign_core/mod.rs` (test module), tests adjusted to the game values (`battle_tests`, `bot_result_tests`, `checks_tests`, `gateway_tests`, `integration_tests`, `w832_tests`, `gateway_steelbound/tests.rs`), `deploy/README.md`, `deploy/config/*.example` | no (game rule; the side limit needs `paired_results`) |
 
 ## Players, identities and the core boundary
 
@@ -339,7 +340,7 @@ access for Steelbound players goes through a second listener,
 - **Plausibility** of reported results: `AddUserPoint` and `AddMissionPoint`
   must name the current round and the current or previous turn, a map up to
   `max_map`, at most `max_user_stat` per stat and `max_mission_points` per
-  report, mission points only for HSD/PRF/RB; VT lists at most `max_vt_list`
+  report (60, W849: the game sends ⌊60/n⌋ for a win), mission points only for HSD/PRF/RB; VT lists at most `max_vt_list`
   entries. An implausible result is answered like a success (the game cannot
   tell) but not applied; other implausible commands are rejected.
 - **Audit:** one row in `audit_log` per write command (source
@@ -501,7 +502,7 @@ without a human opponent, so they count for nothing that rests on them):
 | Effect | Bots and humans on both sides | Bot-only (no human opponent), up to the cap | Bot-only above the cap |
 |---|---|---|---|
 | Pairing / outcome of the battle | yes | yes (bot side is a party) | yes |
-| War points (war tide, sector wins, meta map) | humans as reported, bots fixed | fixed for everybody: win `bot_win_war_points` (60), else `bot_loss_war_points` (0) | none |
+| War points (war tide, sector wins, meta map) | humans as reported (W849: above 0 only with a win, at most 60 per side), bots 0 | fixed (W849): winning bot side without humans `bot_win_war_points` (60) once, humans of the winning side ⌊60/n⌋ each, else 0 | none |
 | Internal Elo (bot anchors of the plan) | yes | yes | yes |
 | Battle count of the purchase limits (K07) | yes | yes (`battle_counted_pilot`) | no |
 | Ranking / statistics points (leaderboard, war leaderboard) | yes | no | no |
@@ -540,16 +541,22 @@ campaign without the pairing do not change). The war point trend
 (`last_24h`/`prev_24h`) counts booked war points plus the bots' war points;
 the VT statistics per pilot read booked results only.
 
-War points per bot are fixed, never derived from the host's report: `[campaign]
-bot_win_war_points` for a winning bot (default 60: live data 26.11.2026,
-every won match brought its side 60), `bot_loss_war_points` otherwise
-(default 0); with the farm brake of the host's battle number in the sector
-and turn (the same factor for both sides). In a battle without a human
-opponent (the bots were a party) the humans' own war point reports are
-fixed the same way (win `bot_win_war_points`, otherwise
-`bot_loss_war_points`): nobody pairs their number. With human opponents the
+War points of bots are fixed, never derived from the host's report, and
+follow the game (W849, RE W848 §3: each of the n humans of the winning side
+gets ⌊60/n⌋, so a side gets at most 60 per battle; the coordinator's
+decision 12.12.: "siegt die Bot-Seite, bekommt sie die Kriegspunkte"): a plan
+side **without humans** that wins gets `[campaign] bot_win_war_points` once
+(default 60, at most 60; live data 26.11.2026, every won match brought its
+side 60), bots on a side with humans get 0, a side that does not win gets 0
+(`bot_loss_war_points` was removed; only 0 is accepted); with the farm brake
+of the host's battle number in the sector and turn (the same factor for both
+sides). Before W849 every winning bot got 60, so a host with 4 bots brought
+his side 300. In a battle without a human opponent (the bots were a party)
+the humans' own war point reports are fixed the same way: each human of the
+winning side ⌊`bot_win_war_points` / n⌋ (n = humans of the side in the
+battle), otherwise 0; nobody pairs their number. With human opponents the
 humans' reports count as reported (pairing, gateway bound
-`max_mission_points`).
+`max_mission_points` 60, above 0 only with a win, at most 60 per side).
 **Cap:** bot-only battles (no human opponent) count fully up to `[campaign]
 bot_only_battles_per_turn` (default 6) per host and turn; above it the
 battle is scored for the Elo only (`battle.ranked = false`, audit
@@ -573,11 +580,89 @@ VTs of the mission pay check (K02). The Elo update gets the bots of each
 side as fixed anchors with the plan's strength, their VT values in the VT
 sum, and the plan id in `core.rating_event`.
 
-**Assumptions:** the time end (end code 6) is a draw (0.5 each in the Elo,
-bots get a loser's war points); captured bases of bots are stored but do not
+**Time end (W849):** the game decides the time end (end code 6) by the side
+points (RE W848 §1.1, `FUN_000F3200`): more points win, equal points are a
+draw (result code 2), fewer lose; the host's client reports it the same way
+(K32, `lce_winner_of_code` with the side points). The report is checked
+against the humans' win flags like every result; only a real draw (nobody
+reports a win) gives 0 war points and 0.5 in the Elo. The assumption of W835
+(every time end is a draw) is gone: with it a host who won on points
+contradicted his own report and the result was rejected (`host_disagrees`).
+
+**Assumptions:** captured bases of bots are stored but do not
 count (the host sends 0 until the game has a source). Two battles in the
 same sector that end within 120 s are one battle for the pairing (W529);
 a bot result in such a merged battle is rejected (`more_humans_than_plan`).
+
+## Mission pay and war points (W849)
+
+From the game code (RE `orchestra/kampagne/RE_LOHN_PUNKTE.md` in the
+Steelbound repository, W848). Only `[server_checks]`; mode stays `observe`.
+
+**War points** (AddMissionPoint, `FUN_0005C870` case 2): ⌊60/n⌋ for a win
+(result code 0/1), n = occupied places of the pilot's side including
+himself (Steelbound bots have none), otherwise 0; the report is sent in any
+case. So a report is 60, 30, 20, 15 or 12 (n = 1..5) or 0, and a side gets
+at most 60 per battle (pilots who leave early make n smaller for the
+others; the sum stays at most 60). The server: gateway bound
+`max_mission_points` = 60; settlement (`paired_results`): above 0 only when
+the same pilot reported a win (AddUserPoint stat 6), at most
+`battle::SIDE_WAR_POINTS_MAX` (60) per side and battle in the order the
+reports arrived (raw values, before the farm brake; bots of a side without
+humans included). The exact value ⌊60/n⌋ is not checked: n counts only who
+is still there at the end, the limit per side is the bound.
+
+**Mission pay bound** (`checks::mission_pay_max`, per pilot and battle,
+replaces the W820 formula; k = 50 for a win, otherwise 10; g = 1 +
+generation gap when the enemy is of a higher generation; V = VT value):
+
+```
+B      = max over enemy VTs ⌊V²·k / V_own⌋·g        (per kill)
+B'     = max over enemy VTs ⌈V²·k / V_own⌉·g        (per life, the game's float)
+T_max  = 5000 + (win ? 3000 : 1000) + bases × (win ? 500 : 100)
+         + kills × B + B' × (lives of the opponents + opponents)
+SP_max = max(5000, ⌊T_max × 150 / 100⌋)  (+ pay_margin_pct / pay_margin_abs)
+```
+
+The damage share of the game (one item, Σ_j ⌊V_j²·k/V_own · D_j/LP_j⌋·g_j)
+is at most one VT value per life of opponent j (damage per hit is at most
+the target's remaining life points); "+ opponents" covers the 500 of the
+special weapon case (type `0x16`). Lives: a human opponent's sortied VTs
+(`battle_vt`, at least his reported losses), a bot's losses + 1. Item: the
+largest supply point item is 150 % (table `0x2860A8`, type 6). The
+deduction for damage to own objects only lowers the pay. **Unbounded**
+(`sp_pay_unknown`, the next save becomes the bound): no opponent known (an
+unpaired battle, bots without a counted bot result), an opponent's VTs or
+the own VT unknown, a VT value missing in `vt`.
+
+**Trade** (`checks::credit_trade`, in the transaction of TradeUserInfo):
+the supply points one side lost and the other gained (the smaller of the
+two, at most the giver's bound) move from the giver's account to the
+receiver's (audit `sp_trade`). A trade that is not conserved moves nothing.
+
+**Conditions for `enforce`** (still open after W849):
+1. `observe` over 1 to 2 turns with this bound: 0 `sp_over_bound` in battles
+   with kills and after trades.
+2. Battles without a known opponent are unbounded (`sp_pay_unknown`): a
+   player can avoid the check by leaving the battle unpaired. Needs a
+   source for the opponents of such battles (e.g. the fallback bots of the
+   host, K32 reports only planned bots).
+3. The 500 of the special weapon case (`0x16`, target lock 0xE10 ticks) can
+   repeat within one life; its size is open (RE W848 §4.4). The bound
+   counts it once per opponent.
+4. Items: the bound always assumes 150 %. Reading the equipped items from
+   the stored record (`Pilot+0x2BC`/`+0x2BE`) would be tighter but is
+   unproven (are items used up at the end of the mission?).
+5. Battles without AddUserPoint (connection lost after the save, 0x5024):
+   the pay is in the saved record but never credited (`pay_margin_*` or a
+   rule for it).
+6. TradeUserInfo stores both records without the save check; a trade
+   record above the bound is only caught at the next save.
+7. A draw and a loss look the same to the server against bots only
+   (AddUserPoint has a win flag only): a host can report a draw for a loss
+   (the bot side gets 0 instead of 60, the Elo 0.5 instead of 0).
+8. No measurement of the game's pay yet (proposal W848: a `LOCPAY` counter
+   line at `FUN_000FED60` and a solo battle with bots).
 
 ## Shop catalog
 
