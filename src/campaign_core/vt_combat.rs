@@ -13,19 +13,24 @@
 //!   team size, the combat sum over every member with a known VT (players
 //!   and bots); it replaces the `c` term when the strength table has a
 //!   `[vt_combat]` section ([`combat_term`]).
-//! - **Start values** per class from the table (`[vt_combat]`, versioned).
-//!   The bot lab measured whole lineups (4 VTs of the class + 1 Vitzh, Gen 1
-//!   = 0): weak Gen 2 -367, strong Gen 2 +154, Gen 3 +171. One member of
-//!   five moves the team mean by a fifth of its value, so a VT is worth 5/4
-//!   of its lineup: -458.75, +192.5, +213.75 (provisional until W853 measures
-//!   the start values).
+//! - **Start values** from the table (`[vt_combat]`, versioned). W852 had
+//!   one provisional value per class from whole lineups (W828). W865: the
+//!   bot lab W853 measured every bot type (Vitzh = 0) with its uncertainty
+//!   `sd` (median +-460, 4 to 8 runs per type). Each measured value is shrunk
+//!   to the mean of its generation by its `sd` ([`shrink`]: normal prior with
+//!   the spread of the types around their generation, `prior_tau`, plus the
+//!   uncertainty of the generation mean), and no value goes beyond +-`cap`
+//!   (600): the measurement resolves no more (see the table's comment).
 //! - **Tracking** like Elo, in every rated battle (in the same transaction
 //!   and order as the players' Elo, [`super::rating::apply_rated_battle`]):
-//!   side i moves by `rate` x (result - expectation); each VT type of the side
-//!   gets its share (members of that type / members of the side). The rate
-//!   is small (the players carry the Elo, the VT values only follow), the
-//!   distance to the start value is bounded (`max_drift`). Deterministic: a
-//!   pure function of the values before, the battle and the expectation.
+//!   side i moves by (result - expectation); each VT type of the side gets
+//!   its share (members of that type / members of the side) times its rate.
+//!   The rate is small (the players carry the Elo, the VT values only
+//!   follow); W865: it grows with the uncertainty of the start value
+//!   ([`VtCombatConfig::rate_of`]), so an uncertain type follows faster and
+//!   the reference Vitzh stays 0. The distance to the start value is bounded
+//!   (`max_drift`, and `cap`). Deterministic: a pure function of the values
+//!   before, the battle and the expectation.
 //! - **Never public**: tables `core.vt_rating` / `core.vt_rating_event`, read
 //!   by the bot plan and the Elo only (the public export does not read them).
 
@@ -55,31 +60,80 @@ pub fn vt_class(vt_type: u16) -> Option<VtClass> {
     })
 }
 
+/// Largest absolute combat value, measured value or uncertainty a table may
+/// name.
+pub const VALUE_MAX: f64 = 2000.0;
+
 /// The `[vt_combat]` section of the strength table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VtCombatConfig {
     /// Version of the start values (recorded with every tracked value; a new
     /// version starts again from its start values).
     pub version: String,
-    /// Step of a side per battle: `rate` x (result - expectation).
+    /// Step of a side per battle: `rate` x (result - expectation); with
+    /// `rate_sd_ref` the step of a type at that uncertainty ([`Self::rate_of`]).
     pub rate: f64,
+    /// W865: uncertainty at which a type moves by `rate`; `None` = every type
+    /// moves by `rate` (the rule of W852).
+    pub rate_sd_ref: Option<f64>,
     /// Largest distance of a tracked value from its start value.
     pub max_drift: f64,
+    /// W865: no start value and no tracked value beyond +-`cap`
+    /// ([`VALUE_MAX`] when the table names none).
+    pub cap: f64,
     /// Start value per VT type (index = type).
     pub seeds: [f64; VT_SLOTS],
+    /// W865: uncertainty (1 sd) of the start value per VT type: the posterior
+    /// of a measured type, the prior of its class for an unmeasured one, 0
+    /// for the reference (Vitzh) and in tables without `prior_tau`.
+    pub sds: [f64; VT_SLOTS],
+}
+
+/// W865: a measured value shrunk to the mean of its class (normal prior,
+/// normal measurement): prior mean `mu`, prior variance `prior_var` (the
+/// spread of the types around their class plus the uncertainty of the class
+/// mean), measured value `x` with uncertainty `sd`. Returns (posterior mean,
+/// posterior sd); `sd` = 0 keeps the measurement (the reference).
+pub fn shrink(mu: f64, prior_var: f64, x: f64, sd: f64) -> (f64, f64) {
+    if sd <= 0.0 {
+        return (x, 0.0);
+    }
+    let v = sd * sd;
+    let w = prior_var / (prior_var + v);
+    (mu + w * (x - mu), (prior_var * v / (prior_var + v)).sqrt())
 }
 
 impl VtCombatConfig {
+    /// Step rate of a VT type (W865): `rate` x sd / `rate_sd_ref`, at most
+    /// [`RATE_MAX`]; uncertain types follow faster, the reference (sd 0) not
+    /// at all. Without `rate_sd_ref` every type moves by `rate`.
+    pub fn rate_of(&self, vt_type: u16) -> f64 {
+        match self.rate_sd_ref {
+            Some(r) => (self.rate * self.sds.get(usize::from(vt_type)).copied().unwrap_or(0.0) / r).min(RATE_MAX),
+            None => self.rate,
+        }
+    }
+
     /// Parse the section: `version`, `rate`, `max_drift`, one start value per
     /// class (`gen1`, `gen2_weak`, `gen2_strong`, `gen3`, `jar_n`,
     /// `jar_claim`, `prize`) and optional `types = [[type, value], ...]` for
     /// single types.
+    ///
+    /// W865 (measured values, W853), all optional: `prior_tau` (spread of the
+    /// types around their class), `<class>_sd` (uncertainty of the class
+    /// value, default 0), `measured = [[type, value, sd], ...]` (needs
+    /// `prior_tau`; each type shrunk to its class value with [`shrink`],
+    /// prior variance `prior_tau`^2 + `<class>_sd`^2), `cap` (bound of every
+    /// start and tracked value) and `rate_sd_ref` (needs `prior_tau`: the
+    /// step rate per type, [`Self::rate_of`]). The class value is the prior
+    /// mean of the class; an unmeasured type keeps it with the prior sd.
     pub fn parse(t: &toml::Table) -> Result<Self, String> {
-        let num = |k: &str| -> Result<f64, String> {
-            let v = t.get(k).ok_or_else(|| format!("vt_combat.{k} missing"))?;
+        let get_num = |k: &str| -> Result<Option<f64>, String> {
+            let Some(v) = t.get(k) else { return Ok(None) };
             let x = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).ok_or_else(|| format!("vt_combat.{k} is not a number"))?;
-            if x.is_finite() { Ok(x) } else { Err(format!("vt_combat.{k} must be finite")) }
+            if x.is_finite() { Ok(Some(x)) } else { Err(format!("vt_combat.{k} must be finite")) }
         };
+        let num = |k: &str| -> Result<f64, String> { get_num(k)?.ok_or_else(|| format!("vt_combat.{k} missing")) };
         let version = t
             .get("version")
             .and_then(|v| v.as_str())
@@ -96,27 +150,82 @@ impl VtCombatConfig {
         }
         let class_value = |c: VtClass| -> Result<f64, String> {
             let x = num(c.as_db())?;
-            if x.abs() > 2000.0 { Err(format!("vt_combat.{} must be within +-2000", c.as_db())) } else { Ok(x) }
+            if x.abs() > VALUE_MAX { Err(format!("vt_combat.{} must be within +-{VALUE_MAX}", c.as_db())) } else { Ok(x) }
+        };
+        let class_sd = |c: VtClass| -> Result<f64, String> {
+            let k = format!("{}_sd", c.as_db());
+            match get_num(&k)? {
+                Some(x) if !(0.0..=VALUE_MAX).contains(&x) => Err(format!("vt_combat.{k} must be in 0..{VALUE_MAX}")),
+                x => Ok(x.unwrap_or(0.0)),
+            }
+        };
+        let positive = |k: &str| -> Result<Option<f64>, String> {
+            match get_num(k)? {
+                Some(x) if !(x > 0.0 && x <= VALUE_MAX) => Err(format!("vt_combat.{k} must be in 0..{VALUE_MAX} and above 0")),
+                x => Ok(x),
+            }
+        };
+        let prior_tau = positive("prior_tau")?;
+        let rate_sd_ref = positive("rate_sd_ref")?;
+        if rate_sd_ref.is_some() && prior_tau.is_none() {
+            return Err("vt_combat.rate_sd_ref needs prior_tau".into());
+        }
+        let cap = positive("cap")?.unwrap_or(VALUE_MAX);
+        let row_num = |v: &toml::Value| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(|x| x.is_finite());
+        let row_type = |v: &toml::Value, what: &str| -> Result<u16, String> {
+            v.as_integer()
+                .and_then(|x| u16::try_from(x).ok())
+                .filter(|&x| vt_class(x).is_some())
+                .ok_or_else(|| format!("vt_combat.{what}: unknown VT type"))
         };
         let mut seeds = [0.0; VT_SLOTS];
-        for (t, s) in seeds.iter_mut().enumerate() {
+        let mut sds = [0.0; VT_SLOTS];
+        // Prior variance per type (W865): prior_tau^2 + class sd^2.
+        let mut prior_var = [0.0; VT_SLOTS];
+        for t in 0..VT_SLOTS {
             if let Some(c) = vt_class(t as u16) {
-                *s = class_value(c)?;
+                seeds[t] = class_value(c)?;
+                let csd = class_sd(c)?;
+                if let Some(tau) = prior_tau {
+                    prior_var[t] = tau * tau + csd * csd;
+                    sds[t] = prior_var[t].sqrt();
+                }
             }
         }
+        let mut set = [false; VT_SLOTS];
         if let Some(types) = t.get("types") {
             for row in types.as_array().ok_or("vt_combat.types is not a list")? {
                 let r = row.as_array().filter(|r| r.len() == 2).ok_or("vt_combat.types: a row is not [type, value]")?;
-                let ty = r[0]
-                    .as_integer()
-                    .and_then(|x| u16::try_from(x).ok())
-                    .filter(|&x| vt_class(x).is_some())
-                    .ok_or("vt_combat.types: unknown VT type")?;
-                let x = r[1].as_float().or_else(|| r[1].as_integer().map(|i| i as f64)).filter(|x| x.is_finite() && x.abs() <= 2000.0);
-                seeds[usize::from(ty)] = x.ok_or("vt_combat.types: value is not a number within +-2000")?;
+                let ty = usize::from(row_type(&r[0], "types")?);
+                let x = row_num(&r[1]).filter(|x| x.abs() <= VALUE_MAX);
+                seeds[ty] = x.ok_or_else(|| format!("vt_combat.types: value is not a number within +-{VALUE_MAX}"))?;
+                set[ty] = true;
             }
         }
-        Ok(Self { version, rate, max_drift, seeds })
+        if let Some(measured) = t.get("measured") {
+            if prior_tau.is_none() {
+                return Err("vt_combat.measured needs prior_tau".into());
+            }
+            for row in measured.as_array().ok_or("vt_combat.measured is not a list")? {
+                let r = row.as_array().filter(|r| r.len() == 3).ok_or("vt_combat.measured: a row is not [type, value, sd]")?;
+                let ty = usize::from(row_type(&r[0], "measured")?);
+                if set[ty] {
+                    return Err(format!("vt_combat.measured: type {ty} named twice"));
+                }
+                let x = row_num(&r[1])
+                    .filter(|x| x.abs() <= VALUE_MAX)
+                    .ok_or_else(|| format!("vt_combat.measured: value is not a number within +-{VALUE_MAX}"))?;
+                let sd = row_num(&r[2])
+                    .filter(|x| (0.0..=VALUE_MAX).contains(x))
+                    .ok_or_else(|| format!("vt_combat.measured: sd is not a number in 0..{VALUE_MAX}"))?;
+                (seeds[ty], sds[ty]) = shrink(seeds[ty], prior_var[ty], x, sd);
+                set[ty] = true;
+            }
+        }
+        for s in &mut seeds {
+            *s = s.clamp(-cap, cap);
+        }
+        Ok(Self { version, rate, rate_sd_ref, max_drift, cap, seeds, sds })
     }
 }
 
@@ -165,9 +274,10 @@ pub struct VtStep {
 /// Tracking of one rated battle (pure): side i moves by `rate` x (result_i -
 /// expectation_i), each VT type of the side by its share (members of the type
 /// / `members[i]`, the side's members including those without a known VT);
-/// a type on both sides gets both shares. The result stays within
-/// `max_drift` of the start value. One step per type of the battle, sorted by
-/// type.
+/// a type on both sides gets both shares. W865: the rate is the type's
+/// ([`VtCombatConfig::rate_of`], by the uncertainty of its start value). The
+/// result stays within `max_drift` of the start value and within +-`cap`.
+/// One step per type of the battle, sorted by type.
 pub fn track(
     cfg: &VtCombatConfig,
     values: &CombatValues,
@@ -180,7 +290,7 @@ pub fn track(
     for i in 0..2 {
         let expected = if i == 0 { expected0 } else { 1.0 - expected0 };
         let n = members[i].max(types[i].len()).max(1) as f64;
-        let per_member = cfg.rate * (outcome.score(i) - expected) / n;
+        let per_member = (outcome.score(i) - expected) / n;
         for &t in types[i] {
             if usize::from(t) < VT_SLOTS {
                 *change.entry(t).or_insert(0.0) += per_member;
@@ -192,7 +302,9 @@ pub fn track(
         .map(|(t, d)| {
             let seed = cfg.seeds[usize::from(t)];
             let before = values.get(t);
-            let after = (before + d).clamp(seed - cfg.max_drift, seed + cfg.max_drift);
+            let lo = (seed - cfg.max_drift).max(-cfg.cap);
+            let hi = (seed + cfg.max_drift).min(cfg.cap);
+            let after = (before + cfg.rate_of(t) * d).clamp(lo, hi);
             VtStep { vt_type: t, before, after }
         })
         .collect()

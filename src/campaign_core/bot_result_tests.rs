@@ -295,11 +295,17 @@ fn bot_result_elo_with_bot_anchors() {
         [(HOST, PlayerRating { rating: 1600.0, games: 50, provisional_left: 0, updated_at: Some(at) })].into();
     let u = rating::rate_battle(&ct, &b, &strong, None).unwrap();
     assert!(u[0].expected > 0.5 && u[0].after - 1600.0 < 10.0, "{u:?}");
-    // W852: with combat values (built-in table) the VT types count, not the
-    // values: Vitzh + 2 Vitzh against 3 Decider are all Gen 1 (0) -> 50 %.
+    // W852: with combat values the VT types count, not the values: in the
+    // W852 table Vitzh + 2 Vitzh against 3 Decider are all Gen 1 (0) -> 50 %.
     assert_eq!((b.sides[0].vt_types.clone(), b.sides[1].vt_types.clone()), (vec![0, 0, 0], vec![7, 7, 7]));
-    let u = rating::rate_battle(table, &b, &HashMap::new(), None).unwrap();
+    let u = rating::rate_battle(super::bot_plan_tests::w852_table(), &b, &HashMap::new(), None).unwrap();
     assert!((u[0].expected - 0.5).abs() < 1e-12, "{}", u[0].expected);
+    // W865: measured values (built-in table): Decider -205.2 per member, so
+    // the Vitzh side is the favourite, D = 205.2.
+    let decider = table.vt_combat.as_ref().unwrap().seeds[7];
+    assert!((decider + 205.17).abs() < 0.01, "{decider}");
+    let u = rating::rate_battle(table, &b, &HashMap::new(), None).unwrap();
+    assert!((u[0].expected - super::bot_strength::win_chance(-decider)).abs() < 1e-12, "{}", u[0].expected);
 }
 
 // ---- Database helpers ------------------------------------------------------------

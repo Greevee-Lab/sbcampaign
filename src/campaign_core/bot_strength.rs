@@ -52,6 +52,13 @@ pub struct StrengthTable {
     /// chance lies within this many percentage points of 50 % count as equally
     /// fair; among them the bots nearest to the players' Elo mean win.
     pub plan_tolerance_pp: f64,
+    /// Tolerance of the VT choice (W865, user wish "rather cheap, efficient
+    /// models"): a lineup with fewer Gen-3 bots that brings the win chance
+    /// within this many percentage points of 50 % is taken before one with
+    /// more Gen 3; only then the plan tolerance counts. At least
+    /// `plan_tolerance_pp`, at most [`PLAN_TOLERANCE_PP_MAX`]; a table
+    /// without it takes `plan_tolerance_pp` (the rule of W852).
+    pub vt_tolerance_pp: f64,
     /// Measured points (strength, Elo above `base`), strictly increasing in
     /// strength, non-decreasing in Elo, from 0 to 300.
     pub points: Vec<(u16, f64)>,
@@ -77,7 +84,8 @@ impl StrengthTable {
     /// `vt_diff_cap`, `plan_tolerance_pp`, `points = [[strength, elo, runs],
     /// ...]`, optional `[vt_combat]` (W852); missing `vt_factor` = 0, missing `vt_diff_cap` =
     /// [`VT_DIFF_CAP_DEFAULT`], missing `plan_tolerance_pp` =
-    /// [`PLAN_TOLERANCE_PP_DEFAULT`]).
+    /// [`PLAN_TOLERANCE_PP_DEFAULT`], missing `vt_tolerance_pp` (W865) =
+    /// `plan_tolerance_pp`).
     pub fn parse(text: &str) -> Result<Self, StrengthTableError> {
         let root: toml::Table = text.parse().map_err(|e| invalid(format!("not TOML: {e}")))?;
         let version = root
@@ -100,6 +108,10 @@ impl StrengthTable {
             Some(v) => num(v).ok_or_else(|| invalid("plan_tolerance_pp is not a number"))?,
             None => PLAN_TOLERANCE_PP_DEFAULT,
         };
+        let vt_tolerance_pp = match root.get("vt_tolerance_pp") {
+            Some(v) => num(v).ok_or_else(|| invalid("vt_tolerance_pp is not a number"))?,
+            None => plan_tolerance_pp,
+        };
         let raw = root.get("points").and_then(|v| v.as_array()).ok_or_else(|| invalid("points missing"))?;
         let mut points = Vec::with_capacity(raw.len());
         for p in raw {
@@ -119,7 +131,7 @@ impl StrengthTable {
             ),
             None => None,
         };
-        let t = Self { version, base, vt_factor, vt_diff_cap, plan_tolerance_pp, points, vt_combat };
+        let t = Self { version, base, vt_factor, vt_diff_cap, plan_tolerance_pp, vt_tolerance_pp, points, vt_combat };
         t.check()?;
         Ok(t)
     }
@@ -134,6 +146,9 @@ impl StrengthTable {
         }
         if !(self.plan_tolerance_pp.is_finite() && (0.0..=PLAN_TOLERANCE_PP_MAX).contains(&self.plan_tolerance_pp)) {
             return Err(invalid(format!("plan_tolerance_pp must be a number in 0..{PLAN_TOLERANCE_PP_MAX}")));
+        }
+        if !(self.vt_tolerance_pp.is_finite() && (self.plan_tolerance_pp..=PLAN_TOLERANCE_PP_MAX).contains(&self.vt_tolerance_pp)) {
+            return Err(invalid(format!("vt_tolerance_pp must be a number in plan_tolerance_pp..{PLAN_TOLERANCE_PP_MAX}")));
         }
         if self.points.first().map(|p| p.0) != Some(STRENGTH_MIN) || self.points.last().map(|p| p.0) != Some(STRENGTH_MAX) {
             return Err(invalid("points must start at strength 0 and end at 300"));

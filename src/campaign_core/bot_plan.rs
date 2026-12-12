@@ -18,12 +18,15 @@
 //!   `[vt_combat]` section, otherwise `c` x VT value (W840).
 //! - Every pair of lineups is tried. A lineup **reaches the strength** when
 //!   some pair of bot strengths (grid 0..300 in steps of 10) brings the win
-//!   chance within the tolerance of 50 % (W841). Among those the plan takes
-//!   the fewest Gen 3, then the **smallest value sum** of the bot VTs:
+//!   chance within the tolerance of 50 % (W841). W865: a lineup with fewer
+//!   Gen 3 that comes within the wider VT tolerance (`vt_tolerance_pp`, 2 pp)
+//!   is taken before one with more Gen 3 (user wish "rather cheap, efficient
+//!   models"). Among the lineups with the fewest Gen 3 the plan takes those
+//!   that reach the strength, then the **smallest value sum** of the bot VTs:
 //!   a cheap bot VT gives the enemy fewer points and costs its side less when
 //!   it falls (Conquest). So a weak Gen 2 (combat value below Gen 1, W828)
-//!   never comes as a reinforcement, and a Gen 3 only when nothing cheaper
-//!   reaches the strength. Then what the side flies (§12.3: weight = share
+//!   never comes as a reinforcement, and a Gen 3 only when nothing without
+//!   it comes within the VT tolerance. Then what the side flies (§12.3: weight = share
 //!   of the type in the sorties of the side's players in the last 7 days of
 //!   this turn, `battle_vt`), then the bots nearest to the players' Elo mean
 //!   (§12.2), then a draw from the plan id.
@@ -408,7 +411,13 @@ fn side_groups(
 /// Distance of a win chance from 50 % beyond the tolerance of the table
 /// (W841), in 0.1 percentage points (0 = within the tolerance).
 fn off_of(table: &StrengthTable, p: f64) -> i64 {
-    (((p - 0.5).abs() * 100.0 - table.plan_tolerance_pp).max(0.0) * 10.0).round() as i64
+    off_beyond(p, table.plan_tolerance_pp)
+}
+
+/// Distance of a win chance from 50 % beyond `tolerance_pp`, in 0.1
+/// percentage points (0 = within it).
+fn off_beyond(p: f64, tolerance_pp: f64) -> i64 {
+    (((p - 0.5).abs() * 100.0 - tolerance_pp).max(0.0) * 10.0).round() as i64
 }
 
 /// Team strengths of both sides for every pair of bot strengths of the grid
@@ -427,17 +436,21 @@ fn strength_differences(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2
     d
 }
 
-/// The smallest distance from 50 % (beyond the tolerance) any strength pair
-/// reaches with VT part `x`: the win chance is monotone and symmetric in D, so
-/// it is the team difference nearest to -x.
-fn best_off(table: &StrengthTable, diffs: &[f64], x: f64) -> i64 {
+/// The smallest distance from 50 % any strength pair reaches with VT part
+/// `x`, beyond the VT tolerance (W865) and beyond the plan tolerance (W841):
+/// the win chance is monotone and symmetric in D, so it is the team
+/// difference nearest to -x (both distances grow with |p - 50 %|).
+fn best_off(table: &StrengthTable, diffs: &[f64], x: f64) -> (i64, i64) {
     let i = diffs.partition_point(|&d| d + x < 0.0);
     [i.checked_sub(1), (i < diffs.len()).then_some(i)]
         .into_iter()
         .flatten()
-        .map(|j| off_of(table, win_chance(diffs[j] + x)))
+        .map(|j| {
+            let p = win_chance(diffs[j] + x);
+            (off_beyond(p, table.vt_tolerance_pp), off_of(table, p))
+        })
         .min()
-        .unwrap_or(i64::MAX)
+        .unwrap_or((i64::MAX, i64::MAX))
 }
 
 /// The strength pair chosen for VT part `x`: smallest distance from 50 %
@@ -491,9 +504,12 @@ pub fn plan_win_chance(table: &StrengthTable, humans: [&[f64]; 2], bots: [(u8, u
 
 /// Bot VTs and bot strengths of both sides together (W852, §2.1/§12.2/§12.3):
 /// every pair of lineups is tried; the order of the choice is
-/// 1. the win chance the bot strengths can reach (0 = within the tolerance):
-///    the lineups that reach the strength,
-/// 2. fewest Gen-3 bot VTs (a Gen 3 only when nothing else reaches it),
+/// 1. the win chance the bot strengths can reach, beyond the VT tolerance
+///    (W865, `vt_tolerance_pp`, 2 pp; 0 = within it),
+/// 2. fewest Gen-3 bot VTs (a Gen 3 only when nothing without it comes within
+///    the VT tolerance: user wish "rather cheap, efficient models", W865),
+/// 2a. the win chance beyond the plan tolerance (W841, 0.5 pp): the lineups
+///    that reach the strength,
 /// 3. smallest value sum of the bot VTs (a cheap bot VT gives the enemy fewer
 ///    points and costs its side less when it falls),
 /// 4. what the side flies (-sum ln weight, §12.3),
@@ -534,12 +550,13 @@ fn choose(
         }
     };
     let diffs = strength_differences(table, elos, bots);
-    type Key = (i64, u32, i32);
+    type Key = (i64, u32, i64, i32);
     let mut best: Option<(Key, f64)> = None;
     let mut tied: Vec<(usize, usize)> = Vec::new();
     for (a, ga) in groups[0].iter().enumerate() {
         for (b, gb) in groups[1].iter().enumerate() {
-            let key: Key = (best_off(table, &diffs, x_of(ga, gb)), ga.gen3 + gb.gen3, ga.value + gb.value);
+            let (wide, narrow) = best_off(table, &diffs, x_of(ga, gb));
+            let key: Key = (wide, ga.gen3 + gb.gen3, narrow, ga.value + gb.value);
             let w = ga.weight + gb.weight;
             match &best {
                 Some((k, bw)) if key > *k || (key == *k && w > *bw + EPS) => {}

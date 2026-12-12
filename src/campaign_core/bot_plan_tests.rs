@@ -77,13 +77,18 @@ pub(super) fn input(turn: u16, a: (PlanSideRequest, Vec<(Uuid, f64)>), b: (PlanS
 fn strength_table_is_the_w738_curve() {
     let t = StrengthTable::parse(BUILTIN_TABLE).unwrap();
     // W840: c from the bot lab (W828), VT difference per member limited to +-50;
-    // W841: plan tolerance 0.5 percentage points; W852: combat values (new version).
-    assert_eq!(t.version, "w738-pw8-w828-w841-w852-2026-12-12");
+    // W841: plan tolerance 0.5 percentage points; W852: combat values; W865:
+    // measured combat values (W853), VT tolerance 2 percentage points.
+    assert_eq!(t.version, "w738-pw8-w828-w841-w853-w865-2026-12-12");
     let cv = t.vt_combat.as_ref().expect("W852: [vt_combat]");
-    assert_eq!((cv.version.as_str(), cv.rate, cv.max_drift), ("w828-vorlaeufig-2026-12-12", 8.0, 400.0));
+    assert_eq!((cv.version.as_str(), cv.rate, cv.max_drift), ("w853-w865-2026-12-12", 8.0, 400.0));
+    assert_eq!((cv.rate_sd_ref, cv.cap), (Some(300.0), 600.0));
     assert_eq!(t.vt_factor, 3.5);
     assert_eq!(t.vt_diff_cap, 50.0);
     assert_eq!(t.plan_tolerance_pp, 0.5);
+    assert_eq!(t.vt_tolerance_pp, 2.0);
+    let old = w852_table();
+    assert_eq!((old.version.as_str(), old.vt_tolerance_pp), ("w738-pw8-w828-w841-w852-2026-12-12", 0.5), "W852 fixture: no VT tolerance");
     // §12.1: recruit 1000, veteran 1379, ace 1465, godlike 1475.
     for (s, e) in [(0, 1000.0), (50, 1088.0), (100, 1379.0), (150, 1465.0), (200, 1465.0), (300, 1475.0)] {
         assert_eq!(t.elo(s), e, "strength {s}");
@@ -136,10 +141,19 @@ fn concept_table() -> StrengthTable {
     StrengthTable { vt_factor: 0.0, vt_combat: None, ..table().clone() }
 }
 
-/// W852: the built-in table without `[vt_combat]`: the VT part is `c` x value
-/// (the rule of W840 for tables without combat values).
+/// W852: the table without `[vt_combat]`: the VT part is `c` x value (the
+/// rule of W840 for tables without combat values). W865: from the W852 table
+/// (no VT tolerance), so the W840/W852 cases keep their numbers.
 pub(super) fn c_table() -> StrengthTable {
-    StrengthTable { vt_combat: None, ..table().clone() }
+    StrengthTable { vt_combat: None, ..w852_table().clone() }
+}
+
+/// W865: the strength table of W852 (provisional combat values per class
+/// from W828, no `vt_tolerance_pp`) as a fixture: the W852 tests pin its
+/// numbers; the built-in table has the measured values of W853.
+pub(super) fn w852_table() -> &'static StrengthTable {
+    static T: std::sync::OnceLock<StrengthTable> = std::sync::OnceLock::new();
+    T.get_or_init(|| StrengthTable::parse(include_str!("../../testdata/bot_strength_w852.toml")).expect("W852 table"))
 }
 
 /// One player per entry on side 0 (HSD) / side 1 (PRF), Gen-1 VTs, bots fill
@@ -194,8 +208,13 @@ fn bot_strength_table_of_the_concept() {
     let p = compute_plan(&inp, &c_table(), pid(1)).unwrap();
     assert!((p.win_chance - win_chance(65.0)).abs() < 1e-12, "{}", p.win_chance);
     // W852: with combat values both are Gen 1 (combat value 0): 64 % again.
-    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    let p = compute_plan(&inp, w852_table(), pid(1)).unwrap();
     assert!((p.win_chance - 0.64).abs() < 0.001, "{}", p.win_chance);
+    // W865: measured values, Vitzh 0 against Falchion -94.0 per member: D = 100 + 94.0.
+    let p = compute_plan(&inp, table(), pid(1)).unwrap();
+    let falchion = table().vt_combat.as_ref().unwrap().seeds[usize::from(vt("Falchion"))];
+    assert!((falchion + 94.0086).abs() < 1e-4, "{falchion}");
+    assert!((p.win_chance - win_chance(100.0 - falchion)).abs() < 1e-12, "{}", p.win_chance);
 }
 
 #[test]
@@ -218,14 +237,18 @@ fn plan_at_the_limit() {
 // ---- §2.1 / §12.3 bot VTs ----------------------------------------------------
 
 fn vts_case(turn: u16, a: (PlanSide, &[&str], u8), b: (PlanSide, &[&str], u8), plan_id: Uuid) -> BotPlan {
+    vts_case_with(table(), turn, a, b, plan_id)
+}
+
+pub(super) fn vts_case_with(t: &StrengthTable, turn: u16, a: (PlanSide, &[&str], u8), b: (PlanSide, &[&str], u8), plan_id: Uuid) -> BotPlan {
     let ha: Vec<(&str, f64)> = a.1.iter().map(|v| (*v, 1379.0)).collect();
     let hb: Vec<(&str, f64)> = b.1.iter().map(|v| (*v, 1379.0)).collect();
-    compute_plan(&input(turn, side(a.0, &ha, a.2, 1), side(b.0, &hb, b.2, 10)), table(), plan_id).unwrap()
+    compute_plan(&input(turn, side(a.0, &ha, a.2, 1), side(b.0, &hb, b.2, 10)), t, plan_id).unwrap()
 }
 
 /// The bots of a side have the VTs (by value, a name may be any type of the
 /// same value of the side) and the sums are as in the table.
-fn assert_bots(p: &BotPlan, i: usize, want: &[&str], sum: i32) {
+pub(super) fn assert_bots(p: &BotPlan, i: usize, want: &[&str], sum: i32) {
     let got: Vec<i32> = p.sides[i].bot_vts.iter().map(|&t| value(t)).collect();
     let mut exp: Vec<i32> = want.iter().map(|n| value(vt(n))).collect();
     exp.sort();
@@ -234,7 +257,8 @@ fn assert_bots(p: &BotPlan, i: usize, want: &[&str], sum: i32) {
 }
 
 /// W852: the lobbies of the §2.1 table with the efficient choice (combat
-/// values of the built-in table, equal weights): the bots fly the cheapest VTs
+/// values of the W852 table, equal weights; W865 with the measured values:
+/// `w865_tests::bot_vt_table_of_the_concept_w865`): the bots fly the cheapest VTs
 /// of their side that reach 50 %. Where the players fly weak Gen 2 (combat
 /// value below Gen 1), the other side gets a weak Gen 2 bot to be weaker,
 /// because the strengths alone do not reach 50 % (rows 4 and 6).
@@ -252,7 +276,7 @@ fn bot_vt_table_of_the_concept() {
         (1, (Hsd, &["Vitzh", "Vortex"], 1), (Prf, &["Falchion"], 2), &["Vitzh"], 30, &["Decider"; 2], 60, (100, 100)),
     ];
     for (n, (turn, a, b, bots_a, sum_a, bots_b, sum_b, strengths)) in rows.into_iter().enumerate() {
-        let p = vts_case(turn, a, b, pid(n as u64 + 1));
+        let p = vts_case_with(w852_table(), turn, a, b, pid(n as u64 + 1));
         assert_bots(&p, 0, bots_a, sum_a);
         assert_bots(&p, 1, bots_b, sum_b);
         assert_eq!((p.sides[0].bot_strength, p.sides[1].bot_strength), (Some(strengths.0), Some(strengths.1)), "row {}", n + 1);
@@ -317,12 +341,13 @@ fn weights_of_the_campaign() {
 
     // W852: the weights decide between lineups of the same cost and strength.
     // HSD has three Gen-1 types of value 10 (Vitzh, m-Vitzh, Vortex, combat
-    // value 0): without sorties the plan id draws, with the side's sorties the
-    // bots fly what HSD flies (Vortex 60 %), the balance unchanged.
+    // value 0 in the W852 table): without sorties the plan id draws, with the
+    // side's sorties the bots fly what HSD flies (Vortex 60 %), the balance
+    // unchanged. (W865: with measured values the three differ in strength.)
     let lobby = |counts: HashMap<u16, u32>, id: u64| {
         let mut inp = input(8, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
         inp.sorties[0] = counts;
-        compute_plan(&inp, table(), pid(id)).unwrap()
+        compute_plan(&inp, w852_table(), pid(id)).unwrap()
     };
     let hsd = HashMap::from([(vt("Vortex"), 60), (vt("Vitzh"), 30), (vt("Maelstrom"), 10)]);
     let mut drawn = HashSet::new();
@@ -341,7 +366,7 @@ fn weights_of_the_campaign() {
     // A weight never buys a dearer VT: PRF flies Decider (20) most, its bots stay Decider Volcanic (15).
     let mut inp = input(6, side(PlanSide::Prf, &[("Blade", 1379.0)], 2, 1), side(PlanSide::Hsd, &[("Scare Face", 1379.0)], 2, 10));
     inp.sorties[0] = counts;
-    let p = compute_plan(&inp, table(), pid(5)).unwrap();
+    let p = compute_plan(&inp, w852_table(), pid(5)).unwrap();
     assert!(p.sides[0].bot_vts.iter().all(|&t| t == vt("Decider Volcanic")), "{p:?}");
 
     // Window: 7 days back, not before the turn began.
@@ -363,7 +388,7 @@ fn humans_only(a: &str, b: &str) -> BotPlan {
 #[test]
 fn plan_uses_c_3_5_with_the_limit() {
     // W840 holds for tables without `[vt_combat]` (W852).
-    // The plan carries the new table version.
+    // The plan carries the table's version (W865: `c_table` is the W852 table).
     let p = humans_only("Regal Dress N", "Falchion");
     assert_eq!(p.table_version, "w738-pw8-w828-w841-w852-2026-12-12");
     assert_eq!(plan_to_json(&p)["table_version"], "w738-pw8-w828-w841-w852-2026-12-12");
@@ -492,6 +517,9 @@ fn plan_with_c_stays_deterministic() {
 #[test]
 fn plan_is_deterministic_from_its_id() {
     use PlanSide::*;
+    // W865: the W852 table, where Vitzh, m-Vitzh and Vortex are equal (combat
+    // value 0), so the plan id has something to draw.
+    let table = w852_table;
     let inp = input(8, side(Hsd, &[("Vitzh", 1420.0)], 2, 1), side(Prf, &[("Falchion", 1300.0)], 2, 10));
     let mut seen = std::collections::HashSet::new();
     for n in 0..64 {

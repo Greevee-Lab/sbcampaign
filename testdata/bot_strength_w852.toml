@@ -1,0 +1,49 @@
+# Bot-Staerketabelle fuer den Kampagnenserver (Konzept §12.1/§12.2, Umsetzung K18).
+# Kurve erzeugt mit: python w738_lab.py elo --table <Datei> --version w738-pw8-2026-12-09 (Messwerte aus staerketabelle.md);
+# vt_factor aus W828 (Bot-Labor), vt_diff_cap W840, plan_tolerance_pp W841, [vt_combat] und Version W852.
+# Staerke 0..300 -> Elo = base + Kurve, zwischen den Punkten linear; Kurve isotonisch nach Siegen,
+# gewichtet nach Laeufen. Bei jeder Aenderung der Bot-KI neu messen und die Version erhoehen.
+
+version = "w738-pw8-w828-w841-w852-2026-12-12"
+base = 1000
+# Faktor c fuer den VT-Unterschied in der Erwartung (Konzept §12.1): Elo je VT-Wertpunkt der mittleren VT-Summe je Mitglied,
+# gemessen W828 (Bot-Labor, 92 Laeufe gleicher Staerke, Siege): c = 3.35 +- 1.69 (Bootstrap 95 % 0.7..6.4).
+# Mittelwert ueber 5 Paare (dV/5 = 14..48): je Paar weicht die Siegchance stark ab (nicht linear), Herleitung Steelbound poc-native/docs/belege/W828/herleitung.md.
+vt_factor = 3.5
+# Grenze des VT-Unterschieds je Mitglied (Wertpunkte), der mit c in die Erwartung eingeht (W840, Steuer-Entscheid 12.12.):
+# gemessen bis 48, darueber nicht extrapolieren.
+vt_diff_cap = 50
+# Toleranz des Bot-Plans (Konzept §12.2, W841, Steuer-Entscheid 12.12.): Staerkepaare, deren Siegchance hoechstens so viele
+# Prozentpunkte von 50 % abweicht, gelten als gleich fair; unter ihnen gewinnen die Bots am naechsten am Elo-Mittel der Menschen.
+# Darueber zaehlt die Ueberschreitung auf 0,1 pp. 0 = Regel vor W841. Fehlt das Feld, gilt 0,5.
+plan_tolerance_pp = 0.5
+# [Staerke, Elo ueber Rekrut, Laeufe]
+points = [
+    [0, 0, 36],
+    [50, 88, 8],
+    [100, 379, 76],
+    [150, 465, 8],
+    [200, 465, 64],
+    [250, 465, 8],
+    [300, 475, 56],
+]
+
+# Kampfwert je VT-Typ (W852, Nutzerentscheid 12.12.): Elo je VT als Mitglied, Gen 1 = 0. Mit diesem Abschnitt ersetzt
+# (Kampfwertsumme 0 - Kampfwertsumme 1) / Teamgroesse den Term c x VT-Wert (vt_factor/vt_diff_cap gelten dann nicht).
+# Startwerte vorlaeufig aus W828 (Steelbound poc-native/docs/belege/W828/messung.md, Elo je Aufstellung aus 4 VTs der
+# Klasse + 1 Vitzh): schwache Gen 2 -367, starke Gen 2 +154, Gen 3 +171. Ein Mitglied von fuenf zaehlt ein Fuenftel,
+# also je VT 5/4 des Aufstellungswerts. Jaralaccs und Rundenpreise sind nicht gemessen: Jaralaccs N wie Gen 1,
+# Claim-Jaralaccs wie starke Gen 2, Rundenpreise wie Gen 3. W853 misst die Startwerte; dann neue version.
+# Nachfuehrung je gewertetem Gefecht: Seite i um rate x (Ergebnis - Erwartung), je Typ anteilig (Mitglieder des Typs /
+# Mitglieder der Seite), hoechstens max_drift vom Startwert entfernt. Werte in core.vt_rating, nie oeffentlich.
+[vt_combat]
+version = "w828-vorlaeufig-2026-12-12"
+rate = 8
+max_drift = 400
+gen1 = 0
+gen2_weak = -458.75
+gen2_strong = 192.5
+gen3 = 213.75
+jar_n = 0
+jar_claim = 192.5
+prize = 213.75

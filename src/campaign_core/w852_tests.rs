@@ -6,10 +6,11 @@
 use super::{
     battle,
     bot_plan::*,
-    bot_plan_tests::{c_table, input, name, pid, side, vt},
+    // W865: the W852 tests pin the numbers of the W852 table (fixture).
+    bot_plan_tests::{c_table, input, name, pid, side, vt, w852_table as table},
     bot_result::{self, BotRules},
     bot_result_tests::{account, bot_report, identity, report, rules, stats, store_plan, uid},
-    bot_strength::{StrengthTable, table, win_chance},
+    bot_strength::{StrengthTable, win_chance},
     economy::{self, VtClass},
     rating::{self, Outcome, RatedBattle, RatedSide},
     supply::{self, Tier},
