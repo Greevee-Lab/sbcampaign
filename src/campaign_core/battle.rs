@@ -529,6 +529,8 @@ struct Row {
     applied: bool,
     vt_types: Option<Vec<i16>>,
     vt_type: Option<i16>,
+    /// W865: seconds from the pilot's sortie to this report (None: no sortie).
+    fought_secs: Option<i64>,
 }
 
 /// A user report of a settled battle, for the pay check (K02).
@@ -542,6 +544,14 @@ pub struct SettledPilot {
     /// The opponents of the battle (opposing parties' reports, W835: the
     /// enemy bots of a counted bot result).
     pub enemies: Vec<Enemy>,
+    /// W865: opponent places the battle can have had without a report: with a
+    /// counted bot plan the plan's humans of the other side(s) that did not
+    /// report (bots are known), without a plan the free places of the other
+    /// side ([`checks::OPPONENTS_MAX`] minus the known opponents).
+    pub unseen_opponents: i64,
+    /// W865: seconds from the pilot's sortie to his report (an upper bound of
+    /// the mission time), None when unknown.
+    pub fought_secs: Option<i64>,
 }
 
 /// An opponent of a pilot for the pay check (W849, RE W848 §4.2).
@@ -642,7 +652,8 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     };
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT g.result_id, g.player_id, g.identity_id, g.kind, g.faction::text AS faction, g.points,
-                g.applied_at IS NOT NULL AS applied, v.vt_types, v.vt_type
+                g.applied_at IS NOT NULL AS applied, v.vt_types, v.vt_type,
+                floor(EXTRACT(EPOCH FROM (g.at - v.sortied_at)))::bigint AS fought_secs
          FROM gateway_result g LEFT JOIN battle_vt v ON v.result_id = g.result_id
          WHERE g.battle_id = $1 AND g.annulled_at IS NULL ORDER BY g.result_id FOR UPDATE OF g",
     )
@@ -909,7 +920,35 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                     b.bots.iter().filter(|x| b.sides[x.side] != mine).map(|x| Enemy { vts: vec![x.vt_type], lives: x.losses.max(0) + 1 })
                 }))
                 .collect();
-            SettledPilot { player_id: u.player_id, won: reports[i].won, points: u.points.clone(), own_vt: u.vt_type, enemies }
+            // W865: opponents the battle can have had without a report (the
+            // kill bound of the pay check gives each of them lives by time).
+            let humans_of = |side: &str| {
+                let mut seen: Vec<Uuid> = users.iter().enumerate().filter(|(j, _)| d.sides[*j] == Some(side)).map(|(_, o)| o.player_id).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                seen.len() as i64
+            };
+            let unseen_opponents = match &bots {
+                Some(b) if b.sides.contains(&mine) => {
+                    (0..2).filter(|&k| b.sides[k] != mine).map(|k| (b.humans[k] as i64 - humans_of(b.sides[k])).max(0)).sum()
+                }
+                _ => {
+                    let mut known: Vec<Uuid> =
+                        users.iter().enumerate().filter(|(j, _)| d.sides[*j].unwrap_or("jar") != mine).map(|(_, o)| o.player_id).collect();
+                    known.sort_unstable();
+                    known.dedup();
+                    (checks::OPPONENTS_MAX - known.len() as i64).max(0)
+                }
+            };
+            SettledPilot {
+                player_id: u.player_id,
+                won: reports[i].won,
+                points: u.points.clone(),
+                own_vt: u.vt_type,
+                enemies,
+                unseen_opponents,
+                fought_secs: u.fought_secs,
+            }
         })
         .collect();
     checks::credit_battle(&mut tx, c, battle_id, &pilots, now).await?;

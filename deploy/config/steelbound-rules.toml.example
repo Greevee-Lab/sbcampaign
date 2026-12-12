@@ -26,6 +26,7 @@ steelbound_rules = true
 
 [server_checks]
 # Results are paired into battles (#205); war points only for scored battles.
+# Required with steelbound_rules (W865: without it the start stops).
 paired_results = true
 # JAR war points count for the side the mercenary fought for (needs paired_results).
 jar_war_points = true

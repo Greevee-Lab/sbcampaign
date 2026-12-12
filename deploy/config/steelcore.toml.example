@@ -28,7 +28,8 @@ rank_per_player = true
 # come from [server_checks] vt (VT value +0xA0, game data, not in the
 # repository). Default false (upstream). Switch on only with a new season
 # (also the shop_drop fix, the Elo of scored battles and the bot plan's
-# catalog by turn, W829).
+# catalog by turn, W829). Needs [server_checks] paired_results = true, or the
+# start stops (W865: war points only through the settlement).
 # steelbound_rules = true
 
 round_end_points = 100000

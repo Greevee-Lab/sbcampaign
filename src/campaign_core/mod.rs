@@ -87,6 +87,8 @@ mod w849_points_tests;
 mod w862_fix_tests;
 #[cfg(test)]
 mod w852_tests;
+#[cfg(test)]
+mod w865_tests;
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;

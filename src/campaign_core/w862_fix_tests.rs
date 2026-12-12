@@ -183,7 +183,7 @@ async fn db_w862_record_result_only_the_maps_of_the_turn() {
 // ---- 2. Supply points ---------------------------------------------------------------
 
 fn settled(won: bool, enemies: Vec<Enemy>, own_vt: Option<i16>) -> SettledPilot {
-    SettledPilot { player_id: Uuid::nil(), won: Some(won), points: stats(won, 50, 20), own_vt, enemies }
+    SettledPilot { player_id: Uuid::nil(), won: Some(won), points: stats(won, 50, 20), own_vt, enemies, unseen_opponents: 0, fought_secs: None }
 }
 
 /// The bound when the pay cannot be computed: base pay and result with the

@@ -88,7 +88,7 @@ impl ServerChecks {
             c.rules = super::economy::parse_rules(campaign);
             c.bots = super::bot_result::BotRules::from_campaign(campaign)?;
         }
-        let Some(t) = root.get("server_checks") else { return Ok(c) };
+        let Some(t) = root.get("server_checks") else { return c.paired_for_the_rules() };
         let t = t.as_table().ok_or("server_checks: not a table")?;
         let flag = |name: &str| -> Result<bool, String> {
             match t.get(name) {
@@ -131,7 +131,22 @@ impl ServerChecks {
                 }
             }
         }
-        Ok(c)
+        c.paired_for_the_rules()
+    }
+
+    /// W865 (open point of W862): `[campaign] steelbound_rules` only together
+    /// with `[server_checks] paired_results = true`. Without the pairing a war
+    /// point report goes straight to `command::add_mission_point` and into the
+    /// war tide, past the turn lock of the war step (`battle::lock_turn_for_war`)
+    /// and the checks of the settlement (own win, 60 per side and battle, maps
+    /// of the turn); the open war of the campaign rules then counts reports
+    /// nobody checked. A configuration with the rules but without the pairing
+    /// stops the start.
+    fn paired_for_the_rules(self) -> Result<Self, String> {
+        if self.rules.enabled && !self.paired_results {
+            return Err("campaign.steelbound_rules needs server_checks.paired_results = true (war points only through the settlement of a paired battle, W865)".into());
+        }
+        Ok(self)
     }
 
     /// The gateway accepts JAR war point reports (K03).
@@ -160,6 +175,50 @@ pub fn config() -> &'static ServerChecks {
 /// type 6, index 15/16/17 = 110/130/150 %, RE W848 §2 item 7).
 pub const ITEM_SP_PCT_MAX: i64 = 150;
 
+/// W865: opponents of one side at most (LoC: player places 0..9, at most 5
+/// against 5; Steelbound KONZEPT_LOC_BOTS).
+pub const OPPONENTS_MAX: i64 = 5;
+
+/// W865: shortest life of an opponent the server cannot see (no report):
+/// one VT from its start to its destruction. The game names no shortest
+/// time; 30 s is below any start sequence plus the way to an enemy (an
+/// assumption on the safe side, RE_LOHN_PUNKTE.md §4.3).
+pub const LIFE_SECS_MIN: i64 = 30;
+
+/// W865: longest battle the server takes for a pilot without a known
+/// sortie time: the window in which a sortie belongs to a report
+/// (`SORTIE_WINDOW_MINUTES`, 120 min).
+pub const FOUGHT_SECS_MAX: i64 = crate::core_api::gateway::SORTIE_WINDOW_MINUTES as i64 * 60;
+
+/// W865 (open point of W862): the most kills a pilot can have made in a
+/// battle. A kill destroys one VT of an opponent (RE W848 §2 item 4), so the
+/// kills are at most the lives the opponents lost while the pilot fought:
+/// - an opponent loses at most the VTs it took into the battle (its lives: a
+///   human's sortied VTs, at least his reported losses; a bot of the counted
+///   result its losses + 1; RE W848 §4.2);
+/// - and at most one VT per [`LIFE_SECS_MIN`] of the pilot's time from his
+///   sortie to his report, plus the one it started with (the reported losses
+///   of a human or a bot cannot lift the bound beyond the time);
+/// - every opponent place without a report ([`SettledPilot::unseen_opponents`]:
+///   none in a planned battle whose humans all reported; without a plan the
+///   free places of the other side, the server knows no lobby) counts with
+///   the lives by time.
+///
+/// Time unknown (no sortie): [`FOUGHT_SECS_MAX`]. Before, the pilot's own
+/// report counted up to `max_user_stat` (100 000).
+pub fn kills_max(p: &SettledPilot) -> i64 {
+    let by_time = lives_by_time(p);
+    let known: i64 = p.enemies.iter().map(|e| e.lives.max(1).min(by_time)).sum();
+    known + p.unseen_opponents.max(0) * by_time
+}
+
+/// W865: the most VTs one opponent can have lost while the pilot fought:
+/// the one it started with plus one per [`LIFE_SECS_MIN`] of the pilot's
+/// time from his sortie to his report ([`FOUGHT_SECS_MAX`] when unknown).
+pub fn lives_by_time(p: &SettledPilot) -> i64 {
+    1 + p.fought_secs.unwrap_or(FOUGHT_SECS_MAX).clamp(0, FOUGHT_SECS_MAX) / LIFE_SECS_MIN
+}
+
 /// Highest mission pay the game can have credited for one battle, or None
 /// when it cannot be bounded: no opponent known (an unpaired battle, bots
 /// without a counted result), an opponent's VTs unknown, the own VT
@@ -177,11 +236,12 @@ pub const ITEM_SP_PCT_MAX: i64 = 150;
 /// most its life points), plus one more per opponent for the 500 of the
 /// special weapon case: B' × (lives of the opponents + opponents); the item
 /// bonus with the largest item. The deduction for damage to own objects
-/// only lowers the pay.
+/// only lowers the pay. W865: the kills count at most [`kills_max`], the lives
+/// of an opponent at most [`lives_by_time`].
 pub fn mission_pay_max(c: &ServerChecks, p: &SettledPilot) -> Option<i64> {
     let st = |i: usize| p.points.get(i).copied().unwrap_or(0).max(0);
     let won = p.won.unwrap_or(false);
-    let kills = st(2);
+    let kills = st(2).min(kills_max(p));
     let base_caps = st(7);
     let mut t = 5_000 + if won { 3_000 } else { 1_000 } + base_caps * if won { 500 } else { 100 };
     if p.enemies.is_empty() {
@@ -203,7 +263,7 @@ pub fn mission_pay_max(c: &ServerChecks, p: &SettledPilot) -> Option<i64> {
             per_kill = per_kill.max(v * v * k / own_v * gap);
             per_life = per_life.max((v * v * k + own_v - 1) / own_v * gap);
         }
-        lives += e.lives.max(1);
+        lives += e.lives.max(1).min(lives_by_time(p));
     }
     t += kills * per_kill + per_life * (lives + p.enemies.len() as i64);
     let pay = (t * ITEM_SP_PCT_MAX / 100).max(FLOOR_SP);

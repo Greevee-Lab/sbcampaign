@@ -22,6 +22,8 @@ fn pilot(won: bool, kills: i64, base_caps: i64, own: Option<i16>, enemies: &[(&[
         points: stats(won, kills, base_caps),
         own_vt: own,
         enemies: enemies.iter().map(|(vts, lives)| Enemy { vts: vts.to_vec(), lives: *lives }).collect(),
+        unseen_opponents: 0,
+        fought_secs: None,
     }
 }
 

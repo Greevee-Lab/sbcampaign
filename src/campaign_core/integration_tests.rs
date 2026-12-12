@@ -85,7 +85,7 @@ fn rated_battle_jar_and_refusals() {
 
 #[test]
 fn rules_switch_reaches_the_server_checks() {
-    let root: toml::Table = "[campaign]\nsteelbound_rules = true\n[server_checks]\nmode = \"observe\"\n".parse().unwrap();
+    let root: toml::Table = "[campaign]\nsteelbound_rules = true\n[server_checks]\npaired_results = true\nmode = \"observe\"\n".parse().unwrap();
     let c = ServerChecks::from_toml(&root).unwrap();
     assert_eq!((c.rules, c.mode), (RULES, Mode::Observe));
     let none: toml::Table = "[campaign]\n".parse().unwrap();
