@@ -234,7 +234,8 @@ fn plausibility_bounds() {
     );
     assert_eq!(limits::check(&p, &user_point(2, 4, 1, 1), None, Faction::Hsd), Err("wrong_period"));
 
-    assert_eq!(ok(mission_point(2, 4, 300, Faction::Prf)), Ok(()));
+    assert_eq!(ok(mission_point(2, 4, 60, Faction::Prf)), Ok(()));
+    assert_eq!(p.max_mission_points, 60, "W849: the game sends at most 60 (60/n for a win)");
     assert_eq!(ok(mission_point(2, 4, p.max_mission_points + 1, Faction::Prf)), Err("points_too_high"));
     assert_eq!(ok(mission_point(2, 4, 1, Faction::Jar)), Err("bad_faction"));
     assert_eq!(ok(mission_point(2, 4, 1, Faction::None)), Err("bad_faction"));

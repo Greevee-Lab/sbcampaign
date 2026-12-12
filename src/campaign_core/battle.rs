@@ -22,6 +22,11 @@
 //!   reporting pilot's own result agrees with the decided outcome. The game
 //!   names the side the points are for; a JAR report counts for the side
 //!   the mercenary fought for (K03).
+//! - **Game rule of the war points** (W849, RE W848 §3): the game sends
+//!   ⌊60/n⌋ for a win (n = humans of the pilot's side), 0 otherwise. A
+//!   report above 0 counts only when the same pilot reported a win, and a
+//!   side gets at most [`SIDE_WAR_POINTS_MAX`] per battle (reports in the
+//!   order they arrived, bots of a side without humans included).
 //!
 //! The scored battles are the views `battle_scored` and `battle_scored_pilot`
 //! (W822 meta map, W823 Elo).
@@ -34,6 +39,11 @@ use uuid::Uuid;
 /// A battle is settled this long after its window ended (reports of the last
 /// second still find their battle).
 pub const SETTLE_GRACE_SECS: i64 = 10;
+
+/// War points of a side per battle at most: the game gives each of the n
+/// humans of the winning side ⌊60/n⌋ (`FUN_0005C870` case 2, RE W848 §3),
+/// so a side never gets more than 60 (W849).
+pub const SIDE_WAR_POINTS_MAX: i64 = 60;
 
 /// Sides that can win the war tide.
 pub const WAR_SIDES: [&str; 3] = ["hsd", "prf", "rb"];
@@ -466,8 +476,20 @@ pub struct SettledPilot {
     pub points: Vec<i64>,
     /// The VT type the pilot fought with (battle_vt), if known.
     pub own_vt: Option<i16>,
-    /// Every VT type the opposing parties took into the battle.
-    pub enemy_vts: Vec<i16>,
+    /// The opponents of the battle (opposing parties' reports, W835: the
+    /// enemy bots of a counted bot result).
+    pub enemies: Vec<Enemy>,
+}
+
+/// An opponent of a pilot for the pay check (W849, RE W848 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enemy {
+    /// VT types the opponent took into the battle (battle_vt; a bot: its
+    /// plan VT). Empty: unknown.
+    pub vts: Vec<i16>,
+    /// VTs the opponent can have fought in: a human's sortied VTs (at least
+    /// his reported losses), a bot's losses + 1.
+    pub lives: i64,
 }
 
 async fn audit(conn: &mut PgConnection, action: &str, player: Option<Uuid>, identity: Option<Uuid>, detail: String) -> Result<(), sqlx::Error> {
@@ -634,7 +656,22 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         }
     }
 
-    // War points: only scored battles, only reporters whose result agrees.
+    // War points: only scored battles, only reporters whose result agrees;
+    // W849: above 0 only with the reporter's own win, at most
+    // SIDE_WAR_POINTS_MAX per side and battle (raw values, before the brake).
+    let mut side_raw: Vec<(&'static str, i64)> = Vec::new();
+    let mut side_budget = |side: &'static str, points: i64| -> i64 {
+        let e = match side_raw.iter_mut().find(|e| e.0 == side) {
+            Some(e) => e,
+            None => {
+                side_raw.push((side, 0));
+                side_raw.last_mut().unwrap()
+            }
+        };
+        let p = points.clamp(0, SIDE_WAR_POINTS_MAX - e.1);
+        e.1 += p;
+        p
+    };
     for m in &missions {
         if m.applied {
             continue; // applied when it arrived ([server_checks] paired_results off)
@@ -651,15 +688,33 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
             None if m.faction == "jar" => reporter.and_then(|i| d.sides[i]),
             None => None,
         };
+        let won = reporter.is_some_and(|i| reports[i].won == Some(true));
         let points = if bot_only {
             // W835 review 2: the reporter's own number would be unchecked
-            // here (no human opponent pairs it): fixed like a bot's.
-            if !d.draw && side.is_some() && side == d.winner { c.bots.win_war_points } else { c.bots.loss_war_points }
+            // here (no human opponent pairs it): fixed like the game counts,
+            // W849: ⌊bot_win_war_points / n⌋ for a win, n = humans of the
+            // side in the battle, otherwise 0.
+            if won && !d.draw && side.is_some() && side == d.winner {
+                let n = d.sides.iter().filter(|s| **s == side).count().max(1) as i64;
+                c.bots.win_war_points / n
+            } else {
+                0
+            }
         } else {
             m.points.first().copied().unwrap_or(0)
         };
+        if agrees && points > 0 && !won {
+            // W849: the game sends war points only with a win.
+            audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} not_won")).await?;
+            continue;
+        }
         match (agrees, side) {
             (true, Some(side)) => {
+                let capped = side_budget(side, points);
+                if capped < points {
+                    audit(&mut tx, "war_points_capped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} {points} -> {capped}")).await?;
+                }
+                let points = capped;
                 // W832 (K13): farm brake under the campaign rules, with the
                 // battle number of the reporter's own result.
                 let n = if c.rules.enabled {
@@ -700,6 +755,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
             },
         };
         for (bot, p) in b.bots.iter().zip(raw) {
+            let p = side_budget(b.sides[bot.side], p);
             let p = n.map_or(p, |n| super::scoring::braked_war_points(p, n));
             if p != 0 {
                 add_war_points(&mut tx, round, turn, map, b.sides[bot.side], p).await?;
@@ -715,15 +771,21 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         .enumerate()
         .map(|(i, u)| {
             let mine = d.sides[i].unwrap_or("jar");
-            let enemy_vts = users
+            let enemies = users
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| d.sides[*j].unwrap_or("jar") != mine)
-                .flat_map(|(_, o)| o.vt_types.clone().unwrap_or_default())
+                .map(|(_, o)| {
+                    let vts = o.vt_types.clone().unwrap_or_default();
+                    let losses = super::bot_result::kills_losses(&o.points).1;
+                    Enemy { lives: (vts.len() as i64).max(losses), vts }
+                })
                 // W835 (K17): the enemy bots of a counted bot result.
-                .chain(bots.iter().flat_map(|b| b.bots.iter().filter(|x| b.sides[x.side] != mine).map(|x| x.vt_type)))
+                .chain(bots.iter().flat_map(|b| {
+                    b.bots.iter().filter(|x| b.sides[x.side] != mine).map(|x| Enemy { vts: vec![x.vt_type], lives: x.losses.max(0) + 1 })
+                }))
                 .collect();
-            SettledPilot { player_id: u.player_id, won: reports[i].won, points: u.points.clone(), own_vt: u.vt_type, enemy_vts }
+            SettledPilot { player_id: u.player_id, won: reports[i].won, points: u.points.clone(), own_vt: u.vt_type, enemies }
         })
         .collect();
     checks::credit_battle(&mut tx, c, battle_id, &pilots, now).await?;

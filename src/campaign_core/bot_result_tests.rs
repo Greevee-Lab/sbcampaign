@@ -24,17 +24,17 @@ use sqlx::{Acquire, PgConnection};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-fn uid() -> Uuid {
+pub(super) fn uid() -> Uuid {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
     Uuid::from_u64_pair(0x5738_3335_0000_0000 | (nanos & 0xFFFF_FFFF), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
 }
 
-fn rules() -> ServerChecks {
+pub(super) fn rules() -> ServerChecks {
     ServerChecks { paired_results: true, rules: SteelboundRules { enabled: true }, ..Default::default() }
 }
 
-fn identity(player: Uuid) -> ResolvedIdentity {
+pub(super) fn identity(player: Uuid) -> ResolvedIdentity {
     ResolvedIdentity { identity_id: player, player_id: player, provider: Provider::Steelbound, external_id: "1".into(), created: false }
 }
 
@@ -56,7 +56,7 @@ fn facts(created: DateTime<Utc>) -> PlanFacts {
     }
 }
 
-fn bot(side: u8, vt: u16, kills: u16, losses: u16) -> BotOutcome {
+pub(super) fn bot(side: u8, vt: u16, kills: u16, losses: u16) -> BotOutcome {
     BotOutcome { side, vt_type: vt, kills, losses, bases: 0 }
 }
 
@@ -107,7 +107,7 @@ fn bot_result_check_report_table() {
     assert_eq!(case(&|r| { r.bots.pop(); }, now), Err("vts_not_plan"), "a bot missing");
     assert_eq!(case(&|r| r.bots.push(bot(0, 0, 0, 0)), now), Err("vts_not_plan"), "a bot too many");
     assert_eq!(case(&|r| r.bots.push(bot(2, 0, 0, 0)), now), Err("bot_side"));
-    assert_eq!(case(&|r| r.winner = Winner::Draw, now), Ok(()), "time end (code 6) is a draw, taken");
+    assert_eq!(case(&|r| r.winner = Winner::Draw, now), Ok(()), "a draw (time end with equal points) is taken");
 }
 
 // ---- Pure: settlement ----------------------------------------------------------
@@ -154,7 +154,8 @@ fn bot_result_settle_one_human_against_bots() {
     let d = settle_decision(&pending(2, [1, 0], &bots_win), &r, &h).unwrap();
     assert_eq!((d.decision.outcome, d.decision.winner), (battle::Outcome::Scored, Some("prf")));
 
-    // Assumption: time end (code 6) = draw; the host reports no win.
+    // W849: a draw is a time end with equal points (result code 2); the
+    // host reports no win.
     let d = settle_decision(&pending(0, [1, 0], &bots_win), &r, &h).unwrap();
     assert_eq!((d.decision.outcome, d.decision.winner, d.decision.draw), (battle::Outcome::Scored, None, true));
 }
@@ -215,24 +216,37 @@ fn bot_result_settle_with_humans_on_both_sides() {
     assert_eq!(settle_decision(&silent, &r, &h), Err("unpaired"));
 }
 
-/// Follow-up review 1a: war points of bots are fixed (win 60, otherwise 0
-/// by default), never taken from what the host reported.
+/// W849 (RE W848 §3): war points of bots like the game counts a side: a
+/// plan side without humans that wins gets 60 once, bots on a side with
+/// humans and losing or drawing sides get 0; never taken from what the host
+/// reported (follow-up review 1a).
 #[test]
-fn bot_result_war_points_are_fixed() {
-    let p = pending(2, [1, 0], &[(0, 0, 2), (0, 0, 2), (1, 1, 0), (1, 1, 0), (1, 1, 0)]);
+fn bot_result_war_points_per_side() {
     let d = BotRules::default();
-    assert_eq!((d.win_war_points, d.loss_war_points, d.bot_only_per_turn), (60, 0, 6));
-    assert_eq!(bot_result::bot_war_points(&p, &d), vec![0, 0, 60, 60, 60]);
-    let r = BotRules { win_war_points: 40, loss_war_points: 5, ..d };
-    assert_eq!(bot_result::bot_war_points(&p, &r), vec![5, 5, 40, 40, 40]);
-    // Draw: nobody won.
+    assert_eq!((d.win_war_points, d.bot_only_per_turn), (60, 6));
+    // Pure bot side (PRF, no humans in the plan) wins: 60 once, not per bot.
+    let p = pending(2, [1, 0], &[(0, 0, 2), (0, 0, 2), (1, 1, 0), (1, 1, 0), (1, 1, 0)]);
+    assert_eq!(bot_result::bot_war_points(&p, &d), vec![0, 0, 60, 0, 0]);
+    assert_eq!(bot_result::bot_war_points(&p, &d).iter().sum::<i64>(), 60);
+    let r = BotRules { win_war_points: 40, ..d };
+    assert_eq!(bot_result::bot_war_points(&p, &r), vec![0, 0, 40, 0, 0]);
+    // Mixed side wins (the host's HSD side: 1 human + 2 bots): bots 0, the
+    // humans' own reports bring the side its points.
+    let mixed = pending(1, [1, 0], &[(0, 1, 0), (0, 1, 0), (1, 0, 2), (1, 0, 2)]);
+    assert_eq!(bot_result::bot_war_points(&mixed, &d), vec![0, 0, 0, 0]);
+    // Humans on both sides: bots never get war points.
+    let both = pending(2, [1, 1], &[(0, 0, 1), (1, 1, 0)]);
+    assert_eq!(bot_result::bot_war_points(&both, &d), vec![0, 0]);
+    // Draw (time end with equal points): nobody won, 0.
     let dr = pending(0, [1, 0], &[(0, 0, 1), (1, 0, 1)]);
     assert_eq!(bot_result::bot_war_points(&dr, &d), vec![0, 0]);
-    // Configuration in [campaign], with bounds.
-    let t: toml::Table = "bot_win_war_points = 50\nbot_min_battle_secs = 600\nbot_only_battles_per_turn = 3".parse().unwrap();
+    // Configuration in [campaign], with bounds: at most 60 for a side;
+    // bot_loss_war_points was removed (0 is still accepted).
+    let t: toml::Table = "bot_win_war_points = 50\nbot_min_battle_secs = 600\nbot_only_battles_per_turn = 3\nbot_loss_war_points = 0".parse().unwrap();
     let c = BotRules::from_campaign(&t).unwrap();
-    assert_eq!((c.win_war_points, c.loss_war_points, c.min_battle_secs, c.bot_only_per_turn), (50, 0, 600, 3));
-    assert!(BotRules::from_campaign(&"bot_win_war_points = 20000".parse().unwrap()).is_err());
+    assert_eq!((c.win_war_points, c.min_battle_secs, c.bot_only_per_turn), (50, 600, 3));
+    assert!(BotRules::from_campaign(&"bot_win_war_points = 61".parse().unwrap()).is_err());
+    assert!(BotRules::from_campaign(&"bot_loss_war_points = 5".parse().unwrap()).is_err());
     assert!(BotRules::from_campaign(&"bot_min_battle_secs = -1".parse().unwrap()).is_err());
 }
 
@@ -282,7 +296,7 @@ fn bot_result_elo_with_bot_anchors() {
 
 // ---- Database helpers ------------------------------------------------------------
 
-fn catalog() -> Vec<CatalogEntry> {
+pub(super) fn catalog() -> Vec<CatalogEntry> {
     let e = |t: u16, side: PlanSide| CatalogEntry { vt_type: t, side, release_turn: 1 };
     vec![e(0, PlanSide::Hsd), e(1, PlanSide::Hsd), e(2, PlanSide::Hsd), e(7, PlanSide::Prf), e(8, PlanSide::Prf), e(9, PlanSide::Prf), e(26, PlanSide::Rb), e(27, PlanSide::Rb)]
 }
@@ -290,7 +304,7 @@ fn catalog() -> Vec<CatalogEntry> {
 /// A stored plan in the caller's transaction (as `bot_plan_linked` stores
 /// it): host alone on side 0 with `bots0` bots, `bots1` bots on side 1.
 #[allow(clippy::too_many_arguments)]
-async fn store_plan(
+pub(super) async fn store_plan(
     c: &mut PgConnection,
     host: Uuid,
     (round, turn, map): (i16, i16, i16),
@@ -338,7 +352,7 @@ async fn store_plan(
     (bot_plan::wire_id_of(plan_id), plan)
 }
 
-fn side_faction(s: PlanSide) -> SideFaction {
+pub(super) fn side_faction(s: PlanSide) -> SideFaction {
     match s {
         PlanSide::Hsd => SideFaction::Hsd,
         PlanSide::Prf => SideFaction::Prf,
@@ -347,7 +361,7 @@ fn side_faction(s: PlanSide) -> SideFaction {
 }
 
 /// The host's report of the plan's bots: winners kill one each, losers lose two each.
-fn bot_report(wire: u64, plan: &bot_plan::BotPlan, sides: [PlanSide; 2], map: i16, winner: Winner) -> BotResultReport {
+pub(super) fn bot_report(wire: u64, plan: &bot_plan::BotPlan, sides: [PlanSide; 2], map: i16, winner: Winner) -> BotResultReport {
     let won = |i: usize| matches!((winner, i), (Winner::Side0, 0) | (Winner::Side1, 1));
     let mut bots = Vec::new();
     for i in 0..2 {
@@ -359,11 +373,11 @@ fn bot_report(wire: u64, plan: &bot_plan::BotPlan, sides: [PlanSide; 2], map: i1
 }
 
 /// The ten stats of one report (kills at 2, losses at 4, win at 5, one mission at 6).
-fn stats(won: bool, kills: i64) -> Vec<i64> {
+pub(super) fn stats(won: bool, kills: i64) -> Vec<i64> {
     vec![10, 20, kills, kills * 100, 1, i64::from(won), 1, 0, 0, 2]
 }
 
-async fn report(c: &mut PgConnection, key: (i16, i16, i16), player: Uuid, faction: &str, kind: &str, points: Vec<i64>, at: DateTime<Utc>) -> i64 {
+pub(super) async fn report(c: &mut PgConnection, key: (i16, i16, i16), player: Uuid, faction: &str, kind: &str, points: Vec<i64>, at: DateTime<Utc>) -> i64 {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at)
          VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8) RETURNING result_id",
@@ -397,7 +411,7 @@ async fn account(c: &mut PgConnection, player: Uuid, faction: &str) {
         .unwrap();
 }
 
-async fn tide(c: &mut PgConnection, round: i16, wartide_map: i16) -> (i64, i64, i64) {
+pub(super) async fn tide(c: &mut PgConnection, round: i16, wartide_map: i16) -> (i64, i64, i64) {
     sqlx::query_as("SELECT coalesce(sum(hsd), 0)::bigint, coalesce(sum(prf), 0)::bigint, coalesce(sum(rb), 0)::bigint FROM wartide WHERE round = $1 AND \"map\" = $2")
         .bind(round)
         .bind(wartide_map)
@@ -467,10 +481,10 @@ async fn db_bot_result_taken_once_and_counted() {
     let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE host_player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(status, "counted");
     // War points (no human opponent): the host's own report counts as fixed
-    // 0 for a loss (not his 30), his bots 0 each, three winning PRF bots 60
-    // each.
+    // 0 for a loss (not his 30), his bots 0 each; W849: the winning PRF side
+    // without humans gets 60 once (not 60 per bot).
     let after = tide(c, round, 1 + 3).await;
-    assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (0, 180, 0));
+    assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (0, 60, 0));
     let battle_id: i64 = sqlx::query_scalar("SELECT battle_id FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
     let bots = bot_result::counted_for(c, battle_id).await.unwrap().unwrap();
     assert_eq!((bots.count, bots.sides.clone()), ([2, 3], ["hsd".to_owned(), "prf".to_owned()]));
@@ -508,9 +522,10 @@ async fn db_bot_result_taken_once_and_counted() {
 
 /// Follow-up reviews 1 and 2 (the proof of the review): one host with 4 bots
 /// against 5 bots. A result 1 s after the plan is refused; a real one counts
-/// fixed 60 for the host (not his 10 000) and 60 per winning bot. From the
-/// 7th bot-only battle of the turn on the battle is scored for the Elo only:
-/// no war points, not ranked. At most 6 x (60 + 4 x 60) per turn.
+/// fixed 60 for the host (not his 10 000); W849: his bots on his side get 0
+/// (a side gets at most 60). From the 7th bot-only battle of the turn on the
+/// battle is scored for the Elo only: no war points, not ranked. At most
+/// 6 x 60 per turn.
 #[tokio::test]
 async fn db_bot_result_single_host_cannot_farm() {
     let Some(pool) = test_pool().await else { return };
@@ -548,7 +563,7 @@ async fn db_bot_result_single_host_cannot_farm() {
         ids.push(id);
         let tide_now = tide(c, round, 1 + 3).await;
         let full = i.min(5) + 1;
-        assert_eq!(tide_now, (full * (60 + 4 * 60), 0, 0), "battle {i}: host 60 (not 10 000) + 4 bots x 60; nothing over the cap");
+        assert_eq!(tide_now, (full * 60, 0, 0), "battle {i}: host 60 (not 10 000), his 4 bots 0 (W849); nothing over the cap");
     }
     let scored: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(scored, 0, "bot-only battles: no awards, round rank, claims, underdog activity");
@@ -579,7 +594,7 @@ async fn db_bot_result_single_host_cannot_farm() {
 
 /// Third review: what a bot-only battle does (FORK.md "Bot results").
 /// A solo host with 4 bots against 5 bots reports absurd stats and 10 000
-/// war points and wins: fixed 60 + 4 x 60 war points, the Elo with bot
+/// war points and wins: fixed 60 war points for the side (W849: his bots 0), the Elo with bot
 /// anchors, one battle for the purchase limits; nothing in the ranking
 /// (leaderboard), turn awards, round rank, claims or underdog activity.
 #[tokio::test]
@@ -608,8 +623,8 @@ async fn db_bot_only_battle_effects() {
     let (id, outcome, ranked, bot_only, elo): (i64, String, bool, bool, Option<String>) =
         sqlx::query_as("SELECT battle_id, outcome, ranked, bot_only, elo FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
     assert_eq!((outcome.as_str(), ranked, bot_only, elo.as_deref()), ("scored", true, true, Some("due")));
-    // War: fixed 60 for the host (not 10 000) + 4 bots x 60.
-    assert_eq!(tide(c, round, 1 + 3).await, (300, 0, 0));
+    // War: fixed 60 for the host (not 10 000); W849: his 4 bots 0 (a side gets at most 60).
+    assert_eq!(tide(c, round, 1 + 3).await, (60, 0, 0));
     // Ranking/statistics: nothing booked.
     let lb: i64 = sqlx::query_scalar("SELECT count(*) FROM leaderboard WHERE xuid = $1").bind(host).fetch_one(&mut *c).await.unwrap();
     assert_eq!(lb, 0, "no ranking points");
@@ -636,9 +651,9 @@ async fn db_bot_only_battle_effects() {
 }
 
 /// Fourth review: an annulment takes back exactly what was booked. A mate
-/// has 5 000 HSD war points in the sector; a farmer's bot-only battle there
-/// (reported 10 000) booked 60 for him + 4 x 60 for his bots = 5 300. Annul
-/// the farmer: 5 000 again (not 0), his bot result is annulled.
+/// has 60 HSD war points in the sector; a farmer's bot-only battle there
+/// (reported 10 000) booked 60 for him (W849: his bots on his side 0) = 120.
+/// Annul the farmer: 60 again (not 0), his bot result is annulled.
 #[tokio::test]
 async fn db_bot_result_annulment_takes_back_what_was_booked() {
     let Some(pool) = test_pool().await else { return };
@@ -659,12 +674,12 @@ async fn db_bot_result_annulment_takes_back_what_was_booked() {
     .await
     .unwrap();
     let t0 = utc(2027, 5, 3, 6, 0);
-    // The mate's real battle: 5 000 for HSD.
+    // The mate's real battle: 60 for HSD.
     report(c, (round, 2, 1), mate, "hsd", "user_points", stats(true, 1), t0).await;
-    report(c, (round, 2, 1), mate, "hsd", "mission_points", vec![5_000], t0).await;
+    report(c, (round, 2, 1), mate, "hsd", "mission_points", vec![60], t0).await;
     report(c, (round, 2, 1), foe, "prf", "user_points", stats(false, 0), t0 + Duration::seconds(5)).await;
     battle::settle_due_on(c, &cfg, t0 + Duration::seconds(5 + takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
-    assert_eq!(tide(c, round, 1 + 3).await, (5_000, 0, 0));
+    assert_eq!(tide(c, round, 1 + 3).await, (60, 0, 0));
     // The farmer's bot-only battle in the same sector, 20 minutes later.
     let sides = [PlanSide::Hsd, PlanSide::Prf];
     let created = t0 + Duration::minutes(10);
@@ -674,7 +689,7 @@ async fn db_bot_result_annulment_takes_back_what_was_booked() {
     report(c, (round, 2, 1), farmer, "hsd", "user_points", stats(true, 2), at).await;
     let mission = report(c, (round, 2, 1), farmer, "hsd", "mission_points", vec![10_000], at).await;
     battle::settle_due_on(c, &cfg, at + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
-    assert_eq!(tide(c, round, 1 + 3).await, (5_300, 0, 0));
+    assert_eq!(tide(c, round, 1 + 3).await, (120, 0, 0));
     let applied: Option<Vec<i64>> =
         sqlx::query_scalar("SELECT applied_points FROM gateway_result WHERE result_id = $1").bind(mission).fetch_one(&mut *c).await.unwrap();
     assert_eq!(applied, Some(vec![60]), "booked, not reported");
@@ -682,7 +697,7 @@ async fn db_bot_result_annulment_takes_back_what_was_booked() {
     let (_, _, users, missions, _): (Uuid, Uuid, i64, i64, bool) =
         sqlx::query_as("SELECT * FROM annul_identity_results('steelbound', $1, false, false, 'test')").bind(&ext).fetch_one(&mut *c).await.unwrap();
     assert_eq!((users, missions), (1, 1));
-    assert_eq!(tide(c, round, 1 + 3).await, (5_000, 0, 0), "the mate keeps his points");
+    assert_eq!(tide(c, round, 1 + 3).await, (60, 0, 0), "the mate keeps his points");
     let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE plan_id = $1").bind(plan.plan_id).fetch_one(&mut *c).await.unwrap();
     assert_eq!(status, "annulled");
 
@@ -701,14 +716,14 @@ async fn db_bot_result_annulment_takes_back_what_was_booked() {
     .unwrap();
     let t1 = t0 + Duration::hours(1);
     report(c, (round, 2, 2), mate2, "hsd", "user_points", stats(true, 1), t1).await;
-    report(c, (round, 2, 2), mate2, "hsd", "mission_points", vec![100], t1).await;
+    report(c, (round, 2, 2), mate2, "hsd", "mission_points", vec![30], t1).await;
     report(c, (round, 2, 2), jar, "jar", "user_points", stats(true, 1), t1).await;
-    report(c, (round, 2, 2), jar, "jar", "mission_points", vec![500], t1).await;
+    report(c, (round, 2, 2), jar, "jar", "mission_points", vec![30], t1).await;
     report(c, (round, 2, 2), foe2, "prf", "user_points", stats(false, 0), t1 + Duration::seconds(5)).await;
     battle::settle_due_on(c, &cfg, t1 + Duration::seconds(5 + takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
-    assert_eq!(tide(c, round, 2 + 3).await, (600, 0, 0), "JAR points count for HSD");
+    assert_eq!(tide(c, round, 2 + 3).await, (60, 0, 0), "JAR points count for HSD (2 humans: 30 each)");
     sqlx::query("SELECT * FROM annul_identity_results('steelbound', $1, false, false, 'test')").bind(&jext).execute(&mut *c).await.unwrap();
-    assert_eq!(tide(c, round, 2 + 3).await, (100, 0, 0), "JAR points taken back from HSD");
+    assert_eq!(tide(c, round, 2 + 3).await, (30, 0, 0), "JAR points taken back from HSD");
     tx.rollback().await.unwrap();
 }
 

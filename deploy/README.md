@@ -328,7 +328,7 @@ cases (no key needed).
 | `max_commands_per_connection` | 8 | the game sends one per connection |
 | `tls_handshake_timeout_secs`, `prelude_timeout_secs`, `connection_lifetime_secs` | 10, 5, 60 | time limits |
 | `max_user_stat` | 100000 | each `AddUserPoint` stat per report |
-| `max_mission_points` | 10000 | `AddMissionPoint` points per report |
+| `max_mission_points` | 60 | `AddMissionPoint` points per report (W849: the game sends ⌊60/n⌋ for a win, n = humans of the side) |
 | `max_map` | 3 | highest map number within a turn |
 | `turn_grace` | 1 | results may name the current turn or this many before it (same round) |
 | `max_vt_list` | 64 | entries of a VT list |

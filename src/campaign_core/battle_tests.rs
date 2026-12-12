@@ -198,15 +198,16 @@ async fn db_battle_pairing_and_war_points() {
     let (h1, h2, h3, r1, r2, r3) = (p(1), p(2), p(3), p(4), p(5), p(6));
     let key = |map: i16| (round, 2, map);
 
-    // Map 0: 1 gegen 1, consistent. War points of both pilots count.
-    let a = report(&pool, key(0), h1, "hsd", "mission_points", vec![100], s(0), false).await;
+    // Map 0: 1 gegen 1, consistent. The winner's 60 count; W849: the
+    // loser's 30 do not (the game sends war points only with a win).
+    let a = report(&pool, key(0), h1, "hsd", "mission_points", vec![60], s(0), false).await;
     report(&pool, key(0), r1, "prf", "mission_points", vec![30], s(5), false).await;
     report(&pool, key(0), h1, "hsd", "user_points", stats(true, 1, 0), s(10), true).await;
     report(&pool, key(0), r1, "prf", "user_points", stats(false, 0, 0), s(20), true).await;
 
     // Map 1: 3 gegen 3 with two double wins (majority for HSD); the PRF
-    // pilots who claimed the win lose their war points.
-    for (i, (pl, f, won, pts)) in [(h1, "hsd", true, 50), (h2, "hsd", true, 50), (h3, "hsd", true, 50), (r1, "prf", true, 40), (r2, "prf", true, 40), (r3, "prf", false, 10)]
+    // pilots who claimed the win lose their war points. HSD: 3 x floor(60/3).
+    for (i, (pl, f, won, pts)) in [(h1, "hsd", true, 20), (h2, "hsd", true, 20), (h3, "hsd", true, 20), (r1, "prf", true, 20), (r2, "prf", true, 20), (r3, "prf", false, 0)]
         .into_iter()
         .enumerate()
     {
@@ -215,14 +216,14 @@ async fn db_battle_pairing_and_war_points() {
     }
 
     // Map 2: Meldung fehlt (1 gegen 1, only HSD reported): no war points.
-    let m = report(&pool, key(2), h1, "hsd", "mission_points", vec![100], s(0), false).await;
+    let m = report(&pool, key(2), h1, "hsd", "mission_points", vec![60], s(0), false).await;
     report(&pool, key(2), h1, "hsd", "user_points", stats(true, 1, 0), s(10), true).await;
 
     // Map 3: Doppelsieg Gleichstand: annulled, audit row, no war points.
     let tie = report(&pool, key(3), h1, "hsd", "user_points", stats(true, 1, 0), s(10), true).await;
     report(&pool, key(3), r1, "prf", "user_points", stats(true, 1, 0), s(12), true).await;
-    report(&pool, key(3), h1, "hsd", "mission_points", vec![100], s(1), false).await;
-    report(&pool, key(3), r1, "prf", "mission_points", vec![100], s(2), false).await;
+    report(&pool, key(3), h1, "hsd", "mission_points", vec![60], s(1), false).await;
+    report(&pool, key(3), r1, "prf", "mission_points", vec![60], s(2), false).await;
 
     // Turn 3 map 0: außerhalb des Fensters: the PRF report comes 121 s after
     // the HSD report and opens a battle of its own; neither is paired.
@@ -241,7 +242,13 @@ async fn db_battle_pairing_and_war_points() {
     battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
 
     assert_eq!(battle_of(&pool, a).await.1.as_deref(), Some("scored"));
-    assert_eq!(tide(&pool, round, 2, 0).await, (100, 30, 0));
+    assert_eq!(tide(&pool, round, 2, 0).await, (60, 0, 0));
+    let not_won: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'war_points_dropped' AND player_id = $1 AND detail LIKE '%not_won'")
+        .bind(r1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(not_won, 1, "W849: 30 war points of a loss are not booked");
     let b1 = sqlx::query_scalar::<_, i64>("SELECT battle_id FROM gateway_result WHERE round = $1 AND turn = 2 AND \"map\" = 1 LIMIT 1")
         .bind(round)
         .fetch_one(&pool)
@@ -250,7 +257,7 @@ async fn db_battle_pairing_and_war_points() {
     let (outcome, winner, note): (String, Option<String>, String) =
         sqlx::query_as("SELECT outcome, winner::text, note FROM battle WHERE battle_id = $1").bind(b1).fetch_one(&pool).await.unwrap();
     assert_eq!((outcome.as_str(), winner.as_deref(), note.as_str()), ("scored", Some("hsd"), "majority"));
-    assert_eq!(tide(&pool, round, 2, 1).await, (150, 10, 0));
+    assert_eq!(tide(&pool, round, 2, 1).await, (60, 0, 0));
     assert_eq!(battle_of(&pool, m).await.1.as_deref(), Some("unpaired"));
     assert_eq!(tide(&pool, round, 2, 2).await, (0, 0, 0));
     let (tie_battle, outcome, ..) = battle_of(&pool, tie).await;
@@ -274,7 +281,7 @@ async fn db_battle_pairing_and_war_points() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(unapplied, 2 + 1 + 2); // map 1: two PRF claimants; map 2; map 3: both
+    assert_eq!(unapplied, 1 + 2 + 1 + 2); // map 0: the loser's 30 (W849); map 1: two PRF claimants; map 2; map 3: both
 
     // The views for W822/W823: scored battles and their pilots.
     let scored: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored WHERE round = $1").bind(round).fetch_one(&pool).await.unwrap();
@@ -298,20 +305,21 @@ async fn db_battle_jar_war_points() {
     let t0 = future();
     let s = |sec: i64| t0 + Duration::seconds(sec);
     let (h, j, r) = (pl(round, 11), pl(round, 12), pl(round, 13));
-    // The mercenary fights with HSD and wins; his report names JAR.
-    report(&pool, (round, 5, 0), h, "hsd", "mission_points", vec![100], s(0), false).await;
-    report(&pool, (round, 5, 0), j, "jar", "mission_points", vec![50], s(1), false).await;
-    report(&pool, (round, 5, 0), r, "prf", "mission_points", vec![30], s(2), false).await;
+    // The mercenary fights with HSD and wins; his report names JAR. Two
+    // humans on the HSD side: floor(60/2) each; the loser gets 0.
+    report(&pool, (round, 5, 0), h, "hsd", "mission_points", vec![30], s(0), false).await;
+    report(&pool, (round, 5, 0), j, "jar", "mission_points", vec![30], s(1), false).await;
+    report(&pool, (round, 5, 0), r, "prf", "mission_points", vec![0], s(2), false).await;
     let jr = report(&pool, (round, 5, 0), j, "jar", "user_points", stats(true, 1, 0), s(10), true).await;
     report(&pool, (round, 5, 0), h, "hsd", "user_points", stats(true, 0, 0), s(11), true).await;
     report(&pool, (round, 5, 0), r, "prf", "user_points", stats(false, 0, 0), s(12), true).await;
     // Mercenary alone against PRF: paired, but his side is unknown.
-    report(&pool, (round, 5, 1), j, "jar", "mission_points", vec![70], s(0), false).await;
+    report(&pool, (round, 5, 1), j, "jar", "mission_points", vec![60], s(0), false).await;
     report(&pool, (round, 5, 1), j, "jar", "user_points", stats(true, 1, 0), s(10), true).await;
     report(&pool, (round, 5, 1), r, "prf", "user_points", stats(false, 0, 0), s(12), true).await;
     battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
 
-    assert_eq!(tide(&pool, round, 5, 0).await, (150, 30, 0));
+    assert_eq!(tide(&pool, round, 5, 0).await, (60, 0, 0));
     let side: Option<String> = sqlx::query_scalar("SELECT side::text FROM gateway_result WHERE result_id = $1").bind(jr).fetch_one(&pool).await.unwrap();
     assert_eq!(side.as_deref(), Some("hsd"));
     assert_eq!(tide(&pool, round, 5, 1).await, (0, 0, 0));

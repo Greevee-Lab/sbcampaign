@@ -1815,13 +1815,23 @@ pub async fn trade_user_info(
         let pg = get_pool();
         let apply = async {
             let mut transaction = pg.begin().await?;
-            for s in [&a, &b] {
+            // Fork (W849): supply points handed over in the trade move on the
+            // supply point accounts (campaign_core::checks::credit_trade).
+            let mut sp = [(a.xuid, None, None), (b.xuid, None, None)];
+            for (i, s) in [&a, &b].into_iter().enumerate() {
+                let before: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 FOR UPDATE")
+                    .bind(s.xuid)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+                let pilot = s.pilot.expect("pilot data of a TradeUserInfo side");
+                sp[i] = (s.xuid, before.flatten().as_deref().and_then(crate::campaign_core::checks::sp_of), crate::campaign_core::checks::sp_of(&pilot));
                 sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1")
                     .bind(s.xuid)
-                    .bind(s.pilot.expect("pilot data of a TradeUserInfo side"))
+                    .bind(pilot)
                     .execute(&mut *transaction)
                     .await?;
             }
+            crate::campaign_core::checks::credit_trade(&mut transaction, crate::campaign_core::checks::config(), sp).await?;
             transaction.commit().await
         };
         apply.await.map_err(|_: sqlx::Error| "database")
