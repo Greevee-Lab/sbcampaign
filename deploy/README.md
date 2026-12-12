@@ -660,6 +660,73 @@ rank by kill points, then kills.
 
 Check locally: `curl -s http://127.0.0.1:47104/v1/campaigns` on the server.
 
+## Time lapse of a season (K81)
+
+`tools/timelapse.py` plays a whole season in time lapse against a server of
+its own and ends with GREEN (exit 0) or RED (exit 1; exit 2 = could not be
+set up). It never touches a running instance: it creates a throw-away
+PostgreSQL cluster on 127.0.0.1 (`initdb`, `pg_ctl`, deleted at the end),
+applies `sql/fork/migrations.list`, writes test keys and a configuration with
+every campaign rule into a temporary directory, starts the release binary on
+loopback ports and drives it with 20 to 40 synthetic pilots ("TL...", account
+ids 843001 and up): gateway (TLS + ticket) for pilots, purchases, results and
+captures, the extension channel for bot plans and bot results, the Core API
+for vouchers and the carry-over choice. Among them a bot farmer (more
+bot-only battles than the cap of a turn) and a cheater (absurd stats and war
+points, double reports, wrong period and map, inflated supply points,
+purchases without voucher or over the limit, a round prize, captures outside
+a battle, forged, early, duplicate and wrong bot results).
+
+Checks after every turn: the turn-change steps, every battle settled and
+rated, the open war recounted from `wartide` and replayed with `take_open`
+of `meta_karte_sim.py` (placement, change, owners, war end), purchase limits,
+weak Gen 2 per garage, round prizes, vouchers (validity, tier, side, one
+used voucher per bought tier VT), circulation (no tier VT without voucher,
+award, capture or carry-over; top-ups within the limit), claims (+1 x
+underdog at most, active pilots only), turn awards (scored battles only),
+bot-only cap per host, export schema 1 and 2 (valid JSON, < 256 KiB, no key
+material, player ids or private fields, war owners = `meta.region`, round
+archive). At the end: the cheater's results without effect, honest bot
+results counted, Elo finite and following the hidden skill, at least one war
+won, carry-over and award claims, no protocol errors, a clean server log.
+Report: per turn battles, purchases, vouchers, Elo spread, war state, and
+the database statements and duration of every turn change
+(`pg_stat_statements`).
+
+```sh
+cargo build --release --no-default-features
+python3 tools/timelapse.py --binary target/release/sbcampaign \
+    --pg-bin /usr/lib/postgresql/16/bin \
+    --meta-sim <steelbound>/orchestra/kampagne/werkzeuge/meta_karte_sim.py \
+    --report /tmp/timelapse.json
+```
+
+- Defaults: 2 rounds of 10-minute turns (about 2 h 45 min; the war ends in
+  round 1 because HSD is the strong side), 30 pilots, seed 843. `--rounds`,
+  `--turn-minutes` (at least 10, the server minimum), `--pilots`,
+  `--start-turn` (shorter runs), `--keep` (keep the work directory and the
+  database for a look afterwards).
+- `bot_min_battle_secs` is 40 instead of 300 (`--bot-min-secs`): a 10-minute
+  turn has four battle slots per sector, and the farmer needs seven bot
+  battles in one turn to pass the cap of six. The rule itself is checked
+  with the cheater's early result. Pilots of a bot lobby play nothing else
+  until its result, as in the game.
+- VT values are synthetic by catalog class; `--vt-doc
+  <steelbound>/orchestra/kampagne/LOC_BOTS_VT_WAFFEN_DATEN.md` uses the real
+  table (game data, stays in the temporary configuration).
+- The limits per source address are raised in the generated configuration
+  (all pilots share 127.0.0.1); every limit per identity keeps its default.
+- Needs Python 3 with `cryptography` and the PostgreSQL client and server
+  programs (`initdb`, `pg_ctl`, `psql`), nothing else. Ports: PostgreSQL
+  55843, server 55850-55852 (`--pg-port`, `--base-port`).
+
+**On the test host** (test campaign, never the production instance): run it
+as the service user in a scratch directory with the release that is going to
+be deployed, before `deploy.sh --test`. It needs no access to
+`/etc/steelcore` or to the test database: everything is its own. Because the
+run takes hours, start it in `tmux` or as a transient unit (`systemd-run
+--user --unit timelapse python3 ...`) and read the result line at the end.
+
 ## Logs
 
 `sudo steelnet-admin logs steelcore [lines]` (also `steelcore-test`,
