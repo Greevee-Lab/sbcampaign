@@ -21,6 +21,20 @@ service CampaignService {
   // candidates, only until the end of turn 1 of the round, once. Scope:
   // campaign:write. Idempotency key required.
   rpc ChooseCarryover(ChooseCarryoverRequest) returns (ChooseCarryoverResponse);
+  // W850: the trade board of the pilot's side (KONZEPT 3.3): others' open
+  // offers, the own offers (open and recently closed) and the own VTs of the
+  // side. Read only. Scope: campaign:read.
+  rpc GetTradeBoard(GetTradeBoardRequest) returns (GetTradeBoardResponse);
+  // W850: offer an own VT for a VT type. Scope: campaign:write.
+  // Idempotency key required.
+  rpc CreateTradeOffer(CreateTradeOfferRequest) returns (TradeResponse);
+  // W850: withdraw an own open offer. Scope: campaign:write. Idempotency key
+  // required.
+  rpc WithdrawTradeOffer(WithdrawTradeOfferRequest) returns (TradeResponse);
+  // W850: accept another pilot's offer of the same side by giving an own VT
+  // of the wanted type. Exactly one acceptance of an offer succeeds. Scope:
+  // campaign:write. Idempotency key required.
+  rpc AcceptTradeOffer(AcceptTradeOfferRequest) returns (TradeResponse);
 }
 
 enum PilotCampaignState {
@@ -164,4 +178,100 @@ message ChooseCarryoverResponse {
   // "no_carryover", "decided", "too_late", "not_candidate", "too_many_gen1",
   // "too_many_gen2", "hangar". A refusal changes nothing.
   string status = 1;
+}
+
+// ---- W850: trade market of a side --------------------------------------------
+//
+// Rules (checked by the server, again at the acceptance): VT for VT, values
+// at most 30 % apart, both hangars within 600 afterwards, only the pilot's
+// current side, only in the running turn of the offer's round, at most 5
+// open offers per pilot, one per VT, 7 days at most. An offer is named by a
+// random handle; its pilot by the display name or "Pilot". No player,
+// identity or account ids.
+
+message GetTradeBoardRequest {
+  string external_id = 1;
+}
+
+message TradeOffer {
+  // 32 lowercase hex digits.
+  string handle = 1;
+  string side = 2;
+  uint32 give_type = 3;
+  uint32 give_space = 4;
+  uint32 want_type = 5;
+  uint32 want_space = 6;
+  // Display name of the offering pilot, or "Pilot".
+  string from_name = 7;
+  // The caller's own offer.
+  bool own = 8;
+  // Unix seconds.
+  int64 created_at = 9;
+  int64 expires_at = 10;
+  // "open", "accepted", "cancelled", "expired", "failed".
+  string state = 11;
+  // Why an own offer failed: "vt_not_owned", "values_apart", "hangar_full".
+  string reason = 12;
+}
+
+message TradeVt {
+  uint32 vt_type = 1;
+  int64 serial = 2;
+  uint32 space = 3;
+  bool sortied = 4;
+  // In an own open offer.
+  bool offered = 5;
+}
+
+message GetTradeBoardResponse {
+  PilotCampaignState state = 1;
+  int32 round = 2;
+  int32 turn = 3;
+  int64 turn_ends_at = 4;
+  // Trading possible now (a running turn).
+  bool open = 5;
+  // The pilot's current side ("none" if none).
+  string side = 6;
+  uint32 used = 7;
+  uint32 capacity = 8;
+  uint32 max_open = 9;
+  // At most 64.
+  repeated TradeVt vts = 10;
+  // Others' open offers (at most 100, oldest first), then the own ones (at
+  // most 20, newest first).
+  repeated TradeOffer offers = 11;
+}
+
+message CreateTradeOfferRequest {
+  string external_id = 1;
+  uint32 give_type = 2;
+  int64 give_serial = 3;
+  uint32 want_type = 4;
+  // 8..64 characters of A-Z a-z 0-9 _ -.
+  string idempotency_key = 5;
+}
+
+message WithdrawTradeOfferRequest {
+  string external_id = 1;
+  string handle = 2;
+  string idempotency_key = 3;
+}
+
+message AcceptTradeOfferRequest {
+  string external_id = 1;
+  string handle = 2;
+  // The own VT of the wanted type that is given.
+  int64 give_serial = 3;
+  string idempotency_key = 4;
+}
+
+message TradeResponse {
+  // "ok" or the refusal: "no_player", "suspended", "rules_off", "no_turn",
+  // "wrong_side", "vt_not_owned", "vt_busy", "value_unknown",
+  // "values_apart", "hangar_full", "too_many_offers", "already_offered",
+  // "no_offer", "offer_expired", "own_offer", "not_wanted". A refusal changes
+  // nothing (an offer that cannot work any more is closed).
+  string status = 1;
+  // CreateTradeOffer "ok": the new offer's handle.
+  string handle = 2;
 }

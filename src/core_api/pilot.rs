@@ -173,8 +173,123 @@ pub trait PilotCampaignCore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<ChooseOutcome, StoreError>> + Send;
 }
 
-/// What the network Core API needs from its store: the core part and the
-/// pilot view of the campaign.
-pub trait CoreStore: super::profile::ProfileCore + PilotCampaignCore {}
+/// W850: one offer of the trade board. `handle` is the offer's random
+/// handle (32 hex digits), the only id in the answer; the pilot appears by
+/// display name or the placeholder "Pilot".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeOfferView {
+    pub handle: String,
+    pub side: String,
+    pub give_type: u32,
+    pub give_space: u32,
+    pub want_type: u32,
+    pub want_space: u32,
+    pub from_name: String,
+    pub own: bool,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// "open", "accepted", "cancelled", "expired", "failed".
+    pub state: String,
+    /// Why an own offer failed ("" otherwise).
+    pub reason: String,
+}
 
-impl<T: super::profile::ProfileCore + PilotCampaignCore> CoreStore for T {}
+/// W850: an own VT of the side on the trade page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeVtView {
+    pub vt_type: u32,
+    pub serial: i64,
+    pub space: u32,
+    pub sortied: bool,
+    pub offered: bool,
+}
+
+/// W850: the trade page (all lists empty unless `state` is `Ok`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeBoardView {
+    pub state: PilotState,
+    pub round: i32,
+    pub turn: i32,
+    pub turn_ends_at: i64,
+    /// Trading possible now (a running turn).
+    pub open: bool,
+    pub side: String,
+    pub used: u32,
+    pub capacity: u32,
+    pub max_open: u32,
+    pub vts: Vec<TradeVtView>,
+    pub offers: Vec<TradeOfferView>,
+}
+
+impl TradeBoardView {
+    pub fn empty(state: PilotState) -> Self {
+        Self {
+            state,
+            round: 0,
+            turn: 0,
+            turn_ends_at: 0,
+            open: false,
+            side: String::new(),
+            used: 0,
+            capacity: 0,
+            max_open: 0,
+            vts: Vec::new(),
+            offers: Vec::new(),
+        }
+    }
+}
+
+/// W850: outcome of a trade write: the status word, the new offer's handle
+/// (create only) and, for the audit row, who it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeOutcome {
+    pub status: &'static str,
+    pub handle: String,
+    pub identity_id: Option<Uuid>,
+    pub player_id: Option<Uuid>,
+}
+
+/// W850: the trade market of the pilot's side (KONZEPT 3.3). Every rule is
+/// checked by the store; a refusal is a status word and changes nothing.
+pub trait TradeCore: Send + Sync + 'static {
+    /// The board of the pilot's side. Read only.
+    fn trade_board(
+        &self,
+        provider: Provider,
+        external_id: &str,
+    ) -> impl Future<Output = Result<TradeBoardView, StoreError>> + Send;
+
+    /// Offer the own VT `give` (type, serial) for a VT of `want_type`.
+    fn trade_create(
+        &self,
+        provider: Provider,
+        external_id: &str,
+        give: (i16, i64),
+        want_type: i16,
+    ) -> impl Future<Output = Result<TradeOutcome, StoreError>> + Send;
+
+    /// Withdraw an own open offer.
+    fn trade_withdraw(
+        &self,
+        provider: Provider,
+        external_id: &str,
+        handle: Uuid,
+    ) -> impl Future<Output = Result<TradeOutcome, StoreError>> + Send;
+
+    /// Accept another pilot's offer by giving the own VT of the wanted type
+    /// with `serial`.
+    fn trade_accept(
+        &self,
+        provider: Provider,
+        external_id: &str,
+        handle: Uuid,
+        serial: i64,
+    ) -> impl Future<Output = Result<TradeOutcome, StoreError>> + Send;
+}
+
+/// What the network Core API needs from its store: the core part, the
+/// pilot view of the campaign and the trade market (W850).
+pub trait CoreStore: super::profile::ProfileCore + PilotCampaignCore + TradeCore {}
+
+impl<T: super::profile::ProfileCore + PilotCampaignCore + TradeCore> CoreStore for T {}

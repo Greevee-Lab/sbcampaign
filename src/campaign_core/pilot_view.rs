@@ -25,13 +25,13 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 /// The identity behind (provider, external id), read only.
-struct Found {
-    identity_id: Uuid,
-    player_id: Uuid,
-    suspended: bool,
+pub(super) struct Found {
+    pub(super) identity_id: Uuid,
+    pub(super) player_id: Uuid,
+    pub(super) suspended: bool,
 }
 
-async fn lookup(core: &SbCampaignCore, provider: Provider, external_id: &str) -> Result<Option<Found>, StoreError> {
+pub(super) async fn lookup(core: &SbCampaignCore, provider: Provider, external_id: &str) -> Result<Option<Found>, StoreError> {
     let canonical = provider.canonical_external_id(external_id)?;
     let row: Option<(bool, Option<Uuid>, Option<Uuid>, Option<bool>)> = sqlx::query_as(
         "SELECT p.enabled, i.identity_id, i.player_id, i.suspended
@@ -77,7 +77,7 @@ fn unix(t: Option<DateTime<Utc>>) -> i64 {
 }
 
 /// Is the pilot banned from the campaign (`accounts.banned`)?
-async fn banned(c: &mut PgConnection, player: Uuid) -> Result<bool, sqlx::Error> {
+pub(super) async fn banned(c: &mut PgConnection, player: Uuid) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar("SELECT banned FROM accounts WHERE xuid = $1")
         .bind(player)
         .fetch_optional(c)

@@ -14,6 +14,10 @@ use any Protobuf/gRPC tool chain, or plain HTTPS with JSON.
 | `AdminService` | `SetIdentitySuspended` | `admin` | yes (key required) |
 | `CampaignService` | `GetPilotCampaign` | `campaign:read` | no (W838, own data of a user of the provider) |
 | `CampaignService` | `ChooseCarryover` | `campaign:write` | yes (key required, W838) |
+| `CampaignService` | `GetTradeBoard` | `campaign:read` | no (W850, the trade board of the user's side) |
+| `CampaignService` | `CreateTradeOffer` | `campaign:write` | yes (key required, W850) |
+| `CampaignService` | `WithdrawTradeOffer` | `campaign:write` | yes (key required, W850) |
+| `CampaignService` | `AcceptTradeOffer` | `campaign:write` | yes (key required, W850) |
 
 ## Bindings
 
