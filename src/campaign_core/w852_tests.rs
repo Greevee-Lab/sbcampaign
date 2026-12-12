@@ -418,7 +418,7 @@ fn gen3_only_when_needed() {
         assert_eq!(gen3(&p), 0, "{p:?}");
         assert_eq!(p.sides[1].bot_vts, [vt("Prominence M2"); 3]);
         assert!(reaches(&p));
-        // 3 x 1 680: strong Gen 2 at godlike stay at 47.7 %; with one Gen 3
+        // 3 x 1 680: strong Gen 2 at godlike stay at 48.2 %; with one Gen 3
         // 49.2 %; two Gen 3 reach it, a third would not be needed.
         let p = three(1680.0, id);
         assert_eq!(gen3(&p), 2, "{p:?}");
