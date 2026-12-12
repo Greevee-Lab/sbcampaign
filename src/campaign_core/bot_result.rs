@@ -36,15 +36,18 @@
 //!    - an annulled battle stays annulled.
 //!
 //!    A counted result: the battle is scored with the bots (so it counts
-//!    for the meta map, awards and Elo like any scored battle); each bot gets
-//!    fixed war points ([`bot_war_points`]: `[campaign] bot_win_war_points`,
-//!    default 60, otherwise `bot_loss_war_points`, default 0; never derived
-//!    from the host's own report), with the farm brake of the host's battle
-//!    number (the same factor for both sides, concept §2 "immer
-//!    symmetrisch"); the bots' VTs are the enemy VTs of the pay check (K02);
-//!    the Elo update gets the bots of each side with the strength of the
-//!    plan as fixed anchors (§12.1). A rejected result writes an audit row
-//!    and the battle is settled as without it.
+//!    for the meta map, awards and Elo like any scored battle). War points
+//!    of the bots follow the game (W849, RE W848 §3: a pilot gets ⌊60/n⌋
+//!    for a win, n = humans of his side, so a side gets at most 60 per
+//!    battle): a plan side **without humans** that wins gets once
+//!    `[campaign] bot_win_war_points` (default 60, at most 60), bots on a
+//!    side with humans get 0 ([`bot_war_points`], never derived from the
+//!    host's own report), with the farm brake of the host's battle number
+//!    (the same factor for both sides, concept §2 "immer symmetrisch"); the
+//!    bots' VTs are the enemy VTs of the pay check (K02); the Elo update
+//!    gets the bots of each side with the strength of the plan as fixed
+//!    anchors (§12.1). A rejected result writes an audit row and the battle
+//!    is settled as without it.
 //!
 //!    **Cap of bot-only battles** (no human opponent reported): per host and
 //!    turn the first [`BotRules::bot_only_per_turn`] (default 6) count fully;
@@ -52,13 +55,19 @@
 //!    false`: no war points at all, no ranking points, no awards, claims or
 //!    underdog activity), in addition to the farm brake.
 //!
+//! **Result of the time end (W849):** the game decides the time end (end
+//! code 6) by the side points: more points win, equal points are a draw
+//! (result code 2), fewer lose (RE W848 §1.1, `FUN_000F3200`). The host
+//! reports it the same way (K32, `lce_winner_of_code`); the report is
+//! checked against the humans' win flags like any other result. A draw is
+//! only what the reports say: nobody reports a win. AddUserPoint carries a
+//! win flag only, so against bots alone a draw and a loss of the humans'
+//! side look the same to the server (FORK.md, conditions for `enforce`).
+//!
 //! **Assumptions (to confirm):**
-//! - The time end (end code 6) is a draw (`winner = 0`, W824 K32): both
-//!   sides score 0.5 in the Elo, no side wins the battle, bots get the war
-//!   points of a losing pilot.
-//! - War points of a bot (decision of the coordinator 12.12.): fixed, a win
-//!   60 (live data 26.11.2026: every won match brought its side 60), a loss
-//!   or draw 0; configurable.
+//! - War points of a bot-only side (decision of the coordinator 12.12.,
+//!   W849): once `bot_win_war_points` (60) for a win, like the game gives a
+//!   side of humans at most 60; 0 otherwise.
 //! - Minimum time between plan and result 5 min (decision of the
 //!   coordinator): a mission needs a few minutes at least (approach, three
 //!   or more VTs destroyed or a base taken; the rules menu offers 10 min
@@ -90,15 +99,18 @@ pub const RESULT_WINDOW_SECS: i64 = 3 * 3600;
 /// Plans without a result are deleted after this many days (review M2; the
 /// weekly calibration report reads the last 7 days).
 pub const PLAN_KEEP_DAYS: i64 = 35;
+/// War points of a side per battle at most (W849, see
+/// [`super::battle::SIDE_WAR_POINTS_MAX`]).
+pub const SIDE_WAR_POINTS_MAX: i64 = super::battle::SIDE_WAR_POINTS_MAX;
+
 /// How bot results count (`[campaign]` keys, decision of the coordinator
 /// 12.12.2026; safe defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BotRules {
-    /// `bot_win_war_points`: war points of a winning bot (default 60, live
-    /// data 26.11.2026: every won match brought its side 60).
+    /// `bot_win_war_points`: war points of a winning plan side without humans,
+    /// once per battle (default and at most [`SIDE_WAR_POINTS_MAX`], W849;
+    /// live data 26.11.2026: every won match brought its side 60).
     pub win_war_points: i64,
-    /// `bot_loss_war_points`: war points of a losing bot or a bot in a draw (default 0).
-    pub loss_war_points: i64,
     /// `bot_min_battle_secs`: shortest plausible time from plan to result (default 300).
     pub min_battle_secs: i64,
     /// `bot_only_battles_per_turn`: bot-only battles of a host per turn that count fully (default 6).
@@ -107,7 +119,7 @@ pub struct BotRules {
 
 impl Default for BotRules {
     fn default() -> Self {
-        Self { win_war_points: 60, loss_war_points: 0, min_battle_secs: 300, bot_only_per_turn: 6 }
+        Self { win_war_points: SIDE_WAR_POINTS_MAX, min_battle_secs: 300, bot_only_per_turn: 6 }
     }
 }
 
@@ -124,8 +136,11 @@ impl BotRules {
             }
             Ok(())
         };
-        int("bot_win_war_points", 10_000, &mut r.win_war_points)?;
-        int("bot_loss_war_points", 10_000, &mut r.loss_war_points)?;
+        int("bot_win_war_points", SIDE_WAR_POINTS_MAX, &mut r.win_war_points)?;
+        // W849: removed; the game gives a side that does not win 0 war points.
+        let mut loss = 0;
+        int("bot_loss_war_points", 0, &mut loss)
+            .map_err(|_| "campaign.bot_loss_war_points was removed (W849): a side that does not win gets 0 war points".to_owned())?;
         int("bot_min_battle_secs", RESULT_WINDOW_SECS - 60, &mut r.min_battle_secs)?;
         int("bot_only_battles_per_turn", 1000, &mut r.bot_only_per_turn)?;
         Ok(r)
@@ -470,13 +485,25 @@ pub fn settle_decision(bots: &PendingBots, reports: &[Report], humans: &[HumanFa
     }
 }
 
-/// War points of each bot before the farm brake (pure): fixed values of the
-/// rules, a win or not; never derived from the host's own report (W835
-/// review: a host would set them with his AddMissionPoint).
+/// War points of each bot before the farm brake (pure), like the game counts
+/// a side (W849, RE W848 §3): a plan side **without humans** that wins gets
+/// `win_war_points` once (on its first bot); bots on a side with humans and
+/// every bot of a side that does not win get 0, so a side never gets more
+/// than [`SIDE_WAR_POINTS_MAX`] per battle. Never derived from the host's own
+/// report (W835 review: a host would set them with his AddMissionPoint).
 pub fn bot_war_points(bots: &PendingBots, rules: &BotRules) -> Vec<i64> {
+    let mut given = [false; 2];
     bots.bots
         .iter()
-        .map(|b| if bots.winner_side() == Some(bots.sides[b.side]) { rules.win_war_points } else { rules.loss_war_points })
+        .map(|b| {
+            let wins = bots.winner_side() == Some(bots.sides[b.side]);
+            if wins && bots.humans[b.side] == 0 && !given[b.side] {
+                given[b.side] = true;
+                rules.win_war_points
+            } else {
+                0
+            }
+        })
         .collect()
 }
 

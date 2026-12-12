@@ -100,7 +100,8 @@ impl Default for Limits {
 pub struct Plausibility {
     /// Each of the ten AddUserPoint stats, per report.
     pub max_user_stat: u32,
-    /// AddMissionPoint points, per report.
+    /// AddMissionPoint points, per report (W849: 60, the game sends ⌊60/n⌋
+    /// for a win, RE W848 §3).
     pub max_mission_points: u32,
     /// Highest map number within a turn.
     pub max_map: u8,
@@ -116,7 +117,7 @@ pub struct Plausibility {
 
 impl Default for Plausibility {
     fn default() -> Self {
-        Plausibility { max_user_stat: 100_000, max_mission_points: 10_000, max_map: 3, turn_grace: 1, max_vt_list: 64, jar_mission_points: false }
+        Plausibility { max_user_stat: 100_000, max_mission_points: 60, max_map: 3, turn_grace: 1, max_vt_list: 64, jar_mission_points: false }
     }
 }
 

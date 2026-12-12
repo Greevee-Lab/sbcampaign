@@ -156,35 +156,57 @@ pub fn config() -> &'static ServerChecks {
 
 // ---- Mission pay (pure) ------------------------------------------------------
 
+/// Largest supply point bonus of an item in percent (item table `0x2860A8`,
+/// type 6, index 15/16/17 = 110/130/150 %, RE W848 §2 item 7).
+pub const ITEM_SP_PCT_MAX: i64 = 150;
+
 /// Highest mission pay the game can have credited for one battle, or None
-/// when it cannot be bounded (VT values missing, own or enemy VT unknown
-/// although the pilot reported kills).
+/// when it cannot be bounded: no opponent known (an unpaired battle, bots
+/// without a counted result), an opponent's VTs unknown, the own VT
+/// unknown, a VT value missing.
 ///
-/// Game formula (KONZEPT_KAMPAGNE_VERLAUF §4.6a, RE `0xF3AC0`/`0xFED73`):
+/// Game formula (RE W848 §2, `FUN_000F3AC0`, `FUN_000FED60`), per pilot:
 /// 5 000 base + 3 000 for a win (1 000 otherwise) + base captures × 500
-/// (win) or × 100 + per kill ⌊V_enemy² × k / V_own⌋ × g with k = 50 (win)
-/// or 10 and g = 1 + generation gap when the enemy is of a higher
-/// generation. Every kill is counted with the most valuable enemy VT of the
-/// battle. The damage share and the item bonuses of the game are not
-/// resolved yet (open RE questions); `pay_margin_*` covers them.
+/// (win) or × 100 + per kill ⌊V_enemy² × k / V_own⌋ × g + the **damage
+/// share** Σ_j ⌊V_j² × k / V_own × D_j / LP_j⌋ × g_j, then the **item
+/// bonus** ⌊T × p / 100⌋ (p ≤ [`ITEM_SP_PCT_MAX`]), at least 5 000; k = 50
+/// (win) or 10, g = 1 + generation gap when the enemy is of a higher
+/// generation. Bound (W849, W848 §4.2): every kill counts with the most
+/// valuable enemy VT B of the battle; the damage share is at most
+/// ⌈V_j² × k / V_own⌉ × g_j per life of opponent j (damage per life is at
+/// most its life points), plus one more per opponent for the 500 of the
+/// special weapon case: B' × (lives of the opponents + opponents); the item
+/// bonus with the largest item. The deduction for damage to own objects
+/// only lowers the pay.
 pub fn mission_pay_max(c: &ServerChecks, p: &SettledPilot) -> Option<i64> {
     let st = |i: usize| p.points.get(i).copied().unwrap_or(0).max(0);
     let won = p.won.unwrap_or(false);
     let kills = st(2);
     let base_caps = st(7);
-    let mut pay = 5_000 + if won { 3_000 } else { 1_000 } + base_caps * if won { 500 } else { 100 };
-    if kills > 0 {
-        let (own_v, own_g) = *c.vt.get(&p.own_vt?)?;
-        let k = if won { 50 } else { 10 };
-        let mut best = None;
-        for t in &p.enemy_vts {
+    let mut t = 5_000 + if won { 3_000 } else { 1_000 } + base_caps * if won { 500 } else { 100 };
+    if p.enemies.is_empty() {
+        return None;
+    }
+    let (own_v, own_g) = *c.vt.get(&p.own_vt?)?;
+    if own_v <= 0 {
+        return None;
+    }
+    let k = if won { 50 } else { 10 };
+    let (mut per_kill, mut per_life, mut lives) = (0i64, 0i64, 0i64);
+    for e in &p.enemies {
+        if e.vts.is_empty() {
+            return None;
+        }
+        for t in &e.vts {
             let (v, g) = *c.vt.get(t)?;
             let gap = if g > own_g { 1 + g - own_g } else { 1 };
-            let per = v * v * k / own_v * gap;
-            best = best.max(Some(per));
+            per_kill = per_kill.max(v * v * k / own_v * gap);
+            per_life = per_life.max((v * v * k + own_v - 1) / own_v * gap);
         }
-        pay += kills * best?;
+        lives += e.lives.max(1);
     }
+    t += kills * per_kill + per_life * (lives + p.enemies.len() as i64);
+    let pay = (t * ITEM_SP_PCT_MAX / 100).max(FLOOR_SP);
     Some(pay + pay * c.pay_margin_pct / 100 + c.pay_margin_abs)
 }
 
@@ -421,6 +443,42 @@ async fn credit(conn: &mut PgConnection, player: Uuid, amount: i64) -> Result<()
         store(conn, player, &a).await?;
     }
     Ok(())
+}
+
+/// TradeUserInfo (W849, RE W848 §4.3 item 3): the game hands supply points
+/// from one pilot to the other (`FUN_00109610`/`FUN_00109680`, kind 5); both
+/// records arrive together. Only a conserved transfer moves on the account:
+/// what one side gained and the other lost, at most the giver's bound; the
+/// receiver's bound rises by it, the giver's falls by it. `sides`: (player,
+/// supply points of the stored record before, of the traded record). Runs in
+/// the caller's transaction. Returns the amount moved (0 = nothing).
+pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uuid, Option<i64>, Option<i64>); 2]) -> Result<i64, sqlx::Error> {
+    if c.mode == Mode::Off {
+        return Ok(0);
+    }
+    let delta = |i: usize| match sides[i] {
+        (_, Some(before), Some(after)) => Some(after - before),
+        _ => None,
+    };
+    let (Some(d0), Some(d1)) = (delta(0), delta(1)) else { return Ok(0) };
+    let (giver, receiver, amount) = match (d0, d1) {
+        (g, r) if g < 0 && r > 0 => (0, 1, (-g).min(r)),
+        (r, g) if g < 0 && r > 0 => (1, 0, (-g).min(r)),
+        _ => return Ok(0),
+    };
+    let (Some(mut ag), Some(mut ar)) = (account(conn, sides[giver].0).await?, account(conn, sides[receiver].0).await?) else {
+        return Ok(0);
+    };
+    let amount = amount.min(ag.bound.max(0));
+    if amount == 0 {
+        return Ok(0);
+    }
+    ag.bound -= amount;
+    ar.bound = (ar.bound + amount).min(SP_CAP);
+    store(conn, sides[giver].0, &ag).await?;
+    store(conn, sides[receiver].0, &ar).await?;
+    audit(conn, c, "sp_trade", sides[receiver].0, format!("received {amount}")).await?;
+    Ok(amount)
 }
 
 /// AwardClaim: credit the award's supply points before the stored record is

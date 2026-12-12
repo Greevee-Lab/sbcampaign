@@ -76,6 +76,8 @@ mod hangar_tests;
 mod w832_tests;
 #[cfg(test)]
 mod bot_result_tests;
+#[cfg(test)]
+mod w849_points_tests;
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;

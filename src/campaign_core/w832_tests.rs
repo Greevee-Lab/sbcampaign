@@ -303,12 +303,12 @@ async fn db_farm_brake_on_battles_6_7_12_13() {
     let t0 = utc(2027, 2, 1, 10, 0);
     let mut first = Vec::new();
     for i in 0..13 {
-        let ids = fight(c, (round, 1, 1), ("hsd", &[h]), ("prf", &[p]), "hsd", 100, 1, t0 + Duration::minutes(10 * i)).await;
+        let ids = fight(c, (round, 1, 1), ("hsd", &[h]), ("prf", &[p]), "hsd", 60, 1, t0 + Duration::minutes(10 * i)).await;
         first.push(ids[0]);
     }
     assert_eq!(settle(c, &cfg, round, t0 + Duration::minutes(130)).await, 13);
     // Before 13 battles of sector 2 the pilot's sector 1 count is not reset.
-    fight(c, (round, 1, 2), ("hsd", &[h]), ("prf", &[p]), "hsd", 100, 1, t0 + Duration::minutes(200)).await;
+    fight(c, (round, 1, 2), ("hsd", &[h]), ("prf", &[p]), "hsd", 60, 1, t0 + Duration::minutes(200)).await;
     // Unpaired: only HSD reports.
     report(c, (round, 1, 3), h, "hsd", "user_points", stats(true, 1, 1, 1), t0 + Duration::minutes(300)).await;
     assert_eq!(settle(c, &cfg, round, t0 + Duration::minutes(300)).await, 2);
@@ -329,8 +329,8 @@ async fn db_farm_brake_on_battles_6_7_12_13() {
     // Leaderboard of H: kills 6 + 6 x 0 (half of 1) + 0, kill points
     // 6 x 100 + 6 x 50 + 25 + sector 2: 100; wins and missions unbraked.
     assert_eq!(leaderboard(c, h, round).await, vec![6 + 1, 600 + 300 + 25 + 100, 14, 14, 6 + 1, 6 + 1]);
-    // War tide: the same brake on the war points.
-    assert_eq!(war_tide(c, round).await, (600 + 300 + 25 + 100, 0, 0));
+    // War tide: the same brake on the war points (60 a win, W849).
+    assert_eq!(war_tide(c, round).await, (6 * 60 + 6 * 30 + 15 + 60, 0, 0));
     // The unpaired report never reached the leaderboard.
     let open: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway_result WHERE player_id = $1 AND round = $2 AND \"map\" = 3 AND applied_at IS NULL")
         .bind(h)
