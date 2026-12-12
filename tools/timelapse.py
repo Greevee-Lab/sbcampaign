@@ -967,16 +967,7 @@ class Run:
         offer = self.shop_list(p)
         mine = [t for t in offer if self.shop[t]["faction"] == p.cur and offer[t][0] > 0]
         gen1 = sorted([t for t in mine if self.shop[t]["class"] == "gen1"], key=lambda t: self.shop[t]["capcom"])
-        # A voucher of the side: buy a VT of its tier (the launcher shows it, the shop lists the model).
-        body = self.pilot_campaign(p) if turn >= 5 else None
-        if body:
-            for v in body.get("vouchers", []):
-                if v.get("side") != p.cur:
-                    continue
-                tier_types = [t for t in mine if self.shop[t]["tier"] == v.get("tier")]
-                if tier_types:
-                    t = self.rng.choice(tier_types)
-                    self.buy(p, [t], source="voucher")
+        body = self.use_vouchers(p, offer) if turn >= 5 else None
         if not p.vts() and gen1:
             self.buy(p, [gen1[0]])
         elif gen1 and len(p.vts()) < 4 and self.rng.random() < 0.4 and p.sp > 15000:
@@ -988,6 +979,29 @@ class Run:
                 self.buy(p, [self.rng.choice(weak)])
         if p.profile == "cheater":
             self.cheater_purchases(p, rnd, turn, offer, body)
+
+    def use_vouchers(self, p, offer=None):
+        """A voucher of the side: buy a VT of its tier (the launcher shows it, the shop lists the model)."""
+        body = self.pilot_campaign(p)
+        if not body:
+            return None
+        for v in body.get("vouchers", []):
+            if v.get("side") != p.cur:
+                continue
+            offer = offer if offer is not None else self.shop_list(p)
+            tier_types = [t for t in offer if self.shop[t]["faction"] == p.cur and offer[t][0] > 0
+                          and self.shop[t]["tier"] == v.get("tier")]
+            if tier_types:
+                self.buy(p, [self.rng.choice(tier_types)], source="voucher")
+        return body
+
+    def voucher_sweep(self, pilots, turn):
+        """Vouchers come with convoys during the turn: holders buy at once (the launcher tells them)."""
+        if turn < 5:
+            return
+        for p in pilots:
+            if p.registered and p.profile != "cheater":
+                self.use_vouchers(p)
 
     def cheater_purchases(self, p, rnd, turn, offer, body):
         held = {v.get("tier") for v in (body or {}).get("vouchers", []) if v.get("side") == p.cur}
@@ -1315,6 +1329,7 @@ class Run:
             human_slot(0)
             self.sleep_until(off(290))
             human_slot(1)
+            self.voucher_sweep(active, turn)
             self.sleep_until(off(420))
             in_lobby.clear()
             for b in bot_battles:
@@ -1328,8 +1343,10 @@ class Run:
                     self.map_outside_turn(cheater, farmer, rnd, turn)
                 self.cheater_capture(cheater, [p for p in self.pilots if p.cur != cheater.cur and p.registered])
                 self.forged_bot_results(cheater, rnd, turn)
-            self.sleep_until(off(550))
+            # 570: 150 s after the bot slot (a battle groups 120 s), settled before the change at 730.
+            self.sleep_until(off(570))
             human_slot(2)
+            self.voucher_sweep(active, turn)
 
     def plan_bot_battles(self, rnd, turn, fighters, in_war, cheater):
         out = []
