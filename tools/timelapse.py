@@ -1870,8 +1870,9 @@ class Run:
                    "%d protocol, %d Core API" % (ev["proto_errors"], ev["api_errors"]))
         errs = self.server_log_errors()
         self.check("server log without errors", not errs, "; ".join(errs[:4]))
-        self.check("farmer ran his bot farm", ev["farmer_bot_battles"] >= 7 * self.a.rounds or self.a.farm_battles < 7,
-                   "%d bot-only battles" % ev["farmer_bot_battles"])
+        farm_turns = self.a.rounds - (1 if self.a.start_turn > 4 else 0)
+        self.check("farmer ran his bot farm", ev["farmer_bot_battles"] >= 7 * farm_turns or self.a.farm_battles < 7,
+                   "%d bot-only battles in %d farm turns" % (ev["farmer_bot_battles"], farm_turns))
 
     def server_log_errors(self):
         try:
