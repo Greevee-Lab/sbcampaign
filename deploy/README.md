@@ -683,7 +683,8 @@ of `meta_karte_sim.py` (placement, change, owners, war end), purchase limits,
 weak Gen 2 per garage, round prizes, vouchers (validity, tier, side, one
 used voucher per bought tier VT), circulation (no tier VT without voucher,
 award, capture or carry-over; top-ups within the limit), claims (+1 x
-underdog at most, active pilots only), turn awards (scored battles only),
+underdog at most, only pilots with a counted battle: scored or a bot battle
+up to the cap, W852/W865), turn awards (scored battles only),
 bot-only cap per host, export schema 1 and 2 (valid JSON, < 256 KiB, no key
 material, player ids or private fields, war owners = `meta.region`, round
 archive). At the end: the cheater's results without effect, honest bot
