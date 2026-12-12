@@ -210,6 +210,25 @@ pub fn mission_pay_max(c: &ServerChecks, p: &SettledPilot) -> Option<i64> {
     Some(pay + pay * c.pay_margin_pct / 100 + c.pay_margin_abs)
 }
 
+/// W862: bound of the mission pay when [`mission_pay_max`] cannot bound it
+/// (no opponent known, an opponent's VTs unknown, the own VT unknown, a VT
+/// value missing). Only the posts that need no opponent: base pay 5 000 +
+/// 3 000 for a win (1 000 otherwise), with the largest item (150 %), at
+/// least 5 000, plus the configured margins: 12 000 for a reported win,
+/// 9 000 otherwise (RE W848 §2 items 1, 2, 7, 10). Kills, damage share and
+/// base captures are left out: their size is the pilot's own report (up to
+/// `max_user_stat`) and the opponent values, which the server does not know
+/// here, so any bound with them would be set by the pilot (the reason for
+/// the former `SP_CAP`). An honest pilot loses at most that part of one
+/// unpaired battle; in `enforce` his next save above the bound is
+/// corrected (audit `sp_over_bound`), `pay_margin_abs` can widen it.
+pub fn mission_pay_unknown_max(c: &ServerChecks, p: &SettledPilot) -> i64 {
+    let won = p.won.unwrap_or(false);
+    let t = 5_000 + if won { 3_000 } else { 1_000 };
+    let pay = (t * ITEM_SP_PCT_MAX / 100).max(FLOOR_SP);
+    pay + pay * c.pay_margin_pct / 100 + c.pay_margin_abs
+}
+
 /// Supply points in a pilot record.
 pub fn sp_of(pilot: &[u8]) -> Option<i64> {
     let b = pilot.get(SP_OFFSET..SP_OFFSET + 4)?;
@@ -297,10 +316,24 @@ struct Account {
     pending_reported: Option<i64>,
     pending_spent: i64,
     bonus_round: Option<i16>,
+    /// W862: the strongest earlier unchecked save of the same pending period
+    /// (a later save replaced it as `pending_reported`), with the purchases
+    /// since it; compared with the bound together with the newest one.
+    pending_peak: Option<i64>,
+    pending_peak_spent: i64,
+}
+
+impl Account {
+    fn new(bound: i64) -> Self {
+        Account { bound, pending_reported: None, pending_spent: 0, bonus_round: None, pending_peak: None, pending_peak_spent: 0 }
+    }
 }
 
 async fn account(conn: &mut PgConnection, player: Uuid) -> Result<Option<Account>, sqlx::Error> {
-    sqlx::query_as("SELECT bound, pending_reported, pending_spent, bonus_round FROM sp_account WHERE player_id = $1 FOR UPDATE")
+    sqlx::query_as(
+        "SELECT bound, pending_reported, pending_spent, bonus_round, pending_peak, pending_peak_spent
+         FROM sp_account WHERE player_id = $1 FOR UPDATE",
+    )
         .bind(player)
         .fetch_optional(&mut *conn)
         .await
@@ -308,16 +341,19 @@ async fn account(conn: &mut PgConnection, player: Uuid) -> Result<Option<Account
 
 async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO sp_account (player_id, bound, pending_reported, pending_spent, bonus_round)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO sp_account (player_id, bound, pending_reported, pending_spent, bonus_round, pending_peak, pending_peak_spent)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (player_id) DO UPDATE SET bound = excluded.bound, pending_reported = excluded.pending_reported,
-             pending_spent = excluded.pending_spent, bonus_round = excluded.bonus_round, updated_at = now()",
+             pending_spent = excluded.pending_spent, bonus_round = excluded.bonus_round,
+             pending_peak = excluded.pending_peak, pending_peak_spent = excluded.pending_peak_spent, updated_at = now()",
     )
     .bind(player)
     .bind(a.bound.clamp(0, SP_CAP))
     .bind(a.pending_reported)
     .bind(a.pending_spent)
     .bind(a.bonus_round)
+    .bind(a.pending_peak)
+    .bind(a.pending_peak_spent)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -365,11 +401,25 @@ pub enum SaveCheck {
 }
 
 /// Compare a stored value with the account; `spent` = purchases since the
-/// value was saved (already taken off the bound).
+/// value was saved (already taken off the bound). W862: the earlier saves
+/// that still wait ([`Account::pending_peak`], and `pending_reported` when
+/// `reported` is a newer save) are compared first; one above the bound is
+/// audited like the newest (the stored record is the newest one, so only
+/// that is corrected).
 async fn compare(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, a: &mut Account, reported: i64, spent: i64) -> Result<SaveCheck, sqlx::Error> {
+    let newer = a.pending_reported != Some(reported) || a.pending_spent != spent;
+    let earlier = [a.pending_peak.map(|r| (r, a.pending_peak_spent)), a.pending_reported.filter(|_| newer).map(|r| (r, a.pending_spent))];
+    for (r, s) in earlier.into_iter().flatten() {
+        let allowed = (a.bound + s).max(FLOOR_SP);
+        if r > allowed {
+            audit(conn, c, "sp_over_bound", player, format!("reported {r} allowed {allowed} earlier_save")).await?;
+        }
+    }
     let allowed = (a.bound + spent).max(FLOOR_SP);
     a.pending_reported = None;
     a.pending_spent = 0;
+    a.pending_peak = None;
+    a.pending_peak_spent = 0;
     if reported <= allowed {
         a.bound = reported - spent;
         return Ok(SaveCheck::Ok);
@@ -385,6 +435,24 @@ async fn compare(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, a: &mu
     Ok(SaveCheck::OverBound { reported, allowed })
 }
 
+/// W862: a new save while an earlier one still waits. The earlier ones are
+/// not dropped: of the replaced `pending_reported` and the kept peak, the
+/// one with the higher value after its purchases (`reported - spent`)
+/// stays as the peak, unless the new save is at least as high (then a
+/// check of the new save covers it: same bound, purchases after it are on
+/// both). So a save with absurd supply points followed by a normal one
+/// before the settlement is still compared (and audited) at the settlement.
+fn keep_peak(a: &mut Account, reported: i64) {
+    let best = [a.pending_peak.map(|r| (r, a.pending_peak_spent)), a.pending_reported.map(|r| (r, a.pending_spent))]
+        .into_iter()
+        .flatten()
+        .max_by_key(|&(r, s)| r - s);
+    (a.pending_peak, a.pending_peak_spent) = match best {
+        Some((r, s)) if r - s > reported => (Some(r), s),
+        _ => (None, 0),
+    };
+}
+
 /// A pilot record was stored (SetUserInfo, AwardClaim): check its supply
 /// points against the account. Run after the record is stored.
 pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[u8], now: DateTime<Utc>) -> Result<SaveCheck, sqlx::Error> {
@@ -395,13 +463,14 @@ pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[
     let mut tx = pool.begin().await?;
     let r = match account(&mut tx, player).await? {
         None => {
-            let a = Account { bound: reported, pending_reported: None, pending_spent: 0, bonus_round: None };
+            let a = Account::new(reported);
             store(&mut tx, player, &a).await?;
             audit(&mut tx, c, "sp_baseline", player, format!("reported {reported}")).await?;
             SaveCheck::Baseline
         }
         Some(mut a) => {
             let r = if battle_pending(&mut tx, player, now).await? {
+                keep_peak(&mut a, reported);
                 a.pending_reported = Some(reported);
                 a.pending_spent = 0;
                 SaveCheck::Pending
@@ -431,7 +500,7 @@ pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, mut 
         }
     }
     let bound = if c.mode == Mode::Enforce { START_SP } else { reported };
-    store(&mut tx, player, &Account { bound, pending_reported: None, pending_spent: 0, bonus_round: None }).await?;
+    store(&mut tx, player, &Account::new(bound)).await?;
     tx.commit().await?;
     Ok(pilot)
 }
@@ -536,9 +605,13 @@ pub async fn credit_battle(conn: &mut PgConnection, c: &ServerChecks, battle_id:
         match mission_pay_max(c, p) {
             Some(pay) => a.bound = (a.bound.max(FLOOR_SP) + pay).min(SP_CAP),
             None => {
-                // Cannot be bounded: accept the next value as it comes.
-                audit(conn, c, "sp_pay_unknown", p.player_id, format!("battle {battle_id}")).await?;
-                a.bound = SP_CAP;
+                // W862: never unbounded (was SP_CAP: a pilot could cause it
+                // himself, e.g. kills without a sortie or a report nobody
+                // pairs, and then store any value). Only the part of the pay
+                // that needs no opponent; marked for the calibration.
+                let pay = mission_pay_unknown_max(c, p);
+                audit(conn, c, "sp_pay_unknown", p.player_id, format!("battle {battle_id} credited {pay}")).await?;
+                a.bound = (a.bound.max(FLOOR_SP) + pay).min(SP_CAP);
             }
         }
         // The battle itself is settled in this transaction already.
@@ -690,6 +763,9 @@ pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player:
         a.bound = a.bound.max(FLOOR_SP) - price;
         if a.pending_reported.is_some() {
             a.pending_spent += price;
+        }
+        if a.pending_peak.is_some() {
+            a.pending_peak_spent += price;
         }
         store(&mut tx, player, &a).await?;
     }

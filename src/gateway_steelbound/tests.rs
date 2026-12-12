@@ -57,6 +57,38 @@ fn config_off_or_invalid() {
     assert!(GatewayConfig::from_root(&root("[gateway_steelbound.limits]\nsource_connect_rate = -1\n")).is_err());
 }
 
+/// W862: a result must name one of the turn's three maps, `[public]
+/// map_base ..= map_base + 2`. Map 0 (base 1) or map 3 (base 0) would land
+/// in the last sector of the turn before (`map + (turn - 1) x 3`).
+#[test]
+fn w862_only_the_maps_of_the_turn() {
+    let user = |map: u8| RxCommand::AddUserPoint { round: 1, turn: 4, map, points: [1; 10] };
+    let mission = |map: u8| RxCommand::AddMissionPoint { round: 1, turn: 4, map, points: 60, faction: Faction::Hsd };
+    let base1 = Plausibility::default();
+    let base0 = Plausibility { map_base: 0, ..Default::default() };
+    for (p, ok, bad) in [(&base1, [1u8, 2, 3], [0u8, 4]), (&base0, [0, 1, 2], [3, 255])] {
+        for m in ok {
+            assert!(p.map_ok(m));
+            assert_eq!(limits::check(p, &user(m), Some((1, 4)), Faction::Hsd), Ok(()));
+            assert_eq!(limits::check(p, &mission(m), Some((1, 4)), Faction::Hsd), Ok(()));
+        }
+        for m in bad {
+            assert!(!p.map_ok(m));
+            assert_eq!(limits::check(p, &user(m), Some((1, 4)), Faction::Hsd), Err("bad_map"), "map {m}");
+            assert_eq!(limits::check(p, &mission(m), Some((1, 4)), Faction::Hsd), Err("bad_map"), "map {m}");
+        }
+    }
+    // The base comes from [public] map_base; the former limits.max_map only
+    // when it names the same last map.
+    assert_eq!(GatewayConfig::from_root(&root("")).unwrap().unwrap().limits.plausibility.map_base, 1);
+    let c = GatewayConfig::from_root(&root("[gateway_steelbound.limits]\nmax_map = 2\n[public]\nmap_base = 0\n")).unwrap().unwrap();
+    assert_eq!(c.limits.plausibility.map_base, 0);
+    assert!(GatewayConfig::from_root(&root("[gateway_steelbound.limits]\nmax_map = 3\n")).unwrap().is_some());
+    assert!(GatewayConfig::from_root(&root("[gateway_steelbound.limits]\nmax_map = 3\n[public]\nmap_base = 0\n")).is_err());
+    assert!(GatewayConfig::from_root(&root("[gateway_steelbound.limits]\nmax_map = 4\n")).is_err());
+    assert!(GatewayConfig::from_root(&root("[public]\nmap_base = 2\n")).is_err());
+}
+
 #[test]
 fn upstream_listener_must_stay_on_loopback() {
     let public: toml::Table = "[network]\nbind_port = 1\nbind_ip = \"0.0.0.0\"\n[gateway_steelbound]\nbind = \"0.0.0.0:47100\"\ncert = \"c\"\nkey = \"k\"\n"

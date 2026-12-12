@@ -40,3 +40,4 @@ once        fork/w832_awards.sql
 once        fork/w822_meta_map.sql
 once        fork/k17_bot_result.sql
 once        fork/w850_trade_market.sql
+once        fork/w862_sp_pending_peak.sql

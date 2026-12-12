@@ -103,8 +103,11 @@ pub struct Plausibility {
     /// AddMissionPoint points, per report (W849: 60, the game sends ⌊60/n⌋
     /// for a win, RE W848 §3).
     pub max_mission_points: u32,
-    /// Highest map number within a turn.
-    pub max_map: u8,
+    /// Number of the first map of a turn (`[public] map_base`, 0 or 1). A
+    /// result must name one of the turn's [`MAPS_PER_TURN`] maps, `map_base
+    /// ..= map_base + 2` (W862: map 0 with base 1, or map 3 with base 0, would
+    /// land in another turn's sector, `map + (turn - 1) x 3`).
+    pub map_base: u8,
     /// Reports may name the current turn or up to this many turns before it
     /// (a mission that ends right after the turn changed), same round only.
     pub turn_grace: u16,
@@ -115,9 +118,19 @@ pub struct Plausibility {
     pub jar_mission_points: bool,
 }
 
+/// Maps of one turn (sectors per turn, `public::SECTORS_PER_TURN`).
+pub const MAPS_PER_TURN: u8 = 3;
+
+impl Plausibility {
+    /// The map is one of the turn's maps (`map_base ..= map_base + 2`).
+    pub fn map_ok(&self, map: u8) -> bool {
+        map >= self.map_base && map - self.map_base < MAPS_PER_TURN
+    }
+}
+
 impl Default for Plausibility {
     fn default() -> Self {
-        Plausibility { max_user_stat: 100_000, max_mission_points: 60, max_map: 3, turn_grace: 1, max_vt_list: 64, jar_mission_points: false }
+        Plausibility { max_user_stat: 100_000, max_mission_points: 60, map_base: 1, turn_grace: 1, max_vt_list: 64, jar_mission_points: false }
     }
 }
 
@@ -182,9 +195,6 @@ impl Limits {
         }
         if let Some(v) = int("max_mission_points")? {
             p.max_mission_points = v.min(i32::MAX as u64) as u32;
-        }
-        if let Some(v) = int("max_map")? {
-            p.max_map = v.min(255) as u8;
         }
         if let Some(v) = t.get("turn_grace") {
             p.turn_grace = v
@@ -360,7 +370,7 @@ pub fn check(p: &Plausibility, rx: &RxCommand, period: Option<(u16, u16)>, facti
             if !in_period(*round, *turn) {
                 return Err("wrong_period");
             }
-            if *map > p.max_map {
+            if !p.map_ok(*map) {
                 return Err("bad_map");
             }
             if points.iter().any(|&s| s > p.max_user_stat) {
@@ -376,7 +386,7 @@ pub fn check(p: &Plausibility, rx: &RxCommand, period: Option<(u16, u16)>, facti
             if !in_period(*round, *turn) {
                 return Err("wrong_period");
             }
-            if *map > p.max_map {
+            if !p.map_ok(*map) {
                 return Err("bad_map");
             }
             if *points > p.max_mission_points {

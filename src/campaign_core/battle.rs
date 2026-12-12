@@ -503,6 +503,50 @@ async fn audit(conn: &mut PgConnection, action: &str, player: Option<Uuid>, iden
     Ok(())
 }
 
+/// W862: the map is one of a turn's maps, `map_base ..= map_base + 2`
+/// (`[public] map_base`). The war tide stores `map + (turn - 1) x 3`; any
+/// other map would land in a sector of another turn.
+pub fn map_of_turn(map: i16, map_base: i16) -> bool {
+    (map_base..map_base + super::public::SECTORS_PER_TURN).contains(&map)
+}
+
+/// Advisory lock key of the war tide of (round, turn): the war step of the
+/// turn change holds it exclusively while it decides the turn
+/// ([`lock_turn_for_war`]), a settlement shares it while it books
+/// ([`war_tide_closed`]). So a battle is booked either before the decision
+/// (and counts in it) or not at all.
+fn turn_lock_key(round: i16, turn: i16) -> i32 {
+    i32::from(round) * 100 + i32::from(turn)
+}
+
+/// W862: the war step of the turn change takes this before it reads the war
+/// tide of (round, turn); runs in the step's transaction.
+pub async fn lock_turn_for_war(conn: &mut PgConnection, round: i16, turn: i16) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(862, $1)").bind(turn_lock_key(round, turn)).execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// W862: why the war tide of (round, turn, map) takes no more war points, or
+/// None. `bad_map`: not one of the turn's maps (defense in depth behind the
+/// gateway); `turn_decided`: the war step of the turn change decided the
+/// turn already (journal `takt_step` of this season; a campaign reset
+/// empties it), so a battle booked now would turn a sector after its
+/// decision. Holds the shared turn lock until the caller's transaction ends.
+pub async fn war_tide_closed(conn: &mut PgConnection, round: i16, turn: i16, map: i16) -> Result<Option<&'static str>, sqlx::Error> {
+    let base = super::meta_store::map_base();
+    if !map_of_turn(map, base) || super::public::sector_of(turn, map, base).is_none() {
+        return Ok(Some("bad_map"));
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(862, $1)").bind(turn_lock_key(round, turn)).execute(&mut *conn).await?;
+    let decided: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM takt_step WHERE round = $1 AND turn = $2 AND step = $3)")
+        .bind(round)
+        .bind(turn)
+        .bind(super::takt::Step::War.name())
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(decided.then_some("turn_decided"))
+}
+
 /// Add war points to the war tide (same map numbering as the upstream
 /// AddMissionPoint handler).
 async fn add_war_points(conn: &mut PgConnection, round: i16, turn: i16, map: i16, side: &str, points: i64) -> Result<(), sqlx::Error> {
@@ -559,7 +603,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     // (campaign rules only); a rejected one is audited and left out.
     let pending = if c.rules.enabled {
         let hosts: Vec<Uuid> = users.iter().map(|u| u.player_id).collect();
-        super::bot_result::pending_for(&mut tx, round, turn, map, opened_at, &hosts).await?
+        super::bot_result::pending_for(&mut tx, round, turn, map, opened_at, &hosts, battle_id, now).await?
     } else {
         None
     };
@@ -672,6 +716,18 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         e.1 += p;
         p
     };
+    // W862: a battle of a turn the war step decided already (or on a map that
+    // is not the turn's) never reaches the war tide; checked once per battle
+    // under the shared turn lock, held until this transaction ends.
+    let closed = if d.outcome == Outcome::Scored && ranked {
+        let closed = war_tide_closed(&mut tx, round, turn, map).await?;
+        if let Some(why) = closed {
+            audit(&mut tx, "war_tide_closed", None, None, format!("battle {battle_id} round {round} turn {turn} map {map} {why}")).await?;
+        }
+        closed
+    } else {
+        None
+    };
     for m in &missions {
         if m.applied {
             continue; // applied when it arrived ([server_checks] paired_results off)
@@ -709,6 +765,10 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
             continue;
         }
         match (agrees, side) {
+            (true, Some(_)) if closed.is_some() => {
+                let why = closed.unwrap_or_default();
+                audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} {why}")).await?
+            }
             (true, Some(side)) => {
                 let capped = side_budget(side, points);
                 if capped < points {
@@ -746,7 +806,8 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     // report), with the farm brake of the host's battle number (the same
     // factor for both sides); none above the cap.
     if let Some(b) = &bots {
-        let raw: Vec<i64> = if ranked { super::bot_result::bot_war_points(b, &c.bots) } else { vec![0; b.bots.len()] };
+        let raw: Vec<i64> =
+            if ranked && closed.is_none() { super::bot_result::bot_war_points(b, &c.bots) } else { vec![0; b.bots.len()] };
         let n = match farm_n.iter().find(|(p, _)| *p == b.host) {
             Some(&(_, n)) => Some(n),
             None => match users.iter().find(|u| u.player_id == b.host) {

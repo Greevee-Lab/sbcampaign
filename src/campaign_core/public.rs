@@ -1687,6 +1687,11 @@ pub fn sync_pilot_files(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Res
 }
 
 /// Key for the placeholder numbers: read, or create once (32 random bytes, 0600).
+/// W862: the bytes come from the operating system's generator through the
+/// crypto provider the TLS stack uses already (`ring`, `getrandom`:
+/// `getrandom(2)` on Linux, `ProcessPrng` on Windows), not from
+/// `/dev/urandom`, which only exists on Unix. The file is created only if it
+/// does not exist (never overwritten), with mode 0600 on Unix.
 pub fn load_or_create_key(path: &Path) -> std::io::Result<Vec<u8>> {
     match std::fs::read(path) {
         Ok(k) if k.len() >= 16 => return Ok(k),
@@ -1695,23 +1700,26 @@ pub fn load_or_create_key(path: &Path) -> std::io::Result<Vec<u8>> {
         Err(_) => {}
     }
     let mut key = vec![0u8; 32];
-    {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut r| r.read_exact(&mut key))
-            .map_err(|e| std::io::Error::other(format!("no random source for {}: {e}", path.display())))?;
-    }
+    random_bytes(&mut key).map_err(|e| std::io::Error::other(format!("no random source for {}: {e}", path.display())))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = options.open(path)?;
         f.write_all(&key)?;
         f.sync_all()?;
     }
-    #[cfg(not(unix))]
-    std::fs::write(path, &key)?;
     Ok(key)
+}
+
+/// Fill `out` from the operating system's secure random generator (W862).
+pub fn random_bytes(out: &mut [u8]) -> Result<(), String> {
+    rustls::crypto::ring::default_provider().secure_random.fill(out).map_err(|e| format!("{e:?}"))
 }
 
 /// `sbcampaign <config> --public-export`: collect, build, write. Exit code != 0 on any error;

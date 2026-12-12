@@ -1074,6 +1074,30 @@ fn public_write_is_atomic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// W862: a missing key is created on every platform (the server read
+/// `/dev/urandom` and failed on Windows), 32 bytes that are not all equal,
+/// read back unchanged the next time; two new keys differ; mode 0600 on Unix.
+#[test]
+fn public_key_created_on_every_platform() {
+    let dir = std::env::temp_dir().join(format!("sbc-key-w862-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.key"), dir.join("b.key"));
+    let ka = load_or_create_key(&a).unwrap();
+    assert_eq!(ka.len(), 32);
+    assert!(ka.iter().any(|&x| x != ka[0]), "random bytes, not a constant");
+    assert_eq!(std::fs::read(&a).unwrap(), ka, "written as returned");
+    assert_eq!(load_or_create_key(&a).unwrap(), ka, "read back, never replaced");
+    let kb = load_or_create_key(&b).unwrap();
+    assert_ne!(ka, kb, "every new key is new");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- Database ------------------------------------------------------------
 
 static SEQ: AtomicU64 = AtomicU64::new(1);

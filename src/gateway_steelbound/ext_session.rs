@@ -210,7 +210,7 @@ async fn check_turn_map<C: CampaignCore>(
     map: u8,
 ) -> Result<(), &'static str> {
     let p = &gw.limits.plausibility;
-    if map > p.max_map {
+    if !p.map_ok(map) {
         return Err("map");
     }
     let Ok(Some((_round, current))) = current_period(&*gw.core, client).await else {

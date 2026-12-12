@@ -34,6 +34,23 @@ impl GatewayCore for SbCampaignCore {
     async fn record_result(&self, r: ResultRecord) -> Result<(), StoreError> {
         let points: Vec<i64> = r.points.iter().map(|&p| i64::from(p)).collect();
         let mut tx = self.pool().begin().await?;
+        // W862: only the turn's maps (`[public] map_base ..= map_base + 2`),
+        // also when a gateway in front lets another map through: the war tide
+        // stores `map + (turn - 1) x 3`, so map 0 (base 1) would land in the
+        // last sector of the turn before, which is decided already.
+        if !super::battle::map_of_turn(i16::from(r.map), super::meta_store::map_base()) {
+            sqlx::query(
+                "INSERT INTO audit_log (source, action, identity_id, player_id, detail)
+                 VALUES ('server-checks', 'result_refused', $1, $2, $3)",
+            )
+            .bind(r.identity_id)
+            .bind(r.player_id)
+            .bind(format!("{} bad_map {} round {} turn {}", r.kind.as_str(), r.map, r.round, r.turn))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         let result_id: i64 = sqlx::query_scalar(
             "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, applied_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END) RETURNING result_id",

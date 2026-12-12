@@ -108,6 +108,19 @@ impl GatewayConfig {
         // W820 K03: JAR war points, see [server_checks].
         limits.plausibility.jar_mission_points =
             crate::campaign_core::checks::ServerChecks::from_toml(root)?.accept_jar_war_points();
+        // W862: the maps of a turn follow [public] map_base (the same value the
+        // war tide, the war step and the export use). The former
+        // `limits.max_map` is accepted only when it names the same last map.
+        let map_base = crate::campaign_core::public::parse_map_base(root)?;
+        limits.plausibility.map_base = map_base as u8;
+        if let Some(v) = t.get("limits").and_then(|l| l.get("max_map")) {
+            let last = i64::from(map_base) + i64::from(limits::MAPS_PER_TURN) - 1;
+            if v.as_integer() != Some(last) {
+                return Err(format!(
+                    "gateway_steelbound.limits.max_map: the maps of a turn are {map_base}..={last} ([public] map_base = {map_base}); remove the key"
+                ));
+            }
+        }
 
         let upstream_ip = root
             .get("network")

@@ -237,7 +237,7 @@ async fn db_sp_account_honest_and_manipulated() {
     assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Baseline);
 
     // Honest: 5 000 + 9 000 pay; the save waits for the battle, then fits.
-    let check = battle_with_save(&pool, &c, round, 0, me, foe, t0, 14_000).await;
+    let check = battle_with_save(&pool, &c, round, 1, me, foe, t0, 14_000).await;
     assert_eq!(check, SaveCheck::Pending);
     assert_eq!(stored_sp(&pool, me).await, 14_000);
     assert_eq!(audits(&pool, me, "sp_over_bound").await, 0);
@@ -246,7 +246,7 @@ async fn db_sp_account_honest_and_manipulated() {
     // 14 000 + the bound 15 000 in the stored record, audit row (W849: 8 000
     // + 2 kills x 500 + damage share 500 x (1 life + 1 opponent), x 1.5 item).
     let t1 = t0 + Duration::minutes(10);
-    battle_with_save(&pool, &c, round, 1, me, foe, t1, 14_000 + 9_000 + 50_000).await;
+    battle_with_save(&pool, &c, round, 2, me, foe, t1, 14_000 + 9_000 + 50_000).await;
     assert_eq!(stored_sp(&pool, me).await, 29_000);
     assert_eq!(audits(&pool, me, "sp_over_bound").await, 1);
 

@@ -330,6 +330,7 @@ transfer_in_place = true
 rank_per_player = true
 steelbound_rules = true
 bot_min_battle_secs = {a.bot_min_secs}
+bot_only_battles_per_turn = {a.bot_cap}
 round_end_points = 100000
 turn_points = [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000]
 round_points = [40000, 20000, 15000, 12000, 12000, 10000, 9000, 8000, 7000, 6000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]
@@ -410,8 +411,8 @@ out_dir = "{fwd(os.path.join(workdir, "public"))}"
 name_key = "{fwd(os.path.join(workdir, "public-name.key"))}"
 map_base = 1
 '''
-    # The placeholder key of the export (32 random bytes). The server creates it from /dev/urandom,
-    # which does not exist on Windows; the tool writes it itself on every platform.
+    # The placeholder key of the export (32 random bytes). The server creates it itself on every
+    # platform since W862; the tool writes it first so that the leak check knows the key.
     name_key = secrets.token_bytes(32)
     with open(os.path.join(workdir, "public-name.key"), "wb") as f:
         f.write(name_key)
@@ -1189,7 +1190,7 @@ class Run:
         if not plan:
             return None
         return {"plan": plan, "host": host, "mates": mates, "foes": foes, "side1": side1, "vts": vts, "map": mp,
-                "kind": kind, "turn": turn, "round": rnd}
+                "kind": kind, "turn": turn, "round": rnd, "planned_at": now()}
 
     def bot_battle_play(self, b, winner_side=None, tag="bot", duplicate=False, wrong_vts=False):
         host, mates, foes = b["host"], b["mates"], b["foes"]
@@ -1317,9 +1318,10 @@ class Run:
 
         off = lambda x: start + x * self.turn_len / 600.0  # noqa: E731  offsets are for 10-minute turns
         if farm_turn and farmer:
-            self.sleep_until(off(160))
-            human_slot(0)
-            self.farm(rnd, turn, farmer, start, off)
+            def first_slot():
+                self.sleep_until(off(160))
+                human_slot(0)
+            self.farm(rnd, turn, farmer, start, first_slot)
         else:
             # Bot plans first (the result comes after the shortest battle time).
             self.sleep_until(off(150))
@@ -1390,26 +1392,32 @@ class Run:
         self.bot_result(p, fake, 1, turn, 1, p.cur, "hsd" if p.cur != "hsd" else "prf", [], "cheat_unknown_plan")
         self.cheat("bot_unknown_plan")
 
-    def farm(self, rnd, turn, farmer, start, off):
-        """Bot farm: bot-only battles one after the other, more than the cap of a turn."""
+    def farm(self, rnd, turn, farmer, start, first_slot):
+        """Bot farm: bot-only battles one after the other, more than the cap of a turn.
+
+        W862: a result comes at least bot_min_battle_secs (>= 250 s, the window that assigns a bot result
+        to its battle) after its plan, and the next plan only after the result (one open plan per host),
+        so the battles follow each other: the first plan right after the setup, the human slot while it
+        runs, each result as early as the rule allows. The last result must come 25 s before the end of
+        the turn, so that its battle is settled before the change (CHANGE_DELAY after the end)."""
         enemy = "prf" if farmer.cur != "prf" else "hsd"
-        # Results 45 s apart on maps 1, 2, 3, 1, ...: the same map every 135 s (a battle groups 120 s), the
-        # first 140 s after the human slot at 160, the seventh at 570 (settled before the change at 730).
-        gap = max(self.a.bot_min_secs + 5, 45)
-        t_first = 300
+        last = start + self.turn_len - 25
         n = 0
         for i in range(self.a.farm_battles):
             mp = i % 3 + 1
-            t_res = t_first + i * gap
-            if t_res > 575:
+            if now() + self.a.bot_min_secs + 2 > last:
                 break
-            self.sleep_until(off(t_res) - self.a.bot_min_secs - 2)
             b = self.bot_battle_plan(rnd, turn, mp, farmer, [], [], enemy, "farm")
+            if i == 0:
+                first_slot()
+                first_slot = None
             if not b:
                 continue
-            self.sleep_until(off(t_res))
+            self.sleep_until(b["planned_at"] + self.a.bot_min_secs + 2)
             self.bot_battle_play(b, winner_side=0, tag="farm")
             n += 1
+        if first_slot:
+            first_slot()
         self.events["farmer_bot_battles"] += n
         log("farmer: %d bot-only battles in turn %d" % (n, turn))
 
@@ -1688,8 +1696,8 @@ class Run:
         rows = self.pg.q("SELECT r.host_player_id, count(*) FILTER (WHERE b.ranked), count(*) FILTER (WHERE NOT b.ranked) "
                          "FROM bot_result r JOIN battle b USING (battle_id) WHERE r.round = %s AND r.turn = %s "
                          "AND r.bot_only AND r.status = 'counted' GROUP BY 1", rnd, turn)
-        over = [(h[:8], a, b) for h, a, b in rows if int(a) > 6]
-        self.check("bot-only battles r%dt%d: at most 6 ranked per host" % (rnd, turn), not over, "%s" % over)
+        over = [(h[:8], a, b) for h, a, b in rows if int(a) > self.a.bot_cap]
+        self.check("bot-only battles r%dt%d: at most %d ranked per host" % (rnd, turn, self.a.bot_cap), not over, "%s" % over)
         farmer = next(p for p in self.pilots if p.profile == "farmer")
         if turn == 4 and farmer.player_id:
             f = [r for r in rows if r[0] == farmer.player_id]
@@ -1880,7 +1888,8 @@ class Run:
         errs = self.server_log_errors()
         self.check("server log without errors", not errs, "; ".join(errs[:4]))
         farm_turns = self.a.rounds - (1 if self.a.start_turn > 4 else 0)
-        self.check("farmer ran his bot farm", ev["farmer_bot_battles"] >= 7 * farm_turns or self.a.farm_battles < 7,
+        want = self.a.bot_cap + 1
+        self.check("farmer ran his bot farm", ev["farmer_bot_battles"] >= want * farm_turns or self.a.farm_battles < want,
                    "%d bot-only battles in %d farm turns" % (ev["farmer_bot_battles"], farm_turns))
 
     def server_log_errors(self):
@@ -1928,12 +1937,15 @@ def main():
     ap.add_argument("--base-port", type=int, default=55850, help="original protocol; +1 gateway, +2 Core API (127.0.0.1)")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--start-turn", type=int, default=1, help="first turn of round 1 (shorter test runs)")
-    ap.add_argument("--turn-minutes", type=int, default=10)
+    ap.add_argument("--turn-minutes", type=int, default=12,
+                    help="turn length; 12 fits the bot farm (two bot battles of at least 250 s in one turn)")
     ap.add_argument("--pilots", type=int, default=30, help="20..40 synthetic pilots")
     ap.add_argument("--seed", type=int, default=843)
-    ap.add_argument("--bot-min-secs", type=int, default=40,
-                    help="[campaign] bot_min_battle_secs (default rule 300 s; scaled for 10-minute turns)")
-    ap.add_argument("--farm-battles", type=int, default=7, help="bot-only battles of the farmer in turn 4 (cap 6)")
+    ap.add_argument("--bot-min-secs", type=int, default=250,
+                    help="[campaign] bot_min_battle_secs (rule 300 s; the server takes at least 250 s, W862)")
+    ap.add_argument("--bot-cap", type=int, default=1,
+                    help="[campaign] bot_only_battles_per_turn (rule 6; 1 so that the farm passes it in a short turn)")
+    ap.add_argument("--farm-battles", type=int, default=2, help="bot-only battles of the farmer in turn 4 (cap + 1)")
     ap.add_argument("--checks-mode", default="enforce", choices=["observe", "enforce"])
     ap.add_argument("--meta-sim", help="path of meta_karte_sim.py (Steelbound orchestra/kampagne/werkzeuge)")
     ap.add_argument("--vt-doc", help="LOC_BOTS_VT_WAFFEN_DATEN.md for real VT values (default: synthetic values)")

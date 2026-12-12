@@ -18,8 +18,10 @@
 //!    `pending`.
 //! 2. **Settlement** (`battle.rs`, when the battle of the host's own report
 //!    is settled, W820 pairing). A pending result belongs to the battle that
-//!    has the host's report in the same round and turn, within the battle
-//!    window ([`match_window`]). Cross-check with the humans' reports
+//!    has the host's report in the same round, turn and map, within the
+//!    battle window ([`match_window`]); W862: `bot_min_battle_secs` is at
+//!    least that window, so a host has at most one result in it, and two
+//!    are rejected as ambiguous ([`pending_for`]). Cross-check with the humans' reports
 //!    ([`settle_decision`]): the host's own result agrees with the bots'
 //!    winner, every human fought for one of the two plan sides, no side has
 //!    more reporting humans than the plan; and when every human of the plan
@@ -142,6 +144,17 @@ impl BotRules {
         int("bot_loss_war_points", 0, &mut loss)
             .map_err(|_| "campaign.bot_loss_war_points was removed (W849): a side that does not win gets 0 war points".to_owned())?;
         int("bot_min_battle_secs", RESULT_WINDOW_SECS - 60, &mut r.min_battle_secs)?;
+        // W862: two results of one host are more than the minimum time apart
+        // (the next plan supersedes an open one, so it comes after the
+        // result, and its result at least the minimum time after it). At
+        // least the assignment window: then no battle window holds two
+        // results of the same host, and [`pending_for`] cannot take one of
+        // an earlier battle.
+        if r.min_battle_secs < MATCH_SPAN_SECS {
+            return Err(format!(
+                "campaign.bot_min_battle_secs must be at least {MATCH_SPAN_SECS} (the window that assigns a bot result to its battle)"
+            ));
+        }
         int("bot_only_battles_per_turn", 1000, &mut r.bot_only_per_turn)?;
         Ok(r)
     }
@@ -425,6 +438,10 @@ pub fn match_window(opened_at: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) 
     (opened_at - w, opened_at + w + Duration::seconds(super::battle::SETTLE_GRACE_SECS))
 }
 
+/// Length of [`match_window`] (W862: the shortest allowed
+/// `bot_min_battle_secs`).
+pub const MATCH_SPAN_SECS: i64 = 2 * MATCH_WINDOW_SECS + super::battle::SETTLE_GRACE_SECS;
+
 /// The settled decision with the bots: the decision and, per extra report
 /// appended after the humans' reports, the plan side it stands for.
 #[derive(Debug, Clone, PartialEq)]
@@ -521,6 +538,17 @@ pub async fn bot_only_count(c: &mut PgConnection, host: Uuid, round: i16, turn: 
 }
 
 /// The pending result of a host of this battle (locked), if any.
+///
+/// W862: the battle's own map only (the former "map 0 or unknown matches
+/// every map" is gone: a plan names a map of the turn since W837/W862, and
+/// with `[public] map_base = 0` map 0 is a real map). One result per host:
+/// with `bot_min_battle_secs` at least the window ([`MATCH_SPAN_SECS`]) an
+/// honest host cannot have two results in it; two (a reopened older plan,
+/// whose minimum time counts from its creation) are ambiguous and are both
+/// rejected (`ambiguous`) instead of taking the oldest, which could be the
+/// result of another battle. Of several hosts the earliest result counts,
+/// as before.
+#[allow(clippy::too_many_arguments)]
 pub async fn pending_for(
     c: &mut PgConnection,
     round: i16,
@@ -528,13 +556,15 @@ pub async fn pending_for(
     map: i16,
     opened_at: DateTime<Utc>,
     hosts: &[Uuid],
+    battle_id: i64,
+    now: DateTime<Utc>,
 ) -> Result<Option<PendingBots>, sqlx::Error> {
     let (from, to) = match_window(opened_at);
-    let row: Option<(i64, Uuid, Uuid, i16, String, String, i16, i16)> = sqlx::query_as(
+    let rows: Vec<(i64, Uuid, Uuid, i16, String, String, i16, i16)> = sqlx::query_as(
         "SELECT result_id, plan_id, host_player_id, winner, side0::text, side1::text, humans0, humans1 FROM bot_result
          WHERE status = 'pending' AND host_player_id = ANY($1) AND round = $2 AND turn = $3
-           AND (\"map\" IS NULL OR \"map\" = 0 OR \"map\" = $4) AND received_at BETWEEN $5 AND $6
-         ORDER BY received_at, result_id LIMIT 1 FOR UPDATE",
+           AND \"map\" = $4 AND received_at BETWEEN $5 AND $6
+         ORDER BY received_at, result_id FOR UPDATE",
     )
     .bind(hosts)
     .bind(round)
@@ -542,8 +572,24 @@ pub async fn pending_for(
     .bind(map)
     .bind(from)
     .bind(to)
-    .fetch_optional(&mut *c)
+    .fetch_all(&mut *c)
     .await?;
+    let mut row = None;
+    let mut ambiguous: Vec<Uuid> = Vec::new();
+    for r in &rows {
+        if ambiguous.contains(&r.2) {
+            continue;
+        }
+        if rows.iter().filter(|x| x.2 == r.2).count() > 1 {
+            ambiguous.push(r.2);
+            continue;
+        }
+        row.get_or_insert_with(|| r.clone());
+    }
+    for r in rows.iter().filter(|x| ambiguous.contains(&x.2)) {
+        let stub = PendingBots { result_id: r.0, plan_id: r.1, host: r.2, winner: r.3, sides: ["", ""], humans: [0, 0], bots: Vec::new() };
+        mark_rejected(c, &stub, battle_id, "ambiguous", now).await?;
+    }
     let Some((result_id, plan_id, host, winner, s0, s1, h0, h1)) = row else { return Ok(None) };
     let (Some(s0), Some(s1)) = (war_side(&s0), war_side(&s1)) else { return Ok(None) };
     let rows: Vec<(i16, i16, i16, i16, i16)> =

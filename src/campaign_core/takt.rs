@@ -394,7 +394,12 @@ pub async fn run_change<H: TaktHooks>(
             Step::Supply => {
                 super::supply::turn_change(&mut tx, (p.round, p.turn), (nr, nt), p.period, turn_minutes).await?;
             }
-            Step::War => hooks.war_turn(&mut tx, p.round, p.turn, p.period).await?,
+            Step::War => {
+                // W862: no settlement books into this turn's war tide while
+                // (or after) the turn is decided (battle::war_tide_closed).
+                super::battle::lock_turn_for_war(&mut tx, p.round, p.turn).await?;
+                hooks.war_turn(&mut tx, p.round, p.turn, p.period).await?
+            }
             Step::CarryoverAuto => {
                 super::carryover::auto_decide(&mut tx, p.round, p.period).await?;
             }
