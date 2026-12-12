@@ -89,6 +89,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W845 (K34) test only: a side change under the campaign rules as the game reloads after the transfer (W515 client patch): a connection of the new side gets the shop offer, the purchase limits and the VtAdd refusal (status 2) of that side, the old side keeps its garage and its used limit; the client shows a hint for a refused purchase (status 2, shorter list) and a shorter VtCapture answer, the protocol is unchanged | `src/campaign_core/w845_swap_tests.rs`, `src/campaign_core/mod.rs` (test module) | no |
 | W849 (K02, K17, K32; RE W848): war points and mission pay like the game. War points: the game sends ⌊60/n⌋ for a win (n = humans of the side), 0 otherwise, so a side gets at most 60 per battle: `max_mission_points` 60 (was 10 000); in the settlement a report above 0 counts only with the same pilot's own win (`war_points_dropped ... not_won`), at most 60 per side and battle (`battle::SIDE_WAR_POINTS_MAX`, in the order of arrival, `war_points_capped`); bots: a plan side **without humans** that wins gets `bot_win_war_points` (60, at most 60) once, bots on a side with humans 0 (was 60 per winning bot); in a bot-only battle each human of the winning side gets ⌊60/n⌋ (was 60 each); `bot_loss_war_points` removed (only 0 accepted). Time end: decided by points like the game (K32 client, W849), no longer assumed a draw. Mission pay bound (`checks::mission_pay_max`): damage share and item bonus (150 %) added, opponents with their lives (`battle::Enemy`), no known opponent = unbounded; supply points handed over in a trade move on the accounts (`checks::credit_trade`). See "Mission pay and war points (W849)" | `src/campaign_core/battle.rs`, `src/campaign_core/bot_result.rs`, `src/campaign_core/checks.rs`, `src/command.rs` (`trade_user_info`), `src/gateway_steelbound/limits.rs`, `src/campaign_core/w849_points_tests.rs`, `src/campaign_core/mod.rs` (test module), tests adjusted to the game values (`battle_tests`, `bot_result_tests`, `checks_tests`, `gateway_tests`, `integration_tests`, `w832_tests`, `gateway_steelbound/tests.rs`), `deploy/README.md`, `deploy/config/*.example` | no (game rule; the side limit needs `paired_results`) |
 | W843 (K81): time lapse of a season against a local server. One command builds a throw-away PostgreSQL cluster on 127.0.0.1, the migrations, test keys and a configuration with every campaign rule, starts the release binary and plays 20 to 40 synthetic pilots through the gateway (pilots, purchases, results, captures), the extension channel (bot plans and results) and the Core API (vouchers, carry-over), with a bot farmer and a cheater; checks after every turn (turn-change steps, settlement and Elo, war recounted and replayed with `meta_karte_sim.take_open`, purchase limits, vouchers and circulation, claims, awards, bot cap, export schema 1 and 2) and at the end; per-turn figures and the database statements of every turn change; GREEN / RED. Python (like the other test clients), standard library + `cryptography` + the PostgreSQL programs. No server change | `tools/timelapse.py`, `deploy/README.md` ("Time lapse of a season") | no |
+| W862 (fixes from the time lapse W843): (1) **map 0**: the gateway (`limits::Plausibility::map_ok`, results and bot plans) and the core (`gateway::record_result`, audit `result_refused ... bad_map`) take only the turn's maps `[public] map_base ..= map_base + 2` (map 0 with base 1 was stored as `0 + (turn - 1) x 3`, the last sector of the turn before, after it was decided); `limits.max_map` is accepted only with the same last map. Defense in depth: a battle of a turn whose war step ran (`takt_step` 'war') or on another map never reaches the war tide (`battle::war_tide_closed`, audits `war_tide_closed` and `war_points_dropped ... turn_decided`/`bad_map`; the battle is still scored for pay and Elo); the war step holds an exclusive turn lock (`battle::lock_turn_for_war`) that the settlement shares, so a battle counts before the decision or not at all. Before, reports of the previous turn (`turn_grace`) settled after the change still went into the war tide. (2) **Supply points**: unknown mission pay gets `checks::mission_pay_unknown_max` (12 000 / 9 000 + margins), never `SP_CAP`; a later save no longer hides an earlier unchecked one (`pending_peak`, `checks::keep_peak`, `compare`). (3) **Bot results**: `bot_min_battle_secs` at least `bot_result::MATCH_SPAN_SECS` (250 s) at start; `pending_for` takes the battle's own map only (no more "map 0 matches any map") and rejects two results of one host in one window (`ambiguous`) instead of taking the oldest. (4) The export key (`public::load_or_create_key`) comes from the OS generator through the `ring` provider of rustls (Windows had no `/dev/urandom`), created only if missing, 0600 on Unix. Time lapse: `bot_min_battle_secs` 250, `bot_only_battles_per_turn` 1 (`--bot-cap`), the farm plays 2 battles, 12-minute turns | `src/gateway_steelbound/limits.rs`, `mod.rs`, `ext_session.rs`, `tests.rs`, `src/campaign_core/gateway.rs`, `battle.rs`, `takt.rs` (war step lock), `checks.rs`, `bot_result.rs`, `public.rs`, `mod.rs` (test module), `w862_fix_tests.rs`, `battle_tests.rs`/`checks_tests.rs` (maps of the turn), `public_tests.rs`, `sql/fork/w862_sp_pending_peak.sql`, `sql/fork/migrations.list`, `tools/timelapse.py`, `deploy/README.md`, `deploy/config/*.example` | no (Steelbound rules; the map range also upstream behind the gateway) |
 
 ## Players, identities and the core boundary
 
@@ -401,8 +402,9 @@ access for Steelbound players goes through a second listener,
   buckets); commands per connection; timeouts for the TLS handshake, the
   prelude and the whole connection.
 - **Plausibility** of reported results: `AddUserPoint` and `AddMissionPoint`
-  must name the current round and the current or previous turn, a map up to
-  `max_map`, at most `max_user_stat` per stat and `max_mission_points` per
+  must name the current round and the current or previous turn, one of the
+  turn's three maps (`[public] map_base ..= map_base + 2`, W862; the former
+  `max_map` is accepted only with the same last map), at most `max_user_stat` per stat and `max_mission_points` per
   report (60, W849: the game sends ⌊60/n⌋ for a win), mission points only for HSD/PRF/RB; VT lists at most `max_vt_list`
   entries. An implausible result is answered like a success (the game cannot
   tell) but not applied; other implausible commands are rejected.
@@ -466,7 +468,8 @@ player without steelnet account; the host itself must be listed with its
 account). The gateway also refuses (error 5, audit `implausible`) a plan or
 result whose side 0 is not the host's faction (JAR may fight for either
 side), a plan whose side 0 does not list the host's account, a turn outside
-the current turn and `turn_grace`, or a map above `max_map`. Malformed
+the current turn and `turn_grace`, or a map that is not one of the turn's
+(`[public] map_base ..= map_base + 2`, W862). Malformed
 payloads, unknown or server-only types end the connection after the error
 frame. Limits: `identity_ext_rate`/`identity_ext_burst` (0.2/s, 12) per
 identity, plan requests in addition `identity_plan_rate`/`identity_plan_burst`
@@ -530,7 +533,8 @@ fallback result (`plan_id` 0 / flag) is never taken. One result per plan
 plan's (they are stored from the plan, not from the report); the bots of
 each side are exactly the plan's VTs (any order); the plan is the host's
 open one (`superseded`); the report comes no sooner than `[campaign]
-bot_min_battle_secs` (default 300: a mission takes a few minutes at least,
+bot_min_battle_secs` (default 300, at least 250 = the window that assigns a
+result to its battle, W862: a mission takes a few minutes at least,
 the rules menu offers 10 min and more of play time; live data 26.11.2026:
 matches 11 to 16 minutes apart) and within 3 h of the plan. Refused: answer
 "not counted", audit row `bot-result` / `bot_result_refused` with the reason
@@ -693,10 +697,25 @@ the target's remaining life points); "+ opponents" covers the 500 of the
 special weapon case (type `0x16`). Lives: a human opponent's sortied VTs
 (`battle_vt`, at least his reported losses), a bot's losses + 1. Item: the
 largest supply point item is 150 % (table `0x2860A8`, type 6). The
-deduction for damage to own objects only lowers the pay. **Unbounded**
-(`sp_pay_unknown`, the next save becomes the bound): no opponent known (an
-unpaired battle, bots without a counted bot result), an opponent's VTs or
-the own VT unknown, a VT value missing in `vt`.
+deduction for damage to own objects only lowers the pay. **Pay unknown**
+(`sp_pay_unknown`): no opponent known (an unpaired battle, bots without a
+counted bot result), an opponent's VTs or the own VT unknown, a VT value
+missing in `vt`. W862: the bound then grows only by the posts that need no
+opponent (`checks::mission_pay_unknown_max`: (5 000 + 3 000 for a win,
+1 000 otherwise) x 150 %, at least 5 000, plus the margins: 12 000 or
+9 000), never to `SP_CAP` as before (the pilot could cause it himself and
+then store any value). Kills, damage share and base captures of such a
+battle are not credited; an honest pilot's next save above the bound is
+corrected in `enforce` (`pay_margin_abs` widens it).
+
+**Saves while a battle is open** (`check_save`): the save waits for the
+settlement (`pending_reported`). W862: a later save before the settlement
+no longer replaces it unseen; the strongest earlier one (value after its
+purchases) stays as `pending_peak` (migration `w862_sp_pending_peak.sql`)
+and is compared with the bound together with the newest one (audit
+`sp_over_bound ... earlier_save`; the stored record is the newest save, so
+only that is corrected). The same when the waiting save never gets a
+settlement (a sortie without a result): the next save checks it.
 
 **Trade** (`checks::credit_trade`, in the transaction of TradeUserInfo):
 the supply points one side lost and the other gained (the smaller of the
@@ -706,10 +725,11 @@ receiver's (audit `sp_trade`). A trade that is not conserved moves nothing.
 **Conditions for `enforce`** (still open after W849):
 1. `observe` over 1 to 2 turns with this bound: 0 `sp_over_bound` in battles
    with kills and after trades.
-2. Battles without a known opponent are unbounded (`sp_pay_unknown`): a
-   player can avoid the check by leaving the battle unpaired. Needs a
-   source for the opponents of such battles (e.g. the fallback bots of the
-   host, K32 reports only planned bots).
+2. Battles without a known opponent (`sp_pay_unknown`) get only the pay
+   without kills (W862, 12 000 at most with a win): honest pilots of such
+   battles lose the kill part in `enforce`. A source for the opponents of
+   such battles (e.g. the fallback bots of the host, K32 reports only
+   planned bots) would bound them exactly.
 3. The 500 of the special weapon case (`0x16`, target lock 0xE10 ticks) can
    repeat within one life; its size is open (RE W848 §4.4). The bound
    counts it once per opponent.

@@ -329,7 +329,7 @@ cases (no key needed).
 | `tls_handshake_timeout_secs`, `prelude_timeout_secs`, `connection_lifetime_secs` | 10, 5, 60 | time limits |
 | `max_user_stat` | 100000 | each `AddUserPoint` stat per report |
 | `max_mission_points` | 60 | `AddMissionPoint` points per report (W849: the game sends ⌊60/n⌋ for a win, n = humans of the side) |
-| `max_map` | 3 | highest map number within a turn |
+| `max_map` | (removed) | W862: the maps of a turn are `[public] map_base ..= map_base + 2`; the key is accepted only with that last map |
 | `turn_grace` | 1 | results may name the current turn or this many before it (same round) |
 | `max_vt_list` | 64 | entries of a VT list |
 | `ext_channel` | true | W824 extension channel (bot plan, bot result, side counts); `false` answers it like an older server |
@@ -701,16 +701,19 @@ python3 tools/timelapse.py --binary target/release/sbcampaign \
     --report /tmp/timelapse.json
 ```
 
-- Defaults: 2 rounds of 10-minute turns (about 2 h 45 min; the war ends in
+- Defaults: 2 rounds of 12-minute turns (about 3 h 20 min; the war ends in
   round 1 because HSD is the strong side), 30 pilots, seed 843. `--rounds`,
   `--turn-minutes` (at least 10, the server minimum), `--pilots`,
   `--start-turn` (shorter runs), `--keep` (keep the work directory and the
   database for a look afterwards).
-- `bot_min_battle_secs` is 40 instead of 300 (`--bot-min-secs`): a 10-minute
-  turn has four battle slots per sector, and the farmer needs seven bot
-  battles in one turn to pass the cap of six. The rule itself is checked
-  with the cheater's early result. Pilots of a bot lobby play nothing else
-  until its result, as in the game.
+- `bot_min_battle_secs` is 250 instead of 300 (`--bot-min-secs`; the server
+  takes no less, W862: the window that assigns a bot result to its battle),
+  and `bot_only_battles_per_turn` is 1 instead of 6 (`--bot-cap`): the farmer
+  passes the cap with two bot battles in one turn (`--farm-battles`), which
+  needs 12-minute turns (the default of `--turn-minutes`; 16 turns take
+  about 3 h 20 min). The rule itself is checked with the cheater's early
+  result. Pilots of a bot lobby play nothing else until its result, as in
+  the game.
 - VT values are synthetic by catalog class; `--vt-doc
   <steelbound>/orchestra/kampagne/LOC_BOTS_VT_WAFFEN_DATEN.md` uses the real
   table (game data, stays in the temporary configuration).

@@ -140,7 +140,7 @@ prelude_timeout_secs = 5
 connection_lifetime_secs = 60
 max_user_stat = 100000
 max_mission_points = 60
-max_map = 3
+# The maps of a turn follow [public] map_base (W862; max_map is gone).
 turn_grace = 1
 max_vt_list = 64
 
@@ -184,8 +184,8 @@ burst = 40
 #pay_margin_pct = 0      # headroom on the computed mission pay (calibrate in observe)
 #pay_margin_abs = 0
 # VT value (eng_data +0xA0) and generation per VT type, from the game data.
-# Not part of the repository; without it the pay of battles with kills is
-# not bounded (audit sp_pay_unknown, no correction).
+# Not part of the repository; without it the pay of a battle is bounded
+# without kills (audit sp_pay_unknown, W862: 12 000 with a win).
 #vt = { "0" = [10, 1] }
 # The full line comes from tools/server_checks_vt.py (W829); all sections of
 # the campaign rules together: deploy/config/steelbound-rules.toml.example.
