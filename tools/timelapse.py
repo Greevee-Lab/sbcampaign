@@ -989,8 +989,9 @@ class Run:
             if v.get("side") != p.cur:
                 continue
             offer = offer if offer is not None else self.shop_list(p)
+            # Only what the pilot can pay: in enforce mode the server refuses the rest (price_not_covered).
             tier_types = [t for t in offer if self.shop[t]["faction"] == p.cur and offer[t][0] > 0
-                          and self.shop[t]["tier"] == v.get("tier")]
+                          and self.shop[t]["tier"] == v.get("tier") and self.shop[t]["capcom"] <= p.sp]
             if tier_types:
                 self.buy(p, [self.rng.choice(tier_types)], source="voucher")
         return body
@@ -1586,8 +1587,9 @@ class Run:
         prize_rr = self.pg.one("SELECT count(*) FROM carryover WHERE prize_type IS NOT NULL")
         self.check("round prizes only from the round end r%dt%d" % (rnd, turn), int(prizes) <= int(prize_rr),
                    "%s prize VTs in garages, %s handed out" % (prizes, prize_rr))
-        self.check("honest purchases never refused r%dt%d" % (rnd, turn), not self.events["honest_refused"],
-                   "%s" % self.events["honest_refused"][-5:])
+        new = self.events["honest_refused"][getattr(self, "refused_seen", 0):]
+        self.refused_seen = len(self.events["honest_refused"])
+        self.check("honest purchases never refused r%dt%d" % (rnd, turn), not new, "%s" % new[:5])
 
     def weak_from_elsewhere(self, xuid, fac):
         """A weak Gen 2 can also come from a capture, an award or the carry-over."""
