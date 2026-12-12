@@ -91,6 +91,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W843 (K81): time lapse of a season against a local server. One command builds a throw-away PostgreSQL cluster on 127.0.0.1, the migrations, test keys and a configuration with every campaign rule, starts the release binary and plays 20 to 40 synthetic pilots through the gateway (pilots, purchases, results, captures), the extension channel (bot plans and results) and the Core API (vouchers, carry-over), with a bot farmer and a cheater; checks after every turn (turn-change steps, settlement and Elo, war recounted and replayed with `meta_karte_sim.take_open`, purchase limits, vouchers and circulation, claims, awards, bot cap, export schema 1 and 2) and at the end; per-turn figures and the database statements of every turn change; GREEN / RED. Python (like the other test clients), standard library + `cryptography` + the PostgreSQL programs. No server change | `tools/timelapse.py`, `deploy/README.md` ("Time lapse of a season") | no |
 | W862 (fixes from the time lapse W843): (1) **map 0**: the gateway (`limits::Plausibility::map_ok`, results and bot plans) and the core (`gateway::record_result`, audit `result_refused ... bad_map`) take only the turn's maps `[public] map_base ..= map_base + 2` (map 0 with base 1 was stored as `0 + (turn - 1) x 3`, the last sector of the turn before, after it was decided); `limits.max_map` is accepted only with the same last map. Defense in depth: a battle of a turn whose war step ran (`takt_step` 'war') or on another map never reaches the war tide (`battle::war_tide_closed`, audits `war_tide_closed` and `war_points_dropped ... turn_decided`/`bad_map`; the battle is still scored for pay and Elo); the war step holds an exclusive turn lock (`battle::lock_turn_for_war`) that the settlement shares, so a battle counts before the decision or not at all. Before, reports of the previous turn (`turn_grace`) settled after the change still went into the war tide. (2) **Supply points**: unknown mission pay gets `checks::mission_pay_unknown_max` (12 000 / 9 000 + margins), never `SP_CAP`; a later save no longer hides an earlier unchecked one (`pending_peak`, `checks::keep_peak`, `compare`). (3) **Bot results**: bound to the battle by the plan, not by map and time window. A battle knows the plan of its host (`battle.plan_id`, migration `w862_battle_plan_link.sql`): `battle::assign` puts the host's own report into the battle of his open plan (`bot_result::open_plan_of_host`), and any other report joins a plan's battle only while the reporters fit the plan's humans per side (`bot_result::fits_plan`; the other accounts of a lobby are unconfirmed claims of the host, so only counts are used); `bot_result::pending_for` takes the pending result of the battle's plan (one per plan). Before, two lobbies on one map within 120 s were one battle, a valid result of a host alone with bots was rejected there (`more_humans_than_plan`, `side_not_in_plan`; time lapse run 2), and a plan with map 0 matched every map. `bot_min_battle_secs` at least the battle window `bot_result::MATCH_SPAN_SECS` (250 s) at start. (4) The export key (`public::load_or_create_key`) comes from the OS generator through the `ring` provider of rustls (Windows had no `/dev/urandom`), created only if missing, 0600 on Unix. Time lapse: `bot_min_battle_secs` 250, `bot_only_battles_per_turn` 1 (`--bot-cap`), the farm plays 2 battles beside a whole turn (it used to have the turn to itself), 12-minute turns | `src/gateway_steelbound/limits.rs`, `mod.rs`, `ext_session.rs`, `tests.rs`, `src/campaign_core/gateway.rs`, `battle.rs` (`assign`, `settle_one`), `takt.rs` (war step lock), `checks.rs`, `bot_result.rs`, `public.rs`, `mod.rs` (test module), `w862_fix_tests.rs`, `battle_tests.rs`/`checks_tests.rs` (maps of the turn), `ext_tests.rs` (battle with its plan), `public_tests.rs`, `sql/fork/w862_sp_pending_peak.sql`, `sql/fork/w862_battle_plan_link.sql`, `sql/fork/migrations.list`, `tools/timelapse.py`, `deploy/README.md`, `deploy/config/*.example` | no (Steelbound rules; the map range also upstream behind the gateway) |
 | W852 (user decisions 12.12.2026; §2.1, §3.3, §12): **combat value per VT type** ("Kampfwert", Elo-like, never public): start values per class in the strength table (`[vt_combat]`, provisional from W828: lineup values x 5/4 = weak Gen 2 -458.75, strong Gen 2 +192.5, Gen 3 +213.75, Gen 1 0), tracked in every rated battle in the Elo transaction (`core.vt_rating` per start value version and type, `core.vt_rating_event`; rate 8 x (result - expectation) per side, each type by its share of the side's members, at most 400 from the start value). With `[vt_combat]` the expectation uses the combat value difference per member instead of `c` x value (players' Elo and bot plan alike). **Efficient bot VT choice**: VTs and strengths together; the lineups that reach 50 % within the plan tolerance, then the fewest Gen 3, then the smallest bot value sum (then the side's weights, bots nearest the players, plan id); the cap "no bot above the strongest player VT" is gone (the cheapest lineup keeps the bots below unless the strength needs more); the plan stores the combat values it used. **Claims from bot battles**: the claim step counts the battles against a bot party up to the cap (`battle_counted_pilot`, 6 per host and turn, 300 s, one open plan); active pilots and underdog activity unchanged. **Faction per side in the plan**: extension frame version 2 (`bot_plan_resp` with `u8 faction` per side), the server answers in the request's version (version 1 clients unchanged). Table version `w738-pw8-w828-w841-w852-2026-12-12`. See "Combat values and the efficient bot VT choice (W852)" | `src/campaign_core/vt_combat.rs`, `src/campaign_core/bot_plan.rs`, `src/campaign_core/rating.rs` (`vt_part`, `battle_expectation`, `RatedSide::vt_types`, tracking in `apply_rated_battle`), `src/campaign_core/bot_strength.rs` (`vt_combat`), `src/campaign_core/battle.rs`, `src/campaign_core/bot_result.rs` (`BattleBots::vt_types`), `src/campaign_core/economy.rs` (`claim_battles_by_pilot`), `src/campaign_core/supply.rs`, `src/campaign_core/ext.rs`, `src/core_api/ext.rs` (`PlanSide::faction`), `src/gateway_steelbound/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `src/campaign_core/mod.rs` (modules), `data/bot_strength_table.toml`, `sql/fork/w852_vt_rating.sql`, `sql/fork/migrations.list`, `src/campaign_core/w852_tests.rs`, tests adjusted (`bot_plan_tests`, `rating_tests`, `bot_result_tests`, `ext_tests`, `gateway_steelbound/ext_tests.rs`, `integration_tests`, `w849_points_tests`) | no (Steelbound rules) |
+| W865 (integration 3b; §2.1, §12.3, K02): **W852 on integration 3** (W862's binding of a bot result by `battle.plan_id` and W852's claims from bot battles hold together; test). **Measured combat values** (W853 bot lab, `[vt_combat]` version `w853-w865-2026-12-12`): `measured = [type, value, sd]` shrunk to the mean of the type's generation by its sd (normal prior, `prior_tau` 420 + `<class>_sd`; `vt_combat::shrink`), every start and tracked value within `cap` +-600; each type tracked with its own rate `rate` x sd / `rate_sd_ref` (8 x sd / 300; Vitzh, the reference, stays 0); the W852 format still parses (uniform rate). **VT choice without unneeded Gen 3**: table field `vt_tolerance_pp` (2; missing = `plan_tolerance_pp`, the W852 rule): order (beyond the VT tolerance, Gen 3, beyond the plan tolerance, value sum, ...); 3 players at 1 550 no longer get a Quasar. **Rules only with the pairing**: `[campaign] steelbound_rules` without `[server_checks] paired_results = true` stops the start (`ServerChecks::from_toml`). **Kills bounded in the pay check**: `checks::kills_max` (lives of the known opponents, each at most 1 + time / 30 s, plus the lives by time of every opponent place without a report) instead of the pilot's own report up to `max_user_stat`; the damage share takes the same per-opponent bound. `serde_json` `float_roundtrip`: stored plan inputs (combat values) read back bit-exact. Table version `w738-pw8-w828-w841-w853-w865-2026-12-12`. See "Combat values and the efficient bot VT choice (W852)" and "Mission pay and war points (W849)" | `data/bot_strength_table.toml`, `src/campaign_core/vt_combat.rs` (`shrink`, `rate_of`, `cap`, `sds`), `src/campaign_core/bot_strength.rs` (`vt_tolerance_pp`), `src/campaign_core/bot_plan.rs` (`best_off`, `choose`), `src/campaign_core/checks.rs` (`kills_max`, `lives_by_time`, `OPPONENTS_MAX`, `LIFE_SECS_MIN`, `FOUGHT_SECS_MAX`, `paired_for_the_rules`), `src/campaign_core/battle.rs` (`SettledPilot::unseen_opponents`, `fought_secs`), `Cargo.toml`, `deploy/config/*.example`, `testdata/bot_strength_w852.toml` (the W852 table for the W852 tests), `src/campaign_core/w865_tests.rs`, `src/campaign_core/mod.rs` (test module), tests adjusted (`bot_plan_tests`, `bot_result_tests`, `checks_tests`, `integration_tests`, `w852_tests`, `w862_fix_tests`) | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -696,6 +697,21 @@ T_max  = 5000 + (win ? 3000 : 1000) + bases × (win ? 500 : 100)
 SP_max = max(5000, ⌊T_max × 150 / 100⌋)  (+ pay_margin_pct / pay_margin_abs)
 ```
 
+W865: `kills` is at most `checks::kills_max` (before: the pilot's own report
+up to `max_user_stat`, 100 000). A kill destroys one VT of an opponent, so
+the kills are at most the lives the opponents lost while the pilot fought:
+each known opponent with its lives (below), but at most `lives_by_time` =
+1 + t / 30 s (t = the pilot's time from his sortie to his report, at most
+the sortie window of 120 min; unknown: 120 min); plus `lives_by_time` for
+every opponent place without a report (`SettledPilot::unseen_opponents`:
+with a counted bot plan the plan's humans of the other side that did not
+report, the bots are all known; without a plan 5 minus the known opponents,
+because the server knows no lobby). The lives in the damage share take the
+same per-opponent bound. The 30 s are an assumption on the safe side (one VT
+from its start to its destruction; open, RE W848 §4.4 `LOCPAY`). The bound
+is tight in planned battles; in battles without a plan the unseen places
+keep it wide (a lobby id from the client, K32 extension, would close it).
+
 The damage share of the game (one item, Σ_j ⌊V_j²·k/V_own · D_j/LP_j⌋·g_j)
 is at most one VT value per life of opponent j (damage per hit is at most
 the target's remaining life points); "+ opponents" covers the 500 of the
@@ -751,6 +767,10 @@ receiver's (audit `sp_trade`). A trade that is not conserved moves nothing.
    (the bot side gets 0 instead of 60, the Elo 0.5 instead of 0).
 8. No measurement of the game's pay yet (proposal W848: a `LOCPAY` counter
    line at `FUN_000FED60` and a solo battle with bots).
+9. W865: the kill bound assumes at least 30 s per life and, without a bot
+   plan, up to 5 opponents per side; the damage share of an opponent without
+   a report is not in the bound (as in W849). Both would be exact with a
+   lobby id from the client (K32 extension).
 
 ## Shop catalog
 
@@ -1068,6 +1088,40 @@ recomputation; calibration summary and report file).
 ## Combat values and the efficient bot VT choice (W852)
 
 User decisions 12.12.2026 (Steelbound campaign concept §2.1, §3.3, §12.3).
+
+**W865: measured start values and the VT tolerance.** The bot lab W853
+measured every bot type (Conquest, bots veteran against veteran, Vitzh = 0)
+with a large error (+-290 to +-690, median +-460, 4 to 8 runs per type). The
+table takes value and error (`measured = [[type, value, sd], ...]`) and
+shrinks each value to the mean of its generation (`vt_combat::shrink`,
+normal prior: mean = class value, variance = `prior_tau`^2 + `<class>_sd`^2;
+start = mu + w (x - mu), w = P / (P + sd^2), uncertainty sqrt(P sd^2 /
+(P + sd^2))). `prior_tau` = 420 is the moment estimate of the spread of the
+types around their generation (variance of the deviations 3.8e5 minus the
+mean sd^2 2.1e5); the class values are W853's generation means (Gen 1 +11 +-
+131, Gen 2 -165 +- 120, Gen 3 +76 +- 275): W853 found no grouping that
+explains the data better than none, and the generation is the level the
+server knows. Examples: Maelstrom 1 512 +- 566 -> 461, Prominence M2 783 +-
+455 -> 290, Quasar 718 +- 492 -> 403, Colt 456 +- 316 -> 305. `cap` = 600
+bounds every start and tracked value: 4 to 8 runs per type resolve about
+15 : 1 (some 470 Elo), larger raw values are the calibration's
+extrapolation, and more than 600 per member could not be balanced by the
+bot strength (curve 0..475); after the shrinkage it only cuts Sheepdog
+(-635 -> -600). Unmeasured types (Jaralaccs, round prizes; bots never fly
+them) keep the class value with the prior uncertainty. Tracking moves each
+type by `rate` x sd / `rate_sd_ref` (8 x sd / 300, at most `RATE_MAX`): an
+uncertain type follows faster (Behemoth 9.9, Colt 6.8, an unmeasured Gen 3
+13.4), the reference Vitzh (sd 0) never moves. Tables without `prior_tau`
+(the W852 format) keep one rate for all and cap 2000.
+
+The VT choice has a second, wider tolerance (`vt_tolerance_pp` = 2, user
+wish "rather cheap, efficient models"): the order is (distance beyond the VT
+tolerance, Gen 3, distance beyond the plan tolerance, value sum, weights,
+nearness, draw), so a lineup with fewer Gen 3 that comes within 48..52 % is
+taken before one with more Gen 3 that hits 49.5..50.5 %. Example of W852:
+three players at 1 550 got a Quasar because two Prominence M2 stayed at
+48.7 / 51.2 %; with the tolerance the W852 values give two Prominence M2 at
+51.2 %, the W853 values two Decider Volcanic and a Prominence M1 at 50.2 %.
 
 - **Combat value per VT type** (`vt_combat.rs`): an Elo-like number per VT
   type, Gen 1 = 0. The VT value `+0xA0` is a price (Conquest points, hangar
