@@ -6,7 +6,9 @@
 --
 -- Takes back every ledger row of the identity that is not annulled yet:
 -- subtracts its stats from the leaderboard and its points from the war tide
--- (never below zero), marks the rows annulled, optionally suspends the
+-- (never below zero; exactly what was booked: applied_points; W835: plus the
+-- war points of the bots of its counted bot results, which become
+-- 'annulled'), marks the rows annulled, optionally suspends the
 -- identity (the gateway then refuses it) and writes one audit row.
 -- p_dry_run = true only counts. Returns no row if the identity is unknown.
 --
@@ -97,17 +99,52 @@ BEGIN
             rb  = greatest(w.rb  - s.rb,  0)
         FROM (
             SELECT g.round, (g."map" + (g.turn - 1) * 3)::smallint AS map_id,
-                   coalesce(sum(x.p[1]) FILTER (WHERE g.faction = 'hsd'), 0) AS hsd,
-                   coalesce(sum(x.p[1]) FILTER (WHERE g.faction = 'prf'), 0) AS prf,
-                   coalesce(sum(x.p[1]) FILTER (WHERE g.faction = 'rb'), 0)  AS rb
+                   coalesce(sum(x.p[1]) FILTER (WHERE y.side = 'hsd'), 0) AS hsd,
+                   coalesce(sum(x.p[1]) FILTER (WHERE y.side = 'prf'), 0) AS prf,
+                   coalesce(sum(x.p[1]) FILTER (WHERE y.side = 'rb'), 0)  AS rb
             -- W832: war points after the farm brake (applied_points).
             FROM public.gateway_result g CROSS JOIN LATERAL (SELECT coalesce(g.applied_points, g.points)) AS x(p)
+            -- W835: a JAR report was booked for the side the mercenary fought
+            -- for (the side of his result in the same battle, W820 K03).
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN g.faction = 'jar' THEN
+                           (SELECT u.side FROM public.gateway_result u
+                            WHERE u.battle_id = g.battle_id AND u.player_id = g.player_id AND u.kind = 'user_points'
+                            ORDER BY u.result_id LIMIT 1)
+                       ELSE g.faction END
+            ) AS y(side)
             -- W820: war points waiting for their battle (applied_at NULL)
             -- never reached the war tide.
             WHERE g.result_id = ANY (v_ids) AND g.kind = 'mission_points' AND g.applied_at IS NOT NULL
             GROUP BY g.round, map_id
         ) s
         WHERE w.round = s.round AND w."map" = s.map_id;
+
+        -- W835 (K17): the war points of the bots of the identity's counted bot
+        -- results in the battles of these rows (bot_result_bot.war_points,
+        -- exactly what was booked; same map numbering).
+        UPDATE public.wartide w SET
+            hsd = greatest(w.hsd - s.hsd, 0),
+            prf = greatest(w.prf - s.prf, 0),
+            rb  = greatest(w.rb  - s.rb,  0)
+        FROM (
+            SELECT b.round, (b."map" + (b.turn - 1) * 3)::smallint AS map_id,
+                   coalesce(sum(x.wp) FILTER (WHERE x.side = 'hsd'), 0) AS hsd,
+                   coalesce(sum(x.wp) FILTER (WHERE x.side = 'prf'), 0) AS prf,
+                   coalesce(sum(x.wp) FILTER (WHERE x.side = 'rb'), 0)  AS rb
+            FROM public.bot_result r
+            JOIN public.battle b ON b.battle_id = r.battle_id
+            JOIN public.bot_result_bot bb ON bb.result_id = r.result_id
+            CROSS JOIN LATERAL (SELECT (CASE WHEN bb.side = 0 THEN r.side0 ELSE r.side1 END)::text,
+                                       coalesce(bb.war_points, 0)) AS x(side, wp)
+            WHERE r.identity_id = v_identity AND r.status = 'counted'
+              AND r.battle_id IN (SELECT g.battle_id FROM public.gateway_result g WHERE g.result_id = ANY (v_ids))
+            GROUP BY b.round, map_id
+        ) s
+        WHERE w.round = s.round AND w."map" = s.map_id;
+        UPDATE public.bot_result r SET status = 'annulled'
+        WHERE r.identity_id = v_identity AND r.status = 'counted'
+          AND r.battle_id IN (SELECT g.battle_id FROM public.gateway_result g WHERE g.result_id = ANY (v_ids));
 
         UPDATE public.gateway_result g SET annulled_at = now()
         WHERE g.result_id = ANY (v_ids);

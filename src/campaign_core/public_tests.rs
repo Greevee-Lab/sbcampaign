@@ -50,6 +50,8 @@ pub(super) const KEYS: &[&str] = &[
     "matches", "winner", "note",
     // W531: VTs (names only, never VT ratings).
     "vt", "top_vts", "vts_since",
+    // W835: a battle whose stats were not booked (unpaired, annulled, bots only).
+    "unrated",
 ];
 
 /// Keys of a pilot file (W527).
@@ -59,6 +61,8 @@ const PILOT_KEYS: &[&str] = &[
     "battles", "at", "result", "awards", "category", "rank",
     // W531: VTs per pilot.
     "vt", "vts", "driven", "lost", "favorite_vt", "killed_by_type",
+    // W835.
+    "unrated",
 ];
 
 fn keys(v: &Value, out: &mut BTreeSet<String>) {
@@ -105,6 +109,7 @@ pub(super) fn snapshot() -> Snapshot {
         name: name.map(str::to_owned),
         points: vec![5, 9, 2, 150, 0, if win { 1 } else { 0 }, 1, 0, 0, 0],
         vt: None,
+        rated: true,
     };
     let mut sides = HashMap::new();
     sides.insert("hsd".to_owned(), SideCounts { enlisted: 4, active: 2, last_24h: 300, prev_24h: 100 });
@@ -496,6 +501,7 @@ fn public_document_size_is_bounded() {
             name: Some(format!("Pilot{n:011}")),
             points: vec![9_999_999; 10],
             vt: Some((n % 40) as i16),
+            rated: true,
         })
         .collect();
     // W527: turn 8 (seven closed turns), every listed pilot holds all four award
@@ -522,6 +528,7 @@ fn public_document_size_is_bounded() {
                 name: Some(format!("Pilot{n:011}")),
                 points: vec![9_999_999; 10],
                 vt: Some((n % 40) as i16),
+                rated: true,
             })
         })
         .collect();
@@ -539,6 +546,7 @@ fn public_document_size_is_bounded() {
             name: Some(format!("Pilot{:011}", n % 250)),
             points: vec![9_999_999; 10],
             vt: Some((n % 40) as i16),
+            rated: true,
         })
         .collect();
     // W531: every battle with a VT, 40 types with names beyond the character
@@ -559,6 +567,7 @@ fn public_document_size_is_bounded() {
             name: None,
             points: vec![9_999_999; 10],
             vt: Some(((k / 2) % 40) as i16),
+            rated: true,
         })
         .collect();
     let (doc, files) = build_all(&max, &snap, &mut Placeholders::new(&[1u8; 32], ""));
@@ -607,6 +616,7 @@ fn mrow(n: u128, name: Option<&str>, secs: i64, map: i16, f: &str, win: Option<b
             None => vec![kp],
         },
         vt: None,
+        rated: true,
     }
 }
 
@@ -853,6 +863,7 @@ fn snapshot_with_turns() -> Snapshot {
             name: Some("Ace One".into()),
             points: vec![1, 2, 1, 10 + k, 0, 1, 1, 0, 0, 0],
             vt: None,
+        rated: true,
         })
         .collect();
     snap.sector_counts = vec![(uid(1), 1, 0, 3), (uid(1), 1, 1, 9), (uid(1), 3, 0, 9), (uid(1), 9, 0, 99)];
@@ -1161,8 +1172,9 @@ pub(super) async fn result(
     let annulled_at = if annulled { Some(Utc::now()) } else { None };
     for (kind, points) in [("user_points", stats.to_vec()), ("mission_points", vec![war])] {
         sqlx::query(
-            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, annulled_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::faction, $8, $9)",
+            // W835: booked like the gateway books a result without the pairing (applied_at).
+            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, annulled_at, applied_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::faction, $8, $9, now())",
         )
         .bind(who.1)
         .bind(who.0)

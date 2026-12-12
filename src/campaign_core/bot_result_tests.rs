@@ -625,6 +625,83 @@ async fn db_bot_only_battle_effects() {
     tx.rollback().await.unwrap();
 }
 
+/// Fourth review: an annulment takes back exactly what was booked. A mate
+/// has 5 000 HSD war points in the sector; a farmer's bot-only battle there
+/// (reported 10 000) booked 60 for him + 4 x 60 for his bots = 5 300. Annul
+/// the farmer: 5 000 again (not 0), his bot result is annulled.
+#[tokio::test]
+async fn db_bot_result_annulment_takes_back_what_was_booked() {
+    let Some(pool) = test_pool().await else { return };
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    let cfg = rules();
+    let round = super::battle_tests::own_round();
+    let (mate, foe, farmer) = (uid(), uid(), uid());
+    let ext = (100_000_000 + (farmer.as_u64_pair().1 % 800_000_000)).to_string();
+    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(farmer).execute(&mut *c).await.unwrap();
+    sqlx::query(
+        "INSERT INTO core.identity (identity_id, provider_id, external_id, player_id, verified_by) VALUES ($1, 'steelbound', $2, $1, 'admin')",
+    )
+    .bind(farmer)
+    .bind(&ext)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    let t0 = utc(2027, 5, 3, 6, 0);
+    // The mate's real battle: 5 000 for HSD.
+    report(c, (round, 2, 1), mate, "hsd", "user_points", stats(true, 1), t0).await;
+    report(c, (round, 2, 1), mate, "hsd", "mission_points", vec![5_000], t0).await;
+    report(c, (round, 2, 1), foe, "prf", "user_points", stats(false, 0), t0 + Duration::seconds(5)).await;
+    battle::settle_due_on(c, &cfg, t0 + Duration::seconds(5 + takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    assert_eq!(tide(c, round, 1 + 3).await, (5_000, 0, 0));
+    // The farmer's bot-only battle in the same sector, 20 minutes later.
+    let sides = [PlanSide::Hsd, PlanSide::Prf];
+    let created = t0 + Duration::minutes(10);
+    let (wire, plan) = store_plan(c, farmer, (round, 2, 1), sides, 0, [4, 5], created).await;
+    let at = created + Duration::minutes(10);
+    assert!(bot_result::take_on(c, &identity(farmer), &bot_report(wire, &plan, sides, 1, Winner::Side0), at, &BotRules::default()).await.unwrap().is_ok());
+    report(c, (round, 2, 1), farmer, "hsd", "user_points", stats(true, 2), at).await;
+    let mission = report(c, (round, 2, 1), farmer, "hsd", "mission_points", vec![10_000], at).await;
+    battle::settle_due_on(c, &cfg, at + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    assert_eq!(tide(c, round, 1 + 3).await, (5_300, 0, 0));
+    let applied: Option<Vec<i64>> =
+        sqlx::query_scalar("SELECT applied_points FROM gateway_result WHERE result_id = $1").bind(mission).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(applied, Some(vec![60]), "booked, not reported");
+    // Annul the farmer.
+    let (_, _, users, missions, _): (Uuid, Uuid, i64, i64, bool) =
+        sqlx::query_as("SELECT * FROM annul_identity_results('steelbound', $1, false, false, 'test')").bind(&ext).fetch_one(&mut *c).await.unwrap();
+    assert_eq!((users, missions), (1, 1));
+    assert_eq!(tide(c, round, 1 + 3).await, (5_000, 0, 0), "the mate keeps his points");
+    let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE plan_id = $1").bind(plan.plan_id).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(status, "annulled");
+
+    // Checked on the way: a JAR mercenary's war points (reported as JAR,
+    // booked for the side he fought for) are taken back from that side.
+    let (mate2, jar, foe2) = (uid(), uid(), uid());
+    let jext = (100_000_000 + (jar.as_u64_pair().1 % 800_000_000)).to_string();
+    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(jar).execute(&mut *c).await.unwrap();
+    sqlx::query(
+        "INSERT INTO core.identity (identity_id, provider_id, external_id, player_id, verified_by) VALUES ($1, 'steelbound', $2, $1, 'admin')",
+    )
+    .bind(jar)
+    .bind(&jext)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    let t1 = t0 + Duration::hours(1);
+    report(c, (round, 2, 2), mate2, "hsd", "user_points", stats(true, 1), t1).await;
+    report(c, (round, 2, 2), mate2, "hsd", "mission_points", vec![100], t1).await;
+    report(c, (round, 2, 2), jar, "jar", "user_points", stats(true, 1), t1).await;
+    report(c, (round, 2, 2), jar, "jar", "mission_points", vec![500], t1).await;
+    report(c, (round, 2, 2), foe2, "prf", "user_points", stats(false, 0), t1 + Duration::seconds(5)).await;
+    battle::settle_due_on(c, &cfg, t1 + Duration::seconds(5 + takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    assert_eq!(tide(c, round, 2 + 3).await, (600, 0, 0), "JAR points count for HSD");
+    sqlx::query("SELECT * FROM annul_identity_results('steelbound', $1, false, false, 'test')").bind(&jext).execute(&mut *c).await.unwrap();
+    assert_eq!(tide(c, round, 2 + 3).await, (100, 0, 0), "JAR points taken back from HSD");
+    tx.rollback().await.unwrap();
+}
+
 /// Follow-up review 2: two settlements at the same time (the settle loop and
 /// the turn change) must not both count the 6th bot-only battle of a host:
 /// the cap holds under a per-host lock. Committed data (two connections),
@@ -916,4 +993,21 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     let changes = first.iter().filter(|t| t.change.is_some()).count();
     assert!(changes > 0 && chronicle.contains(&map.regions[first.iter().find_map(|t| t.change).unwrap().region].id));
     tx.rollback().await.unwrap();
+}
+
+/// Fourth review (export, schema 1 additive): an entry whose stats were not
+/// booked (bot-only, unpaired) carries `"unrated": true`; booked entries are
+/// unchanged (no new key).
+#[test]
+fn public_export_marks_unrated_battles() {
+    use super::public::{Placeholders, build};
+    let c = super::public_tests::cfg();
+    let mut snap = super::public_tests::snapshot();
+    assert!(snap.battles.len() >= 2);
+    snap.battles[0].rated = false;
+    let doc = build(&c, &snap, &mut Placeholders::new(&[7u8; 32], &c.season));
+    let battles = doc["battles"].as_array().unwrap();
+    let marked: Vec<bool> = battles.iter().map(|b| b.get("unrated").is_some()).collect();
+    assert_eq!(marked.iter().filter(|m| **m).count(), 1, "{battles:?}");
+    assert!(battles.iter().filter(|b| b.get("unrated").is_some()).all(|b| b["unrated"] == true));
 }

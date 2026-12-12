@@ -23,7 +23,8 @@
 -- settled (campaign_core/battle.rs); then 'counted' (the bots count in that
 -- battle: pairing, war points, Elo anchors) or 'rejected' (cross-check with
 -- the humans' reports failed; audit row), 'unmatched' when no battle of the
--- host came in time. Fallback results (no plan) are refused at the gateway
+-- host came in time; 'annulled' when the host's results were annulled
+-- (annul_identity_results takes the bots' war points back too). Fallback results (no plan) are refused at the gateway
 -- and never stored.
 --
 -- Campaign data (schema public): a season reset empties it. Players by value
@@ -59,7 +60,7 @@ CREATE TABLE bot_result (
     -- No human opponent reported (the bots were a party of the pairing).
     bot_only        boolean     NOT NULL DEFAULT false,
     status          text        NOT NULL DEFAULT 'pending'
-                                CHECK (status IN ('pending', 'counted', 'rejected', 'unmatched')),
+                                CHECK (status IN ('pending', 'counted', 'rejected', 'unmatched', 'annulled')),
     battle_id       bigint      REFERENCES battle (battle_id) ON DELETE SET NULL,
     -- Short reason code of 'rejected' / 'unmatched'.
     note            text,

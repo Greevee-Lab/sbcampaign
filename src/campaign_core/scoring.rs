@@ -118,12 +118,15 @@ pub fn braked_war_points(points: i64, n: u32) -> i64 {
     economy::farm_points(points, n)
 }
 
-/// Note the applied war points of a mission_points report.
+/// Note the applied war points of a mission_points report. W835:
+/// `applied_points` is always what was booked (also without a farm brake
+/// number, e.g. the fixed war points of a bot-only battle), so an annulment
+/// takes back exactly that.
 pub async fn mark_war_points(tx: &mut PgConnection, result_id: i64, points: i64, n: Option<u32>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE gateway_result SET applied_at = $2, applied_points = $3, farm_n = $4 WHERE result_id = $1")
         .bind(result_id)
         .bind(now)
-        .bind(n.map(|_| vec![points]))
+        .bind(vec![points])
         .bind(n.map(|n| n.min(i16::MAX as u32) as i16))
         .execute(&mut *tx)
         .await?;

@@ -507,6 +507,11 @@ W531: `battles[].vt`, `matches[].sides[].pilots[].vt`, pilot files
 3), `vts_since` (UTC day of the first recorded sortie or `null`), pilot files
 `vts[] {vt, driven, lost, wins, kills, points}`, `favorite_vt {vt, battles} |
 null`, `killed_by_type[] {vt, kills}`.
+W835: `battles[].unrated` and pilot files `battles[].unrated` (`true` only for
+a result whose stats were never booked for the rankings: unpaired, annulled
+battle, battle against bots only; absent otherwise); the battle entries show
+the booked stats where there are booked ones; `trend` counts booked war
+points (and those of counted bot results); `vts[]` reads booked results only.
 
 Pilot profiles, turn reports, awards (W527):
 

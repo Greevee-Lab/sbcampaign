@@ -456,7 +456,8 @@ without a human opponent, so they count for nothing that rests on them):
 | Claims, active pilots, underdog activity | yes | no | no |
 | Farm brake count | yes | no (the cap of 6 ends before the brake at 7) | no |
 | Mission pay check (K02): enemy bot VTs | yes | yes | yes |
-| Public export schema 1 (`battles[]`, `matches[]`) | every report, as before | as before | as before |
+| Public export schema 1 | booked stats | entry marked `"unrated": true`, raw numbers, not in the VT statistics | as bot-only |
+| Annulment of the host (`annul_identity_results`) | takes back what was booked | his fixed war points and his bots' war points; bot result `annulled` | nothing was booked |
 
 Views: `battle_scored` / `battle_scored_pilot` hold the scored battles with a
 human on both sides (`NOT bot_only AND ranked`); `battle_counted_pilot` also
@@ -464,7 +465,27 @@ the bot-only battles up to the cap (`ranked`); the Elo reads the battle
 tables. The purchase limits count bot-only battles because they are real
 missions of at least 5 minutes: six of them alone never lift the weak Gen 2
 limit above its floor ((6 + 1) / 3 = 2, at most 2 owned) and add at most 3
-Jaralaccs N purchases per turn, each paid with supply points.
+Jaralaccs N purchases per turn, each paid with supply points. **Decision
+(coordinator 12.12.):** the purchase limits add bot-only and human battles
+on purpose; bot battles are play, the cap and the 5-minute minimum bound
+them.
+
+**Annulment** takes back exactly what was booked: `applied_points` of every
+war point report is the booked value (after the farm brake, or the fixed
+value of a bot-only battle; W835: also without a farm brake number, before
+it stayed NULL and the raw report was subtracted), reports that were never
+booked (unpaired, over the cap) are not subtracted, a JAR mercenary's war
+points are subtracted from the side he fought for (W835 fix: before, they
+were not subtracted at all), and the war points of the bots of the
+identity's counted bot results are subtracted too (`bot_result_bot.war_points`).
+
+**Public export schema 1 (additive):** battle entries (`battles[]`, pilot
+files) show the booked stats (`applied_points`) where there are booked ones;
+an entry whose stats were never booked (unpaired, annulled battle, bot-only)
+gets `"unrated": true` (the key is absent otherwise, so the files of a
+campaign without the pairing do not change). The war point trend
+(`last_24h`/`prev_24h`) counts booked war points plus the bots' war points;
+the VT statistics per pilot read booked results only.
 
 War points per bot are fixed, never derived from the host's report: `[campaign]
 bot_win_war_points` for a winning bot (default 60: live data 26.11.2026,
