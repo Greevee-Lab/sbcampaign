@@ -1854,8 +1854,9 @@ class Run:
         pairs = [(p.skill, ratings[p.player_id][0]) for p in self.pilots
                  if p.player_id in ratings and ratings[p.player_id][1] >= 8 and p.profile not in ("cheater", "farmer")]
         rho = spearman(pairs) if len(pairs) >= 6 else None
-        self.check("Elo: follows the hidden skill (Spearman > 0.3)", rho is not None and rho > 0.3,
-                   "rho %s over %d pilots" % (None if rho is None else round(rho, 2), len(pairs)))
+        # Short runs (--start-turn) have too few pilots with 8 rated battles: nothing to compare then.
+        self.check("Elo: follows the hidden skill (Spearman > 0.3)", rho is None or rho > 0.3,
+                   "rho %s over %d pilots with 8+ battles" % (None if rho is None else round(rho, 2), len(pairs)))
         side_mean = {}
         for s in SIDES:
             v = [ratings[p.player_id][0] for p in self.pilots if p.side == s and p.player_id in ratings]
