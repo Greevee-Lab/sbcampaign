@@ -465,9 +465,10 @@ async fn db_bot_result_taken_once_and_counted() {
     let bots = bot_result::counted_for(c, battle_id).await.unwrap().unwrap();
     assert_eq!((bots.count, bots.sides.clone()), ([2, 3], ["hsd".to_owned(), "prf".to_owned()]));
     assert_eq!(bots.strength, [plan.sides[0].bot_strength, plan.sides[1].bot_strength]);
-    // The battle counts as a rated battle of the host (awards, claims, Elo).
+    // A bot-only battle: counted for the purchase limits, not for awards or claims (third review).
     let rated: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
-    assert_eq!(rated, 1);
+    let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_counted_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!((rated, counted), (0, 1));
 
     // A second plan: the host claims the win in his report, the bots say PRF won.
     let (wire2, plan2) = store_plan(c, host, (round, 3, 2), sides, 0, [2, 3], t0 + Duration::hours(1)).await;
@@ -539,8 +540,10 @@ async fn db_bot_result_single_host_cannot_farm() {
         let full = i.min(5) + 1;
         assert_eq!(tide_now, (full * (60 + 4 * 60), 0, 0), "battle {i}: host 60 (not 10 000) + 4 bots x 60; nothing over the cap");
     }
-    let ranked_battles: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
-    assert_eq!(ranked_battles, 6, "over the cap: no awards, claims, underdog activity");
+    let scored: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_scored_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(scored, 0, "bot-only battles: no awards, round rank, claims, underdog activity");
+    let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_counted_pilot WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(counted, 6, "purchase limits count the battles up to the cap");
     let note: Option<String> = sqlx::query_scalar("SELECT note FROM bot_result WHERE battle_id = $1").bind(ids[6]).fetch_one(&mut *c).await.unwrap();
     assert_eq!(note.as_deref(), Some("over_cap"));
     let dropped: i64 = sqlx::query_scalar(
@@ -564,6 +567,64 @@ async fn db_bot_result_single_host_cannot_farm() {
     tx.rollback().await.unwrap();
 }
 
+/// Third review: what a bot-only battle does (FORK.md "Bot results").
+/// A solo host with 4 bots against 5 bots reports absurd stats and 10 000
+/// war points and wins: fixed 60 + 4 x 60 war points, the Elo with bot
+/// anchors, one battle for the purchase limits; nothing in the ranking
+/// (leaderboard), turn awards, round rank, claims or underdog activity.
+#[tokio::test]
+async fn db_bot_only_battle_effects() {
+    use super::{awards, economy};
+    let Some(pool) = test_pool().await else { return };
+    let core = super::tests::core_pool(&pool).await;
+    let host = uid();
+    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(host).execute(&core).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    account(c, host, "hsd").await;
+    let cfg = rules();
+    let round = super::battle_tests::own_round();
+    let sides = [PlanSide::Hsd, PlanSide::Prf];
+    let t0 = utc(2027, 4, 26, 6, 0);
+    let (wire, plan) = store_plan(c, host, (round, 2, 1), sides, 0, [4, 5], t0).await;
+    let at = t0 + Duration::minutes(8);
+    assert!(bot_result::take_on(c, &identity(host), &bot_report(wire, &plan, sides, 1, Winner::Side0), at, &BotRules::default()).await.unwrap().is_ok());
+    // hits, shots, kills, kill points, losses, win, mission, base captures, captures, last
+    let absurd = vec![100_000, 100_000, 0, 100_000, 100_000, 1, 1, 50, 50, 100_000];
+    report(c, (round, 2, 1), host, "hsd", "user_points", absurd, at).await;
+    report(c, (round, 2, 1), host, "hsd", "mission_points", vec![10_000], at).await;
+    battle::settle_due_on(c, &cfg, at + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
+    let (id, outcome, ranked, bot_only, elo): (i64, String, bool, bool, Option<String>) =
+        sqlx::query_as("SELECT battle_id, outcome, ranked, bot_only, elo FROM battle WHERE round = $1").bind(round).fetch_one(&mut *c).await.unwrap();
+    assert_eq!((outcome.as_str(), ranked, bot_only, elo.as_deref()), ("scored", true, true, Some("due")));
+    // War: fixed 60 for the host (not 10 000) + 4 bots x 60.
+    assert_eq!(tide(c, round, 1 + 3).await, (300, 0, 0));
+    // Ranking/statistics: nothing booked.
+    let lb: i64 = sqlx::query_scalar("SELECT count(*) FROM leaderboard WHERE xuid = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(lb, 0, "no ranking points");
+    // Turn awards, round rank, claims, underdog: the battle is not there.
+    assert!(!awards::turn_stats(c, round, 2).await.unwrap().iter().any(|s| s.player == host));
+    awards::turn_awards(c, round, 2).await.unwrap();
+    let places: i64 = sqlx::query_scalar("SELECT count(*) FROM award_place WHERE player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(places, 0);
+    assert!(!awards::round_entries(c, round).await.unwrap().iter().any(|e| e.player == host));
+    assert!(!economy::rated_battles_by_pilot(c, round, 2).await.unwrap().iter().any(|r| r.0 == host), "no claim activity");
+    assert!(economy::rated_battles_by_side(c, round, 2).await.unwrap().is_empty(), "no underdog activity");
+    // Purchase limits: one battle.
+    assert_eq!(economy::rated_battles(c, host, crate::client::Faction::Hsd, round, 2).await.unwrap(), 1);
+    // Elo with bot anchors.
+    battle::rate_due_on(c, &core, super::bot_strength::table()).await.unwrap();
+    let ev: (Option<Uuid>, f64) = sqlx::query_as("SELECT plan_id, result FROM rating_event WHERE player_id = $1 AND battle_id = $2")
+        .bind(host)
+        .bind(id)
+        .fetch_one(&core)
+        .await
+        .unwrap();
+    assert_eq!(ev, (Some(plan.plan_id), 1.0));
+    tx.rollback().await.unwrap();
+}
+
 /// Follow-up review 2: two settlements at the same time (the settle loop and
 /// the turn change) must not both count the 6th bot-only battle of a host:
 /// the cap holds under a per-host lock. Committed data (two connections),
@@ -571,6 +632,7 @@ async fn db_bot_result_single_host_cannot_farm() {
 #[tokio::test]
 async fn db_bot_result_cap_holds_with_parallel_settlements() {
     let Some(pool) = test_pool().await else { return };
+    let _p = super::bot_plan_tests::PLAN_DB.lock().await;
     let cfg = rules();
     let round = super::battle_tests::own_round();
     let host = uid();

@@ -440,9 +440,33 @@ win). Rejected: status `rejected`, audit row
 `bot_result_rejected`, the battle is settled as without it. No battle in
 time: `unmatched` (audit row).
 
-**A counted result:** the battle is scored with the bots, so it counts like
-any scored battle (meta map, awards, claims, underdog activity, Elo). War
-points per bot are fixed, never derived from the host's report: `[campaign]
+**A counted result:** the battle is scored with the bots. What it does
+depends on whether a human fought on the other side (third review, decision
+of the coordinator 12.12.: nobody checks the humans' own stats in a battle
+without a human opponent, so they count for nothing that rests on them):
+
+| Effect | Bots and humans on both sides | Bot-only (no human opponent), up to the cap | Bot-only above the cap |
+|---|---|---|---|
+| Pairing / outcome of the battle | yes | yes (bot side is a party) | yes |
+| War points (war tide, sector wins, meta map) | humans as reported, bots fixed | fixed for everybody: win `bot_win_war_points` (60), else `bot_loss_war_points` (0) | none |
+| Internal Elo (bot anchors of the plan) | yes | yes | yes |
+| Battle count of the purchase limits (K07) | yes | yes (`battle_counted_pilot`) | no |
+| Ranking / statistics points (leaderboard, war leaderboard) | yes | no | no |
+| Turn awards, round rank, round prizes | yes | no | no |
+| Claims, active pilots, underdog activity | yes | no | no |
+| Farm brake count | yes | no (the cap of 6 ends before the brake at 7) | no |
+| Mission pay check (K02): enemy bot VTs | yes | yes | yes |
+| Public export schema 1 (`battles[]`, `matches[]`) | every report, as before | as before | as before |
+
+Views: `battle_scored` / `battle_scored_pilot` hold the scored battles with a
+human on both sides (`NOT bot_only AND ranked`); `battle_counted_pilot` also
+the bot-only battles up to the cap (`ranked`); the Elo reads the battle
+tables. The purchase limits count bot-only battles because they are real
+missions of at least 5 minutes: six of them alone never lift the weak Gen 2
+limit above its floor ((6 + 1) / 3 = 2, at most 2 owned) and add at most 3
+Jaralaccs N purchases per turn, each paid with supply points.
+
+War points per bot are fixed, never derived from the host's report: `[campaign]
 bot_win_war_points` for a winning bot (default 60: live data 26.11.2026,
 every won match brought its side 60), `bot_loss_war_points` otherwise
 (default 0); with the farm brake of the host's battle number in the sector

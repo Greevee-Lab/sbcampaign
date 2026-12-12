@@ -563,6 +563,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 Ok(bd) => {
                     bot_only = !bd.bot_parties.is_empty();
                     if bot_only {
+                        sqlx::query("UPDATE battle SET bot_only = true WHERE battle_id = $1").bind(battle_id).execute(&mut *tx).await?;
                         // One settlement per host at a time: two parallel
                         // settlements must not both see the same count.
                         sqlx::query("SELECT pg_advisory_xact_lock(8351, hashtext($1::text))").bind(b.host).execute(&mut *tx).await?;
@@ -618,7 +619,9 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     // (reports that waited for the settlement, scoring::deferred), and the
     // JAR underdog bonus. `farm_n`: battle number per reporting pilot.
     let mut farm_n: Vec<(Uuid, u32)> = Vec::new();
-    if d.outcome == Outcome::Scored && ranked {
+    // W835: not in a bot-only battle: nobody checks the humans' own stats
+    // there (no ranking points, no JAR bonus).
+    if d.outcome == Outcome::Scored && ranked && !bot_only {
         for (i, u) in users.iter().enumerate() {
             if !u.applied {
                 let n = super::scoring::apply_user_points(&mut tx, u.result_id, u.player_id, &u.faction, (round, turn, map), &u.points, now).await?;

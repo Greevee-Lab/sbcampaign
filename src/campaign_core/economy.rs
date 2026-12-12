@@ -624,12 +624,16 @@ async fn book(
 // ---------------------------------------------------------------------------
 // Rated battles (interface to W820/K01)
 
-/// Rated battles of a pilot on a side in (round, turn).
+/// Rated battles of a pilot on a side in (round, turn), for the purchase
+/// limits (K07).
 ///
-/// W829: the scored battles of the result pairing (W820/K01, view
-/// `battle_scored_pilot`): settled, paired, not annulled; one row per battle
-/// and pilot. Counted on the side the pilot played (`faction`; a JAR pilot's
-/// battles count for JAR, whichever side he fought for).
+/// W829: the scored battles of the result pairing (W820/K01): settled,
+/// paired, not annulled; one row per battle and pilot. Counted on the side
+/// the pilot played (`faction`; a JAR pilot's battles count for JAR,
+/// whichever side he fought for). W835: with the bot-only battles up to the
+/// cap (view `battle_counted_pilot`): a real battle against bots of at least
+/// 5 minutes; 6 of them alone never lift the weak Gen 2 limit above its
+/// floor ((6 + 1) / 3 = 2) and add at most 3 Jaralaccs N purchases.
 pub async fn rated_battles(
     c: &mut PgConnection,
     player: Uuid,
@@ -638,7 +642,7 @@ pub async fn rated_battles(
     turn: i16,
 ) -> Result<u32, sqlx::Error> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM battle_scored_pilot
+        "SELECT count(*) FROM battle_counted_pilot
          WHERE player_id = $1 AND faction = $2 AND round = $3 AND turn = $4",
     )
     .bind(player)

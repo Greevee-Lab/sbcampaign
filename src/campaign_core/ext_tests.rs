@@ -327,6 +327,7 @@ fn rules_on() -> &'static super::checks::ServerChecks {
 fn db_ext_k17_plan_result_battle_elo() {
     globals_runtime().block_on(async {
         let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
         let core = test_core(&pool).await.with_checks(rules_on());
         let core_pool = core.core_pool().clone();
         let gw = new_gateway(core, generous_limits());

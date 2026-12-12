@@ -83,18 +83,26 @@ CREATE TABLE bot_result_bot (
     PRIMARY KEY (result_id, idx)
 );
 
--- K17 cap (W835, decision of the coordinator): bot-only battles of a host
--- count fully up to [campaign] bot_only_battles_per_turn per turn; above it
--- the battle is still scored for the Elo (bot anchors), but not ranked: no
--- war points, no ranking points, no awards, claims or underdog activity.
--- The views of the scored battles (W820) show ranked battles only; the Elo
--- reads the battle tables itself.
+-- K17 (W835, decisions of the coordinator 12.12.): a bot-only battle (no
+-- human opponent reported, the bots were a party) counts only for the fixed
+-- war points, the war (sector wins), the Elo (bot anchors) and the battle
+-- count of the purchase limits; never for ranking/statistics points, turn
+-- awards, round rank, claims or underdog activity (the humans' own stats are
+-- not checked by anybody). Up to [campaign] bot_only_battles_per_turn per
+-- host and turn; above it not even war points or the purchase count
+-- (ranked = false), the Elo still.
+--   battle_scored / battle_scored_pilot: scored battles with a human on both
+--     sides (awards, round rank, claims, underdog, farm brake);
+--   battle_counted_pilot: also the bot-only battles up to the cap (battle
+--     count of the purchase limits);
+--   the Elo reads the battle tables itself.
 ALTER TABLE battle ADD COLUMN ranked boolean NOT NULL DEFAULT true;
+ALTER TABLE battle ADD COLUMN bot_only boolean NOT NULL DEFAULT false;
 
 CREATE OR REPLACE VIEW battle_scored AS
 SELECT b.battle_id, b.round, b.turn, b."map", b.opened_at, b.settled_at, b.winner, b.draw, b.note
 FROM battle b
-WHERE b.outcome = 'scored' AND b.ranked;
+WHERE b.outcome = 'scored' AND b.ranked AND NOT b.bot_only;
 
 CREATE OR REPLACE VIEW battle_scored_pilot AS
 SELECT b.battle_id, b.round, b.turn, b."map", b.settled_at,
@@ -104,6 +112,13 @@ SELECT b.battle_id, b.round, b.turn, b."map", b.settled_at,
 FROM battle b
 JOIN gateway_result g ON g.battle_id = b.battle_id AND g.kind = 'user_points' AND g.annulled_at IS NULL
 LEFT JOIN battle_vt v ON v.result_id = g.result_id
+WHERE b.outcome = 'scored' AND b.ranked AND NOT b.bot_only;
+
+CREATE VIEW battle_counted_pilot AS
+SELECT b.battle_id, b.round, b.turn, b."map", b.settled_at, b.bot_only,
+       g.result_id, g.player_id, g.identity_id, g.faction, g.side
+FROM battle b
+JOIN gateway_result g ON g.battle_id = b.battle_id AND g.kind = 'user_points' AND g.annulled_at IS NULL
 WHERE b.outcome = 'scored' AND b.ranked;
 
 -- W835 (review of the extension channel, M1): side_counts reads accepted game

@@ -385,9 +385,14 @@ fn calibration_summary() {
 
 // ---- Database ----------------------------------------------------------------
 
+/// W835: tests that commit bot plans and Elo events of the current week hold
+/// this lock, so the calibration report sees a stable week.
+pub(super) static PLAN_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn db_bot_plan_is_stored_and_recomputed() {
     let Some(pool) = test_pool().await else { return };
+    let _p = PLAN_DB.lock().await;
     let core = core_pool(&pool).await;
     let (_, turn, _) = current_turn(&pool).await.unwrap();
     let turn = u16::try_from(turn).unwrap();
@@ -472,6 +477,7 @@ fn unique() -> u64 {
 #[tokio::test]
 async fn db_calibration_report_is_written_for_admins() {
     let Some(pool) = test_pool().await else { return };
+    let _p = PLAN_DB.lock().await;
     let core = core_pool(&pool).await;
     let (_, turn, _) = current_turn(&pool).await.unwrap();
     let tag = unique();
