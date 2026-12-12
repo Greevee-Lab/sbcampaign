@@ -220,6 +220,8 @@ pub struct TradeBoardView {
     pub max_open: u32,
     pub vts: Vec<TradeVtView>,
     pub offers: Vec<TradeOfferView>,
+    /// Hangar value per VT type (type, value), the configured table.
+    pub values: Vec<(u32, u32)>,
 }
 
 impl TradeBoardView {
@@ -236,6 +238,7 @@ impl TradeBoardView {
             max_open: 0,
             vts: Vec::new(),
             offers: Vec::new(),
+            values: Vec::new(),
         }
     }
 }

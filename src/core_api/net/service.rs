@@ -620,6 +620,7 @@ pub fn trade_board_pb(v: TradeBoardView) -> pb::GetTradeBoardResponse {
                 reason: o.reason,
             })
             .collect(),
+        values: v.values.into_iter().map(|(vt_type, space)| pb::TradeValue { vt_type, space }).collect(),
     }
 }
 

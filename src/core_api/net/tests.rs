@@ -203,6 +203,7 @@ impl TradeCore for MemoryCore {
         }
         let mut v = TradeBoardView::empty(PilotState::Ok);
         (v.round, v.turn, v.open, v.side, v.capacity, v.max_open) = (2, 3, true, "hsd".into(), 600, 5);
+        v.values = vec![(1, 15)];
         for (h, from, give, want, open) in &s.offers {
             if !open {
                 continue;
@@ -1150,6 +1151,7 @@ async fn trade_calls_check_arguments_keys_scopes_and_leak_no_ids() {
         let board = call(&srv, b, Some("steelnet"), method::GET_TRADE_BOARD, json!({"externalId": "43"})).await.unwrap();
         assert_eq!(board["offers"][0]["handle"], json!(handle));
         assert_eq!(board["offers"][0]["fromName"], json!("Pilot"));
+        assert_eq!(board["values"], json!([{"vtType": 1, "space": 15}]));
         let text = board.to_string();
         for leak in ["playerId", "identityId", "xuid", "fromPlayer", "taker", "elo", "audit"] {
             assert!(!text.contains(leak), "{b:?}: board must not carry {leak}: {text}");

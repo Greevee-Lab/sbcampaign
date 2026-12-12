@@ -240,6 +240,14 @@ message GetTradeBoardResponse {
   // Others' open offers (at most 100, oldest first), then the own ones (at
   // most 20, newest first).
   repeated TradeOffer offers = 11;
+  // Hangar value per VT type (the configured table, game data; the launcher
+  // offers only wanted types within 30 % of the VT given).
+  repeated TradeValue values = 12;
+}
+
+message TradeValue {
+  uint32 vt_type = 1;
+  uint32 space = 2;
 }
 
 message CreateTradeOfferRequest {

@@ -432,6 +432,7 @@ async fn db_market_lookup_read_only_suspended_and_rules() {
     let v = on.trade_board(Provider::Steelbound, &ext).await.unwrap();
     assert_eq!(v.state, PilotState::Ok);
     assert!(v.vts.is_empty() && v.offers.iter().all(|o| !o.own));
+    assert!(v.values.contains(&(15, 85)) && v.values.contains(&(0, 15)) && !v.values.iter().any(|&(t, _)| t == 4));
     let o = on.trade_create(Provider::Steelbound, &ext, (0, 1), 1).await.unwrap();
     assert!(["no_turn", "wrong_side"].contains(&o.status), "{o:?}");
     assert!(o.player_id.is_some() && o.handle.is_empty());

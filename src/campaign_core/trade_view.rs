@@ -145,6 +145,7 @@ impl TradeCore for SbCampaignCore {
                     }
                 })
                 .collect(),
+            values: (0..32i16).filter_map(|t| hangar::space(t).map(|v| (t as u32, v))).collect(),
         })
     }
 
