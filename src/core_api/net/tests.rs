@@ -14,7 +14,10 @@ use crate::{
     core_api::{
         Provider,
         names::{self, BlockedTerm, NameFacts, NamePolicy, NameStatus, PlayerNameState, Verdict},
-        pilot::{ChooseOutcome, ClaimView, PilotCampaign, PilotCampaignCore, PilotState},
+        pilot::{
+            ChooseOutcome, ClaimView, PilotCampaign, PilotCampaignCore, PilotState, TradeBoardView, TradeCore,
+            TradeOfferView, TradeOutcome,
+        },
         profile::{
             AccessRecord, AuditEntry, IdempotencyClaim, IdentityView, PlayerView, ProfileCore, SetNameOutcome,
             StoreError,
@@ -64,6 +67,10 @@ struct MemState {
     insignia_enabled: bool,
     /// W838: carry-over choices (player -> picks).
     carried: HashMap<Uuid, Vec<(i16, i64)>>,
+    /// W850: trade offers (handle -> (offering player, give, want, open)).
+    offers: Vec<(Uuid, Uuid, (i16, i64), i16, bool)>,
+    /// W850: completed swaps (offer handle, acceptor, serial).
+    swaps: Vec<(Uuid, Uuid, i64)>,
 }
 
 #[derive(Default)]
@@ -178,6 +185,92 @@ impl PilotCampaignCore for MemoryCore {
             "ok"
         };
         Ok(ChooseOutcome { status, identity_id: Some(iid), player_id: Some(pid) })
+    }
+}
+
+/// W850: the trade market of the in-memory store: offers by handle, one
+/// acceptance per offer, no rules beyond "not one's own" (the rules are the
+/// database store's, `campaign_core::trade_market_tests`).
+impl TradeCore for MemoryCore {
+    async fn trade_board(&self, provider: Provider, external_id: &str) -> Result<TradeBoardView, StoreError> {
+        let s = self.s.lock().unwrap();
+        let canonical = provider.canonical_external_id(external_id)?;
+        let Some(&(_, pid, suspended)) = s.identities.get(&(provider, canonical)) else {
+            return Ok(TradeBoardView::empty(PilotState::NoPlayer));
+        };
+        if suspended {
+            return Ok(TradeBoardView::empty(PilotState::Suspended));
+        }
+        let mut v = TradeBoardView::empty(PilotState::Ok);
+        (v.round, v.turn, v.open, v.side, v.capacity, v.max_open) = (2, 3, true, "hsd".into(), 600, 5);
+        v.values = vec![(1, 15)];
+        for (h, from, give, want, open) in &s.offers {
+            if !open {
+                continue;
+            }
+            v.offers.push(TradeOfferView {
+                handle: h.simple().to_string(),
+                side: "hsd".into(),
+                give_type: give.0 as u32,
+                give_space: 15,
+                want_type: *want as u32,
+                want_space: 15,
+                from_name: if *from == pid { String::new() } else { "Pilot".into() },
+                own: *from == pid,
+                created_at: 1,
+                expires_at: 2,
+                state: "open".into(),
+                reason: String::new(),
+            });
+        }
+        Ok(v)
+    }
+
+    async fn trade_create(&self, provider: Provider, external_id: &str, give: (i16, i64), want_type: i16) -> Result<TradeOutcome, StoreError> {
+        let mut s = self.s.lock().unwrap();
+        let canonical = provider.canonical_external_id(external_id)?;
+        let Some(&(iid, pid, _)) = s.identities.get(&(provider, canonical)) else {
+            return Ok(TradeOutcome { status: "no_player", handle: String::new(), identity_id: None, player_id: None });
+        };
+        let h = det_uuid(&["offer", &s.offers.len().to_string()]);
+        s.offers.push((h, pid, give, want_type, true));
+        Ok(TradeOutcome { status: "ok", handle: h.simple().to_string(), identity_id: Some(iid), player_id: Some(pid) })
+    }
+
+    async fn trade_withdraw(&self, provider: Provider, external_id: &str, handle: Uuid) -> Result<TradeOutcome, StoreError> {
+        let mut s = self.s.lock().unwrap();
+        let canonical = provider.canonical_external_id(external_id)?;
+        let Some(&(iid, pid, _)) = s.identities.get(&(provider, canonical)) else {
+            return Ok(TradeOutcome { status: "no_player", handle: String::new(), identity_id: None, player_id: None });
+        };
+        let status = match s.offers.iter_mut().find(|o| o.0 == handle && o.1 == pid && o.4) {
+            Some(o) => {
+                o.4 = false;
+                "ok"
+            }
+            None => "no_offer",
+        };
+        Ok(TradeOutcome { status, handle: String::new(), identity_id: Some(iid), player_id: Some(pid) })
+    }
+
+    async fn trade_accept(&self, provider: Provider, external_id: &str, handle: Uuid, serial: i64) -> Result<TradeOutcome, StoreError> {
+        let mut s = self.s.lock().unwrap();
+        let canonical = provider.canonical_external_id(external_id)?;
+        let Some(&(iid, pid, _)) = s.identities.get(&(provider, canonical)) else {
+            return Ok(TradeOutcome { status: "no_player", handle: String::new(), identity_id: None, player_id: None });
+        };
+        let status = match s.offers.iter_mut().find(|o| o.0 == handle && o.4) {
+            Some(o) if o.1 == pid => "own_offer",
+            Some(o) => {
+                o.4 = false;
+                "ok"
+            }
+            None => "no_offer",
+        };
+        if status == "ok" {
+            s.swaps.push((handle, pid, serial));
+        }
+        Ok(TradeOutcome { status, handle: String::new(), identity_id: Some(iid), player_id: Some(pid) })
     }
 }
 
@@ -565,6 +658,10 @@ async fn call(srv: &TestServer, b: Binding, client: Option<&str>, m: &str, req: 
                 method::SET_IDENTITY_SUSPENDED => go!(A<Ch>, set_identity_suspended, pb::SetIdentitySuspendedRequest),
                 method::GET_PILOT_CAMPAIGN => go!(C<Ch>, get_pilot_campaign, pb::GetPilotCampaignRequest),
                 method::CHOOSE_CARRYOVER => go!(C<Ch>, choose_carryover, pb::ChooseCarryoverRequest),
+                method::GET_TRADE_BOARD => go!(C<Ch>, get_trade_board, pb::GetTradeBoardRequest),
+                method::CREATE_TRADE_OFFER => go!(C<Ch>, create_trade_offer, pb::CreateTradeOfferRequest),
+                method::WITHDRAW_TRADE_OFFER => go!(C<Ch>, withdraw_trade_offer, pb::WithdrawTradeOfferRequest),
+                method::ACCEPT_TRADE_OFFER => go!(C<Ch>, accept_trade_offer, pb::AcceptTradeOfferRequest),
                 _ => unreachable!(),
             }
         }
@@ -600,6 +697,10 @@ fn contract_compiles_and_matches_the_method_table() {
         method::SET_IDENTITY_SUSPENDED,
         method::GET_PILOT_CAMPAIGN,
         method::CHOOSE_CARRYOVER,
+        method::GET_TRADE_BOARD,
+        method::CREATE_TRADE_OFFER,
+        method::WITHDRAW_TRADE_OFFER,
+        method::ACCEPT_TRADE_OFFER,
     ];
     expected.sort();
     assert_eq!(methods, expected);
@@ -978,4 +1079,110 @@ async fn choose_carryover_checks_picks_key_and_scope() {
     let outcomes: Vec<&str> = rows.iter().map(|a| a.outcome.as_str()).collect();
     assert!(outcomes.contains(&"ok") && outcomes.contains(&"decided") && outcomes.contains(&"no_player"), "{outcomes:?}");
     assert!(rows.iter().filter(|a| a.outcome == "ok").all(|a| a.player_id.is_some()), "the audit names the pilot");
+}
+
+// ---- W850: trade market ------------------------------------------------------------
+
+#[tokio::test]
+async fn trade_calls_check_arguments_keys_scopes_and_leak_no_ids() {
+    let srv = start(Arc::new(pki())).await;
+    for who in ["42", "43"] {
+        call(&srv, Binding::Json, Some("steelnet"), method::RESOLVE_IDENTITY, json!({"externalId": who})).await.unwrap();
+    }
+    let create = |key: &str, ext: &str, give_type: Value, serial: Value, want: Value| {
+        json!({"externalId": ext, "giveType": give_type, "giveSerial": serial, "wantType": want, "idempotencyKey": key})
+    };
+    for b in BOTH {
+        let tag = format!("{b:?}").to_lowercase();
+        let k = |n: u32| format!("trade-{tag}-{n:04}");
+        // Bad input never reaches the store.
+        let bad_creates = [
+            (json!(4), json!("5"), json!(1)),
+            (json!(32), json!("5"), json!(1)),
+            (json!(1), json!("0"), json!(1)),
+            (json!(1), json!("-1"), json!(1)),
+            (json!(1), json!("2147483648"), json!(1)),
+            (json!(1), json!("5"), json!(4)),
+            (json!(1), json!("5"), json!(70000)),
+        ];
+        for (n, (t, s, w)) in bad_creates.into_iter().enumerate() {
+            let r = call(&srv, b, Some("steelnet"), method::CREATE_TRADE_OFFER, create(&k(n as u32), "42", t.clone(), s.clone(), w.clone())).await;
+            assert_eq!(r, Err("invalid_argument".into()), "{b:?} {t} {s} {w}");
+        }
+        for (n, h) in ["", "abc", "0123456789ABCDEF0123456789abcdef", "01234567-89ab-cdef-0123-456789abcdef", "0123456789abcdef0123456789abcdeg",
+                       "0123456789abcdef0123456789abcdef0"].into_iter().enumerate() {
+            let r = call(&srv, b, Some("steelnet"), method::ACCEPT_TRADE_OFFER,
+                json!({"externalId": "43", "handle": h, "giveSerial": "7", "idempotencyKey": k(20 + n as u32)})).await;
+            assert_eq!(r, Err("invalid_argument".into()), "{b:?} accept handle {h:?}");
+            let r = call(&srv, b, Some("steelnet"), method::WITHDRAW_TRADE_OFFER,
+                json!({"externalId": "42", "handle": h, "idempotencyKey": k(40 + n as u32)})).await;
+            assert_eq!(r, Err("invalid_argument".into()), "{b:?} withdraw handle {h:?}");
+        }
+        let r = call(&srv, b, Some("steelnet"), method::ACCEPT_TRADE_OFFER,
+            json!({"externalId": "43", "handle": "0123456789abcdef0123456789abcdef", "giveSerial": "0", "idempotencyKey": k(60)})).await;
+        assert_eq!(r, Err("invalid_argument".into()), "{b:?} serial 0");
+        // Key required; scopes; provider.
+        let r = call(&srv, b, Some("steelnet"), method::CREATE_TRADE_OFFER,
+            json!({"externalId": "42", "giveType": 1, "giveSerial": "5", "wantType": 2})).await;
+        assert_eq!(r, Err("invalid_argument".into()), "idempotency key required");
+        for who in ["stats", "admin", "slow"] {
+            let r = call(&srv, b, Some(who), method::CREATE_TRADE_OFFER, create(&k(70), "42", json!(1), json!("5"), json!(2))).await;
+            assert_eq!(r, Err("permission_denied".into()), "{b:?} {who}");
+        }
+        // ("slow" has a tiny rate bucket; it was spent above.)
+        for who in ["stats", "admin"] {
+            let r = call(&srv, b, Some(who), method::GET_TRADE_BOARD, json!({"externalId": "42"})).await;
+            assert_eq!(r, Err("permission_denied".into()), "{b:?} {who} board");
+        }
+    }
+    assert!(srv.store.s.lock().unwrap().offers.is_empty(), "bad calls reached the store");
+
+    // 42 offers, 43 sees it with a handle and no ids; a replayed key gives the same handle.
+    let first = call(&srv, Binding::Json, Some("steelnet"), method::CREATE_TRADE_OFFER, create("offer-0001", "42", json!(1), json!("5"), json!(2))).await.unwrap();
+    assert_eq!(first["status"], json!("ok"));
+    let handle = first["handle"].as_str().unwrap().to_owned();
+    assert_eq!(handle.len(), 32);
+    let again = call(&srv, Binding::Grpc, Some("steelnet"), method::CREATE_TRADE_OFFER, create("offer-0001", "42", json!(1), json!("5"), json!(2))).await.unwrap();
+    assert_eq!(again, first, "replay of the same key");
+    assert_eq!(srv.store.s.lock().unwrap().offers.len(), 1, "a replay creates nothing");
+    let reuse = call(&srv, Binding::Grpc, Some("steelnet"), method::CREATE_TRADE_OFFER, create("offer-0001", "42", json!(1), json!("6"), json!(2))).await;
+    assert_eq!(reuse, Err("already_exists".into()), "key reused for another request");
+    for b in BOTH {
+        let board = call(&srv, b, Some("steelnet"), method::GET_TRADE_BOARD, json!({"externalId": "43"})).await.unwrap();
+        assert_eq!(board["offers"][0]["handle"], json!(handle));
+        assert_eq!(board["offers"][0]["fromName"], json!("Pilot"));
+        assert_eq!(board["values"], json!([{"vtType": 1, "space": 15}]));
+        let text = board.to_string();
+        for leak in ["playerId", "identityId", "xuid", "fromPlayer", "taker", "elo", "audit"] {
+            assert!(!text.contains(leak), "{b:?}: board must not carry {leak}: {text}");
+        }
+        let none = call(&srv, b, Some("steelnet"), method::GET_TRADE_BOARD, json!({"externalId": "77"})).await.unwrap();
+        assert_eq!(none["state"], json!("PILOT_CAMPAIGN_STATE_NO_PLAYER"));
+    }
+    // Own offer: refused; the first acceptance wins, the second finds no offer.
+    let acc = |key: &str, ext: &str| json!({"externalId": ext, "handle": handle, "giveSerial": "7", "idempotencyKey": key});
+    let own = call(&srv, Binding::Json, Some("steelnet"), method::ACCEPT_TRADE_OFFER, acc("acc-own-01", "42")).await.unwrap();
+    assert_eq!(own["status"], json!("own_offer"));
+    let ok = call(&srv, Binding::Grpc, Some("steelnet"), method::ACCEPT_TRADE_OFFER, acc("acc-ok-001", "43")).await.unwrap();
+    assert_eq!(ok["status"], json!("ok"));
+    let replay = call(&srv, Binding::Json, Some("steelnet"), method::ACCEPT_TRADE_OFFER, acc("acc-ok-001", "43")).await.unwrap();
+    assert_eq!(replay, ok, "a replayed acceptance answers the first again and swaps nothing");
+    let late = call(&srv, Binding::Json, Some("steelnet"), method::ACCEPT_TRADE_OFFER, acc("acc-late-01", "43")).await.unwrap();
+    assert_eq!(late["status"], json!("no_offer"));
+    let wd = call(&srv, Binding::Json, Some("steelnet"), method::WITHDRAW_TRADE_OFFER,
+        json!({"externalId": "42", "handle": handle, "idempotencyKey": "wd-0000001"})).await.unwrap();
+    assert_eq!(wd["status"], json!("no_offer"));
+    let none = call(&srv, Binding::Json, Some("steelnet"), method::ACCEPT_TRADE_OFFER, acc("acc-none-01", "77")).await.unwrap();
+    assert_eq!(none["status"], json!("no_player"));
+    assert_eq!(srv.store.s.lock().unwrap().swaps.len(), 1);
+    assert!(!srv.store.s.lock().unwrap().identities.keys().any(|(_, e)| e == "77"), "a trade call creates no identity");
+
+    // Audit: one row per write with the status word; reads write none.
+    let rows = srv.store.audit_rows();
+    assert!(rows.iter().all(|a| a.method != method::GET_TRADE_BOARD), "reads write no audit rows");
+    let acc_rows: Vec<&str> = rows.iter().filter(|a| a.method == method::ACCEPT_TRADE_OFFER).map(|a| a.outcome.as_str()).collect();
+    for want in ["own_offer", "ok", "no_offer", "no_player", "invalid_argument"] {
+        assert!(acc_rows.contains(&want), "{want} missing in {acc_rows:?}");
+    }
+    assert_eq!(acc_rows.iter().filter(|o| **o == "ok").count(), 1, "the replay writes no second row");
 }

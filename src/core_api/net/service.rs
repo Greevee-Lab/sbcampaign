@@ -11,7 +11,7 @@ use super::{
 use crate::core_api::{
     Provider,
     names::{NamePolicy, NameStatus, Verdict},
-    pilot::{CoreStore, MAX_PICKS, PilotCampaign, PilotState},
+    pilot::{CoreStore, MAX_PICKS, PilotCampaign, PilotState, TradeBoardView, TradeOutcome},
     profile::{AuditEntry, IdempotencyClaim, PlayerView, StoreError},
 };
 use prost::Message;
@@ -93,6 +93,10 @@ pub mod method {
     pub const SET_IDENTITY_SUSPENDED: &str = "steelcore.v1.AdminService/SetIdentitySuspended";
     pub const GET_PILOT_CAMPAIGN: &str = "steelcore.v1.CampaignService/GetPilotCampaign";
     pub const CHOOSE_CARRYOVER: &str = "steelcore.v1.CampaignService/ChooseCarryover";
+    pub const GET_TRADE_BOARD: &str = "steelcore.v1.CampaignService/GetTradeBoard";
+    pub const CREATE_TRADE_OFFER: &str = "steelcore.v1.CampaignService/CreateTradeOffer";
+    pub const WITHDRAW_TRADE_OFFER: &str = "steelcore.v1.CampaignService/WithdrawTradeOffer";
+    pub const ACCEPT_TRADE_OFFER: &str = "steelcore.v1.CampaignService/AcceptTradeOffer";
 }
 
 /// Clock in unix seconds (replaceable in tests).
@@ -481,6 +485,142 @@ impl<S: CoreStore> CoreApi<S> {
             ))
         })
         .await
+    }
+}
+
+impl<S: CoreStore> CoreApi<S> {
+    // ---- CampaignService: trade market (W850) --------------------------------
+
+    /// The trade board of the pilot's side. Read only, no audit row.
+    pub async fn get_trade_board(
+        &self,
+        caller: &Caller,
+        req: pb::GetTradeBoardRequest,
+    ) -> ApiResult<pb::GetTradeBoardResponse> {
+        let access = self.admit(caller, Scope::CampaignRead)?;
+        let provider = access.provider.ok_or_else(|| ApiError::new(Code::PermissionDenied, "access has no provider"))?;
+        let view = self.store.trade_board(provider, &req.external_id).await?;
+        Ok(trade_board_pb(view))
+    }
+
+    /// Runs one trade write: key, scope, provider, the checked arguments,
+    /// the store call, audit with the status word.
+    async fn trade_write<Req, F, Fut>(&self, caller: &Caller, method: &'static str, key: &str, keyless: &Req, run: F) -> ApiResult<pb::TradeResponse>
+    where
+        Req: Message,
+        F: FnOnce(Provider) -> Result<Fut, &'static str>,
+        Fut: Future<Output = Result<TradeOutcome, crate::core_api::profile::StoreError>>,
+    {
+        let fail = |code, msg: &str| (ApiError::new(code, msg), AuditInfo { outcome: Code::as_str(code), ..Default::default() });
+        self.write(caller, Scope::CampaignWrite, method, key, true, keyless, |access| async move {
+            let provider: Provider = access.provider.ok_or_else(|| fail(Code::PermissionDenied, "access has no provider"))?;
+            let call = run(provider).map_err(|m| fail(Code::InvalidArgument, m))?;
+            let out = call.await.map_err(|e| {
+                let e = ApiError::from(e);
+                let outcome = e.code.as_str();
+                (e, AuditInfo { outcome, ..Default::default() })
+            })?;
+            Ok((
+                pb::TradeResponse { status: out.status.to_owned(), handle: out.handle },
+                AuditInfo { identity_id: out.identity_id, player_id: out.player_id, outcome: out.status },
+            ))
+        })
+        .await
+    }
+
+    /// Offer an own VT for a VT type. A refusal is a status, not an error.
+    pub async fn create_trade_offer(&self, caller: &Caller, req: pb::CreateTradeOfferRequest) -> ApiResult<pb::TradeResponse> {
+        let key = req.idempotency_key.clone();
+        let mut keyless = req.clone();
+        keyless.idempotency_key.clear();
+        self.trade_write(caller, method::CREATE_TRADE_OFFER, &key, &keyless, |provider| {
+            let give = (trade_vt_type(req.give_type)?, trade_serial(req.give_serial)?);
+            let want = trade_vt_type(req.want_type)?;
+            Ok(self.store.trade_create(provider, &req.external_id, give, want))
+        })
+        .await
+    }
+
+    /// Withdraw an own open offer.
+    pub async fn withdraw_trade_offer(&self, caller: &Caller, req: pb::WithdrawTradeOfferRequest) -> ApiResult<pb::TradeResponse> {
+        let key = req.idempotency_key.clone();
+        let mut keyless = req.clone();
+        keyless.idempotency_key.clear();
+        self.trade_write(caller, method::WITHDRAW_TRADE_OFFER, &key, &keyless, |provider| {
+            let handle = trade_handle(&req.handle)?;
+            Ok(self.store.trade_withdraw(provider, &req.external_id, handle))
+        })
+        .await
+    }
+
+    /// Accept another pilot's offer.
+    pub async fn accept_trade_offer(&self, caller: &Caller, req: pb::AcceptTradeOfferRequest) -> ApiResult<pb::TradeResponse> {
+        let key = req.idempotency_key.clone();
+        let mut keyless = req.clone();
+        keyless.idempotency_key.clear();
+        self.trade_write(caller, method::ACCEPT_TRADE_OFFER, &key, &keyless, |provider| {
+            let handle = trade_handle(&req.handle)?;
+            let serial = trade_serial(req.give_serial)?;
+            Ok(self.store.trade_accept(provider, &req.external_id, handle, serial))
+        })
+        .await
+    }
+}
+
+/// A VT type of a trade: playable types 0..31 without 4.
+pub fn trade_vt_type(t: u32) -> Result<i16, &'static str> {
+    u16::try_from(t).ok().filter(|t| crate::core_api::ext::vt_playable(*t)).map(|t| t as i16).ok_or("vt_type out of range")
+}
+
+/// A VT serial of a trade: 1..2^31-1.
+pub fn trade_serial(s: i64) -> Result<i64, &'static str> {
+    if (1..=i64::from(i32::MAX)).contains(&s) { Ok(s) } else { Err("serial out of range") }
+}
+
+/// An offer handle: exactly 32 lowercase hex digits.
+pub fn trade_handle(h: &str) -> Result<Uuid, &'static str> {
+    if h.len() != 32 || !h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("handle: 32 lowercase hex digits");
+    }
+    Uuid::parse_str(h).map_err(|_| "handle: 32 lowercase hex digits")
+}
+
+/// The answer of GetTradeBoard.
+pub fn trade_board_pb(v: TradeBoardView) -> pb::GetTradeBoardResponse {
+    pb::GetTradeBoardResponse {
+        state: pilot_state_pb(v.state) as i32,
+        round: v.round,
+        turn: v.turn,
+        turn_ends_at: v.turn_ends_at,
+        open: v.open,
+        side: v.side,
+        used: v.used,
+        capacity: v.capacity,
+        max_open: v.max_open,
+        vts: v
+            .vts
+            .into_iter()
+            .map(|x| pb::TradeVt { vt_type: x.vt_type, serial: x.serial, space: x.space, sortied: x.sortied, offered: x.offered })
+            .collect(),
+        offers: v
+            .offers
+            .into_iter()
+            .map(|o| pb::TradeOffer {
+                handle: o.handle,
+                side: o.side,
+                give_type: o.give_type,
+                give_space: o.give_space,
+                want_type: o.want_type,
+                want_space: o.want_space,
+                from_name: o.from_name,
+                own: o.own,
+                created_at: o.created_at,
+                expires_at: o.expires_at,
+                state: o.state,
+                reason: o.reason,
+            })
+            .collect(),
+        values: v.values.into_iter().map(|(vt_type, space)| pb::TradeValue { vt_type, space }).collect(),
     }
 }
 

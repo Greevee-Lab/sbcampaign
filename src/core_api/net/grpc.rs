@@ -103,6 +103,32 @@ impl<S: CoreStore> pb::campaign_service_server::CampaignService for Grpc<S> {
         let c = caller(&req);
         self.0.choose_carryover(&c, req.into_inner()).await.map(Response::new).map_err(status)
     }
+
+    async fn get_trade_board(
+        &self,
+        req: Request<pb::GetTradeBoardRequest>,
+    ) -> Result<Response<pb::GetTradeBoardResponse>, Status> {
+        let c = caller(&req);
+        self.0.get_trade_board(&c, req.into_inner()).await.map(Response::new).map_err(status)
+    }
+
+    async fn create_trade_offer(&self, req: Request<pb::CreateTradeOfferRequest>) -> Result<Response<pb::TradeResponse>, Status> {
+        let c = caller(&req);
+        self.0.create_trade_offer(&c, req.into_inner()).await.map(Response::new).map_err(status)
+    }
+
+    async fn withdraw_trade_offer(
+        &self,
+        req: Request<pb::WithdrawTradeOfferRequest>,
+    ) -> Result<Response<pb::TradeResponse>, Status> {
+        let c = caller(&req);
+        self.0.withdraw_trade_offer(&c, req.into_inner()).await.map(Response::new).map_err(status)
+    }
+
+    async fn accept_trade_offer(&self, req: Request<pb::AcceptTradeOfferRequest>) -> Result<Response<pb::TradeResponse>, Status> {
+        let c = caller(&req);
+        self.0.accept_trade_offer(&c, req.into_inner()).await.map(Response::new).map_err(status)
+    }
 }
 
 /// The gRPC services as one axum router.

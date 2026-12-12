@@ -101,6 +101,10 @@ pub fn router<S: CoreStore>(api: Arc<CoreApi<S>>) -> Router {
     let r = route!(r, method::SET_IDENTITY_SUSPENDED, set_identity_suspended, pb::SetIdentitySuspendedRequest);
     let r = route!(r, method::GET_PILOT_CAMPAIGN, get_pilot_campaign, pb::GetPilotCampaignRequest);
     let r = route!(r, method::CHOOSE_CARRYOVER, choose_carryover, pb::ChooseCarryoverRequest);
+    let r = route!(r, method::GET_TRADE_BOARD, get_trade_board, pb::GetTradeBoardRequest);
+    let r = route!(r, method::CREATE_TRADE_OFFER, create_trade_offer, pb::CreateTradeOfferRequest);
+    let r = route!(r, method::WITHDRAW_TRADE_OFFER, withdraw_trade_offer, pb::WithdrawTradeOfferRequest);
+    let r = route!(r, method::ACCEPT_TRADE_OFFER, accept_trade_offer, pb::AcceptTradeOfferRequest);
     r.fallback(|| async { error_response(StatusCode::NOT_FOUND, "unimplemented", "no such method") })
         .layer(DefaultBodyLimit::max(MAX_MESSAGE))
         .with_state(api)

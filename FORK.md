@@ -83,6 +83,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Bot results (W835, K17) and the wired extension channel: `ExtCore::bot_plan` -> `bot_plan::bot_plan_linked` (host's Elo only, other accounts as placeholders; wire id, table tag, reuse of the same request, cleanup of unused plans), `ExtCore::bot_result` -> `bot_result::take` (plan by wire id and host, once, turn/map/sides from the plan, bots = plan VTs, time window, never a fallback; audit `bot_result_refused`); settlement with the W820 pairing (bot side as a party, cross-check with the humans' reports, war points per bot with the host's farm brake, enemy bot VTs in the pay check, audit `bot_result_rejected`), Elo with the plan's bot anchors and plan id; `[campaign] bot_win_war_points` / `bot_loss_war_points` / `bot_min_battle_secs` / `bot_only_battles_per_turn` (follow-up review: fixed bot war points, minimum mission time, cap of bot-only battles per host and turn, bot side a party only when the plan had no human there; request key = lobby shape, one open plan per host and turn). Review of the extension channel: side counts without `Ext*` audit rows, cached 45 s per gateway, partial index on `audit_log`; plan requests limited per identity (`identity_plan_rate`/`_burst`, 1/30 s, 3); 4 frames per connection; no audit row per throttled frame. All behind `[campaign] steelbound_rules` | `src/campaign_core/bot_result.rs`, `src/campaign_core/bot_result_tests.rs`, `src/campaign_core/ext.rs`, `src/campaign_core/ext_tests.rs`, `src/campaign_core/bot_plan.rs` (`bot_plan_linked`, `PlanLink`, `wire_id_of`), `src/campaign_core/battle.rs` (`settle_one`, `settle_due_on`, `rated_battle`, `rate_due_on`), `src/campaign_core/checks.rs` (`bot_win_war_points`), `src/campaign_core/mod.rs` (`SbCampaignCore::with_checks`, side counts cache, modules), `src/campaign_core/gateway_tests.rs` (`generous_limits`), `src/campaign_core/integration_tests.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `sql/fork/k17_bot_result.sql`, `sql/fork/migrations.list`, `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules) |
 | W837: the map is part of the plan's request key (`ext::request_key(host, map, req)`). A plan reused across a map change in the lobby kept its old map, and the result was refused (`map`); now another map is another shape: a new plan that supersedes the open one (asking for the old map again reopens the old plan). No new re-roll: the map is bounded by `max_map` (0..=3), plan requests stay limited per identity (1/30 s, burst 3), one open plan per host and turn, the minimum mission time per plan. Plans opened before the update are not found under the new key (one new plan per open lobby). The bot part of the war point trend in the public export leaves out suspended reporting identities like `{open}` does for the reports | `src/campaign_core/ext.rs`, `src/campaign_core/ext_tests.rs`, `src/campaign_core/bot_plan.rs` (doc), `src/campaign_core/public.rs`, `src/campaign_core/public_tests.rs` | no (Steelbound rules) |
 | W838: the pilot's own campaign data over the Core API, `steelcore.v1.CampaignService`: `GetPilotCampaign` (scope `campaign:read`; claims with place, open vouchers with expiry, hangar per side, carry-over with deadline, purchase states per side and class; read only, never creates a player) and `ChooseCarryover` (scope `campaign:write`, idempotency key; `carryover::choose` in one transaction, refusal = status word). The player is named by (provider of the access, external id); both scopes need a provider. Core boundary trait `PilotCampaignCore` (`CoreStore` = `ProfileCore` + it) | `proto/steelcore/v1/campaign.proto`, `proto/README.md`, `build.rs`, `src/core_api/pilot.rs`, `src/core_api/mod.rs` (module), `src/core_api/net/access.rs` (scopes), `src/core_api/net/service.rs`, `src/core_api/net/grpc.rs`, `src/core_api/net/json.rs`, `src/core_api/net/server.rs` (bound), `src/core_api/net/tests.rs`, `src/campaign_core/pilot_view.rs`, `src/campaign_core/pilot_view_tests.rs`, `src/campaign_core/mod.rs` (modules), `deploy/config/steelcore.toml.example` | no (Steelbound rules) |
+| W850: trade market of a side over the Core API (KONZEPT 3.3, launcher page "Trade"): a pilot offers one of his VTs on his current side for a VT type, any other pilot of that side accepts by giving a VT of that type; VT for VT, values at most 30 % apart, both hangars within 600, only in the running turn of the offer's round, at most 5 open offers per pilot, one per VT, 7 days. `CampaignService` `GetTradeBoard` (scope `campaign:read`, read only: others' open offers of the side by random handle and display name or "Pilot", own offers with result, own VTs of the side, VT values) and `CreateTradeOffer` / `WithdrawTradeOffer` / `AcceptTradeOffer` (scope `campaign:write`, idempotency key, audit with the status word). Races: pilot locks (sorted) -> offer row `FOR UPDATE` -> garage rows; two acceptances of one offer swap once, the other gets `no_offer`. Table `trade_market` (the directed offers of W830 stay). Core boundary trait `TradeCore` (`CoreStore` = `ProfileCore` + `PilotCampaignCore` + `TradeCore`) | `sql/fork/w850_trade_market.sql`, `sql/fork/migrations.list`, `src/campaign_core/trade_market.rs`, `src/campaign_core/trade_view.rs`, `src/campaign_core/trade_market_tests.rs`, `src/campaign_core/pilot_view.rs` (`lookup`/`banned` shared), `src/campaign_core/mod.rs` (modules), `proto/steelcore/v1/campaign.proto`, `proto/README.md`, `src/core_api/pilot.rs`, `src/core_api/net/service.rs`, `src/core_api/net/grpc.rs`, `src/core_api/net/json.rs`, `src/core_api/net/tests.rs`, `deploy/config/steelcore.toml.example` | no (Steelbound rules) |
 | W840 (K83 into K15/K16/K18): VT factor `c` = 3.5 from the bot lab (W828, mean of the measurement, linear ML estimate 3.35), table version `w738-pw8-w828-2026-12-12`, strength curve unchanged. New table field `vt_diff_cap` = 50 (default `VT_DIFF_CAP_DEFAULT` = 50 when a table has none, must be finite and >= 0): the VT difference per member that enters the expectation, (VT sum 0 - VT sum 1) / team size, is limited to +-50 value points (measured up to 48; not extrapolated). One place `rating::vt_term`, used by the Elo update (K15) and the bot strength of the plan (K16). The concept's §12.2 table (c = 0) is tested with a c = 0 copy of the table; with c = 3.5 the same lobbies stay at 50 % with other strengths | `data/bot_strength_table.toml`, `src/campaign_core/bot_strength.rs` (`vt_diff_cap`, `VT_DIFF_CAP_DEFAULT`), `src/campaign_core/rating.rs` (`vt_term`, `expectation`), `src/campaign_core/bot_plan.rs` (`choose_strength`), `src/campaign_core/rating_tests.rs`, `src/campaign_core/bot_plan_tests.rs`, `src/campaign_core/bot_result_tests.rs` | no (Steelbound rules) |
 | W841 (K16/K18, §12.2): plan tolerance. New table field `plan_tolerance_pp` = 0.5 (default `PLAN_TOLERANCE_PP_DEFAULT` = 0.5 when a table has none, must be finite and in 0..5), table version `w738-pw8-w828-w841-2026-12-12` (same table, other plans). `choose_strength`: a win chance within the tolerance of 50 % counts as exact, beyond it the excess counts to 0.1 percentage points, then the bots nearest the players' Elo mean; tolerance 0 = the rule before W841. Reason (W840): with c = 3.5 nearly every lobby has some strength pair at 50.0 %, so the nearness rule hardly applied (turn 1, two veterans: 50 against 20; now 130 against 100 at 49.9 %). The concept's §12.2 table (c = 0, equal VT sums) changes in one row: 2 x 1 550 + 1 bot against 3 bots gets 90 against 300 (49.8 %) instead of 50 against 110 | `data/bot_strength_table.toml`, `src/campaign_core/bot_strength.rs` (`plan_tolerance_pp`, `PLAN_TOLERANCE_PP_DEFAULT`, `PLAN_TOLERANCE_PP_MAX`), `src/campaign_core/bot_plan.rs` (`choose_strength`), `src/campaign_core/bot_plan_tests.rs` | no (Steelbound rules) |
 | W845 (K34) test only: a side change under the campaign rules as the game reloads after the transfer (W515 client patch): a connection of the new side gets the shop offer, the purchase limits and the VtAdd refusal (status 2) of that side, the old side keeps its garage and its used limit; the client shows a hint for a refused purchase (status 2, shorter list) and a shorter VtCapture answer, the protocol is unchanged | `src/campaign_core/w845_swap_tests.rs`, `src/campaign_core/mod.rs` (test module) | no |
@@ -298,6 +299,66 @@ identity created by a read or a choice, scopes, picks, key, audit),
 `access` (scopes need a provider), `campaign_core::pilot_view_tests`
 (purchase state table; own rows only with place, expiry, hangar, carry-over
 and purchases; lookup read only, rules off, suspended).
+
+## Trade market (W850)
+
+The launcher page "Trade" (KONZEPT 3.3: VT for VT, values at most 30 %
+apart, offer and acceptance, the two pilots need not be online at the same
+time). steelnet signs the player in and asks the Core API for exactly that
+account (Steelbound repo, `PROTOKOLL.md` W850, actions `campaign_trade`,
+`campaign_trade_offer`, `campaign_trade_withdraw`, `campaign_trade_accept`).
+
+- **Model:** a side-wide board. An offer names one VT of the offering pilot
+  (in his garage on his current side, not sortied) and the VT **type** he
+  wants for it. Any other pilot of the same side accepts by giving one of his
+  VTs of that type. Both VTs stay on the side and change owner. The directed
+  offers of W830 (`trade_offer`, one named partner VT) stay for the game's own
+  trade; the launcher uses the board (`trade_market`).
+- **Rules** (`campaign_core::trade_market`, checked at the offer and again at
+  the acceptance): values from `[server_checks] vt` at most 30 % apart
+  (`hangar::values_close`, unknown value refuses), both hangars within 600
+  afterwards, only the pilot's current side (`accounts.faction`), only while
+  the latest turn runs (`settings.period` ahead) and only in the offer's
+  round, at most 5 open offers per pilot, one open offer per VT (unique
+  index), 7 days. A refusal on the acceptor's side changes nothing; an offer
+  that cannot work any more (offered VT gone, values, offerer's hangar) is
+  closed as `failed` with the reason and the acceptor gets `no_offer`. An
+  accepted swap closes the other open offers of both VTs. An offer whose VT
+  left the offering pilot by another way (the game's trade, a capture, a
+  loss) reads `failed` / `vt_not_owned` in his list and is closed when the
+  VT is offered again, so it never blocks the VT's slot.
+- **Races:** locks are always taken pilot(s) first (advisory lock of
+  `hangar::lock_pilot`, sorted) -> the offer row (`FOR UPDATE`, state checked
+  again) -> the garage rows (`FOR UPDATE`). Two acceptances of one offer: one
+  swap, the other `no_offer`; one VT given for two offers at once: one swap,
+  the other `vt_not_owned`. Tested on separate connections
+  (`trade_market_tests::db_market_races_have_one_winner`, 8 rounds each).
+- **Privacy:** an offer is named by a random handle (`gen_random_uuid`, 32 hex
+  digits in the API), its pilot by the display name (core) or "Pilot". Never
+  in an answer: player, identity or account ids, Elo, audit details, serials
+  of other pilots' VTs. Banned pilots' offers and offers whose VT left the
+  garage are not on the board. The board also lists the VT values per type
+  (game data of the configuration) so the launcher offers only types within
+  30 %.
+- **Core API:** `GetTradeBoard` (scope `campaign:read`, one
+  `REPEATABLE READ, READ ONLY` transaction, no audit row), `CreateTradeOffer`,
+  `WithdrawTradeOffer`, `AcceptTradeOffer` (scope `campaign:write`,
+  idempotency key required, arguments checked before the store: type 0..31
+  without 4, serial 1..2^31-1, handle exactly 32 lowercase hex digits; audit
+  row with the status word only). Status words: `ok`, `no_player`,
+  `suspended`, `rules_off`, `no_turn`, `wrong_side`, `vt_not_owned`,
+  `vt_busy`, `value_unknown`, `values_apart`, `hangar_full`,
+  `too_many_offers`, `already_offered`, `no_offer`, `offer_expired`,
+  `own_offer`, `not_wanted`. Core boundary trait `core_api::pilot::TradeCore`
+  (implemented in `campaign_core::trade_view`).
+- **Table:** `sql/fork/w850_trade_market.sql` (additive); the season reset
+  empties it with the campaign.
+
+Tests: `campaign_core::trade_market_tests` (offer and acceptance rules as
+tables, swap and what it closes, expiry by time and round, withdraw only
+one's own, board of the own side only, races on separate connections, lookup
+read only / suspended / rules off), `core_api::net::tests` (both bindings,
+arguments, key and replay, scopes, no ids in the board, audit).
 
 ## Steelbound gateway
 

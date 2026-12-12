@@ -30,6 +30,8 @@ pub mod scoring;
 pub mod awards;
 pub mod carryover;
 pub mod pilot_view;
+pub mod trade_market;
+mod trade_view;
 pub mod supply;
 pub mod takt;
 pub mod turn;
@@ -85,6 +87,8 @@ mod meta_map_tests;
 mod meta_export_tests;
 #[cfg(test)]
 mod pilot_view_tests;
+#[cfg(test)]
+mod trade_market_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},
