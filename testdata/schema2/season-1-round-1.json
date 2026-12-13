@@ -144,6 +144,7 @@
     ]
   },
   "matches": [],
+  "operation": "Operation Ashfall",
   "round": 1,
   "schema": 2,
   "season": 1,
@@ -613,14 +614,148 @@
     {
       "battles": 0,
       "meta": {
-        "change": {
-          "from": null,
-          "hq": false,
-          "region": "zhong-huan-plains",
-          "to": "hsd"
-        },
+        "change": null,
+        "decided": false,
         "decided_at": "2027-01-11T06:01:00Z",
-        "event": "neutral_taken",
+        "event": "fields_taken",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 1,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -632,7 +767,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -661,7 +796,17 @@
           3,
           0
         ],
+        "takes": [
+          {
+            "from": null,
+            "hq": false,
+            "owner_change": null,
+            "to": "hsd",
+            "zone": "zhong-huan-plains"
+          }
+        ],
         "war": 1,
+        "war_ended": false,
         "week": 1,
         "won": [
           1,
@@ -686,8 +831,147 @@
       "battles": 0,
       "meta": {
         "change": null,
+        "decided": false,
         "decided_at": "2027-01-18T06:01:00Z",
         "event": "no_change",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 0,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -699,7 +983,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -712,7 +996,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "hsd",
@@ -728,7 +1012,9 @@
           3,
           0
         ],
+        "takes": [],
         "war": 1,
+        "war_ended": false,
         "week": 2,
         "won": [
           0,
@@ -752,14 +1038,148 @@
     {
       "battles": 0,
       "meta": {
-        "change": {
-          "from": "prf",
-          "hq": false,
-          "region": "ji-feng-basin",
-          "to": "rb"
-        },
+        "change": null,
+        "decided": false,
         "decided_at": "2027-01-25T06:01:00Z",
         "event": "region_taken",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 3,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -771,7 +1191,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -784,7 +1204,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "rb",
@@ -801,7 +1221,34 @@
           3,
           3
         ],
+        "takes": [
+          {
+            "from": "prf",
+            "hq": false,
+            "owner_change": null,
+            "to": "rb",
+            "zone": "ji-feng-basin"
+          },
+          {
+            "from": "prf",
+            "hq": false,
+            "owner_change": {
+              "from": "prf",
+              "to": "rb"
+            },
+            "to": "rb",
+            "zone": "ji-feng-basin"
+          },
+          {
+            "from": "prf",
+            "hq": false,
+            "owner_change": null,
+            "to": "rb",
+            "zone": "ji-feng-basin"
+          }
+        ],
         "war": 1,
+        "war_ended": false,
         "week": 3,
         "won": [
           0,
@@ -826,8 +1273,147 @@
       "battles": 0,
       "meta": {
         "change": null,
+        "decided": false,
         "decided_at": "2027-02-01T06:01:00Z",
         "event": "no_change",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 0,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -839,7 +1425,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -852,7 +1438,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "hsd",
@@ -869,7 +1455,9 @@
           3,
           3
         ],
+        "takes": [],
         "war": 1,
+        "war_ended": false,
         "week": 4,
         "won": [
           0,
@@ -894,8 +1482,147 @@
       "battles": 0,
       "meta": {
         "change": null,
+        "decided": false,
         "decided_at": "2027-02-08T06:01:00Z",
         "event": "no_change",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 0,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -907,7 +1634,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -920,7 +1647,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "hsd",
@@ -937,7 +1664,9 @@
           3,
           3
         ],
+        "takes": [],
         "war": 1,
+        "war_ended": false,
         "week": 5,
         "won": [
           0,
@@ -962,8 +1691,147 @@
       "battles": 0,
       "meta": {
         "change": null,
+        "decided": false,
         "decided_at": "2027-02-15T06:01:00Z",
         "event": "no_change",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 0,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -975,7 +1843,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -988,7 +1856,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "hsd",
@@ -1005,7 +1873,9 @@
           3,
           3
         ],
+        "takes": [],
         "war": 1,
+        "war_ended": false,
         "week": 6,
         "won": [
           0,
@@ -1030,8 +1900,147 @@
       "battles": 0,
       "meta": {
         "change": null,
+        "decided": false,
         "decided_at": "2027-02-22T06:01:00Z",
         "event": "no_change",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 0,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1043,7 +2052,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -1056,7 +2065,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "hsd",
@@ -1073,7 +2082,9 @@
           3,
           3
         ],
+        "takes": [],
         "war": 1,
+        "war_ended": false,
         "week": 7,
         "won": [
           0,
@@ -1098,8 +2109,147 @@
       "battles": 0,
       "meta": {
         "change": null,
+        "decided": false,
         "decided_at": "2027-03-01T06:01:00Z",
         "event": "no_change",
+        "fields_after": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "fields_before": {
+          "com-dang": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "er-ting-highlands": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "hong-shan": {
+            "hsd": 0,
+            "neutral": 3,
+            "prf": 0,
+            "rb": 0
+          },
+          "ji-feng-basin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "jian-da": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "lo-gui": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "sha-wan-hills": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 3,
+            "rb": 0
+          },
+          "tisho-rin": {
+            "hsd": 0,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 3
+          },
+          "wei-gu-pass": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "xin-feng-tian": {
+            "hsd": 3,
+            "neutral": 0,
+            "prf": 0,
+            "rb": 0
+          },
+          "zhong-huan-plains": {
+            "hsd": 1,
+            "neutral": 2,
+            "prf": 0,
+            "rb": 0
+          }
+        },
+        "frozen": false,
+        "k": 0,
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1111,7 +2261,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "owners_before": {
           "com-dang": "rb",
@@ -1124,7 +2274,7 @@
           "tisho-rin": "rb",
           "wei-gu-pass": "hsd",
           "xin-feng-tian": "hsd",
-          "zhong-huan-plains": "hsd"
+          "zhong-huan-plains": null
         },
         "placement": [
           "hsd",
@@ -1141,7 +2291,9 @@
           3,
           3
         ],
+        "takes": [],
         "war": 1,
+        "war_ended": false,
         "week": 8,
         "won": [
           0,

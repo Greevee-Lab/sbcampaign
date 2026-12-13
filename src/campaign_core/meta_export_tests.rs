@@ -377,10 +377,12 @@ fn meta_export_example_decided_war() {
     assert_eq!(d["ends_at"].as_str().unwrap(), (ends + Duration::weeks(left)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     // The chronicle: decided once, then frozen.
     let ch = doc["chronicle"].as_array().unwrap();
-    let at = ch.iter().position(|e| e["decided"] == true).unwrap();
-    assert_eq!(ch[at]["event"], "war_decided");
+    let at = ch.iter().position(|e| e["event"] == "war_decided").unwrap();
+    assert_eq!(ch[at]["week"], d["week"]);
+    let all: Vec<i64> = SIDES.iter().map(|s| if *s == side { 33 } else { 0 }).collect();
+    assert_eq!(ch[at]["fields"], json!(all));
     for e in &ch[at + 1..] {
-        assert_eq!((e["event"].as_str(), e["frozen"].as_bool()), (Some("frozen"), Some(true)));
+        assert_eq!((e["event"].as_str(), e["k"].as_i64()), (Some("frozen"), Some(0)));
     }
 }
 
@@ -398,14 +400,16 @@ fn meta_export_example_content() {
     assert_eq!(chronicle.len() as u64, war1["war"]["weeks"].as_u64().unwrap());
     let last = chronicle.last().unwrap();
     assert_eq!((last["turn"].as_i64(), last["war_ended"].as_bool()), (Some(8), Some(true)));
-    assert_eq!(chronicle.iter().filter(|e| e["decided"] == true).count(), 1);
+    assert_eq!(chronicle.iter().filter(|e| e["event"] == "war_decided").count(), 1);
     assert_eq!(chronicle.iter().filter(|e| e["event"] == "hq_fallen").count(), 1, "one side out before the decision");
     assert_eq!(war1["live"], Value::Null);
     // A week takes 1 or 3 fields (3 sectors per turn: quota ratios are 1 or at least 1.5).
     for e in chronicle {
         let n = e["takes"].as_array().unwrap().len() as i64;
         assert!(n <= e["k"].as_i64().unwrap() && [0, 1, 3].contains(&e["k"].as_i64().unwrap()), "{e}");
-        assert_eq!(e["operation"], json!(super::operation::operation_name(e["round"].as_i64().unwrap() as i16)));
+    }
+    for sec in war1["rounds"].as_array().unwrap() {
+        assert_eq!(sec["operation"], json!(super::operation::operation_name(sec["round"].as_i64().unwrap() as i16)));
     }
     assert_eq!(war1["sides"].as_array().unwrap().iter().filter(|s| s["in_war"] == false).count(), 2);
     // Weeks count on, rounds are sections of the chronicle.
@@ -429,10 +433,10 @@ fn meta_export_example_content() {
     }
     for e in chronicle {
         for t in e["takes"].as_array().unwrap() {
-            let z = t["zone"].as_str().unwrap();
-            let from = t["from"].as_str().unwrap_or("neutral");
+            let z = t[0].as_str().unwrap();
+            let from = t[1].as_str().unwrap_or("neutral");
             f[z][from] = json!(f[z][from].as_i64().unwrap() - 1);
-            let to = t["to"].as_str().unwrap();
+            let to = t[2].as_str().unwrap();
             f[z][to] = json!(f[z][to].as_i64().unwrap() + 1);
         }
     }
@@ -537,11 +541,11 @@ fn meta_export_round_archive_without_campaign_data() {
 
 #[test]
 fn meta_export_long_war_stays_under_the_limit() {
-    // A war of 10 years (520 turns) with full boards and 3 fields every week: the chronicle stays compact.
+    // A war of 15 years (780 turns) with full boards and 3 fields every week: the chronicle stays compact.
     let map = MetaMap::hai_shi_dao();
     let start = Utc.with_ymd_and_hms(2027, 1, 4, 6, 0, 0).unwrap();
     let mut turns = Vec::new();
-    for i in 0..520 {
+    for i in 0..780 {
         // Ping-pong over Wei Gu Pass between HSD and RB, all 3 fields: never an end.
         let (to, from) = if i % 2 == 0 { (RB, HSD) } else { (HSD, RB) };
         let region = map.index("wei-gu-pass").unwrap();
@@ -569,15 +573,15 @@ fn meta_export_long_war_stays_under_the_limit() {
         vts: (0..40).map(|n| (SIDES[n % 3].to_string(), format!("Vehicle Name {n:02}"), 999_999)).collect(),
         battles: 999_999,
     };
-    let live = LiveTurn { war: 1, week: 521, round: 2, turn: 4, ends_at: start, score: TurnScore::new(4, [1, 1, 1], [1, 2, 3]).unwrap() };
+    let live = LiveTurn { war: 1, week: 781, round: 2, turn: 4, ends_at: start, score: TurnScore::new(4, [1, 1, 1], [1, 2, 3]).unwrap() };
     let (c, n, s, now) = header(start);
     let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
     let war = WarRow::new(1, start);
     let doc = build_war(&h, map, &war, &turns, Some(&live), &stats, &mut names(), 25);
     let bytes = render(&doc).unwrap();
-    eprintln!("war.json of 520 weeks: {} bytes", bytes.len());
+    eprintln!("war.json of 780 weeks: {} bytes", bytes.len());
     assert!(bytes.len() < MAX_BYTES, "{} bytes", bytes.len());
-    assert_eq!(doc["rounds"].as_array().unwrap().len(), 65);
+    assert_eq!(doc["rounds"].as_array().unwrap().len(), 98);
     assert_eq!(doc["fields"]["wei-gu-pass"], json!({"hsd": 3, "prf": 0, "rb": 0, "neutral": 0}));
 }
 
@@ -785,7 +789,7 @@ async fn db_meta_side_out_decided_frozen_ends_with_the_round() {
     let map = MetaMap::hai_shi_dao();
     meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
     // RB holds only its HQ (Er Ting, 3 fields), HSD borders it: RB last with 0 in turn 3 -> k = 3, RB is out.
-    set_board(&pool, 1, "30003000300030003000003030000300030003000300", "HHHHHHRHPPP").await;
+    set_board(&pool, 1, "30003000300030003000300000303000030003000300", "HHHHHHRHPPP").await;
     tides(&pool, base, 3, [2, 1, 0], [200, 100, 0]).await;
     let d = meta_store::turn_end(&mut *conn(&pool).await, base, 3, at(t, 1), 0).await.unwrap();
     let hoch = map.index("er-ting-highlands").unwrap();

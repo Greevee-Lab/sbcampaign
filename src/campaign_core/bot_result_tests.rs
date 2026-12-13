@@ -1005,21 +1005,16 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
         assert!(awarded >= 2, "turn {k}: {awarded}");
     }
     assert_eq!(bot_wins[..2], [8, 6], "bot sides won 8 of 16 in sector 2 and 6 of 12 in sector 3");
-    // The war runs across the round end (turn 8 -> 9 is no break); one side
-    // wins war 1 and war 2 starts on the start map.
-    // 16 decided turns in all; two rounds closed by the clock, the season goes on.
-    assert_eq!(wars_won.len(), 1, "{wars_won:?}");
-    let (won_war, winner, weeks) = wars_won[0];
-    assert_eq!(won_war, 1, "war 1 won by side {winner} (all 11 regions)");
-    assert!(weeks > 8, "war 1 went on across the round end: {weeks} turns");
+    // W880: the war runs across the round end (turn 8 -> 9 is no break) and,
+    // on fields, is not decided within two rounds: no war ended, 16 weeks of war 1.
+    // Two rounds closed by the clock, the season goes on.
+    assert_eq!(wars_won, [], "the war goes on");
     let war = meta_store::open_war(c, t0).await.unwrap();
-    assert_eq!(war.war, 2);
+    assert_eq!((war.war, war.ended_at, war.decided), (1, None, None));
     let first = meta_store::turns_of(c, 1).await.unwrap();
-    let all = meta_store::turns_of(c, 2).await.unwrap();
-    assert_eq!(first.len() + all.len(), 16);
-    assert_eq!(all.iter().map(|t| t.week).collect::<Vec<_>>(), (1..=all.len() as i32).collect::<Vec<_>>());
+    assert_eq!(first.iter().map(|t| t.week).collect::<Vec<_>>(), (1..=16).collect::<Vec<_>>());
+    assert!(first.iter().filter(|t| !t.takes.is_empty()).count() >= 8, "the front moved");
     let war1 = meta_store::war_row(c, 1).await.unwrap().unwrap();
-    assert_eq!((war1.ended_at, war1.winner), (Some(first.last().unwrap().turn_end), Some(winner)));
     let p = takt::latest_period(c).await.unwrap().unwrap();
     assert_eq!((p.round, p.turn), (r0 + 2, 1));
     let seasons: Vec<String> = sqlx::query_scalar("SELECT s.status FROM season s JOIN \"round\" r USING (season_id) WHERE r.round = $1")
@@ -1040,8 +1035,8 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     // The export files of the war from the stored turns (schema 2).
     let names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
     let h = super::meta_export::Header { campaign: "test", name: "Test", side_names: &names, now: p.period, turn_secs: None };
-    let index = super::meta_export::build_index(&h, &[(war1.clone(), first.clone()), (war.clone(), all.clone())]);
-    assert_eq!((index["wars"][0]["war"].clone(), index["wars"][1]["war"].clone()), (1.into(), 2.into()), "{index}");
+    let index = super::meta_export::build_index(&h, &[(war1.clone(), first.clone())]);
+    assert_eq!((index["current"].clone(), index["wars"][0]["status"].clone()), (1.into(), "running".into()), "{index}");
     let stats = super::meta_export::WarStats { pilots: vec![], vts: vec![], battles: 0 };
     let mut ph = super::public::Placeholders::new(&[7u8; 32], "test");
     let doc = super::meta_export::build_war(&h, map, &war1, &first, None, &stats, &mut ph, 10);

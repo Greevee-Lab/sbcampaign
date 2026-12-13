@@ -545,7 +545,8 @@ async fn decide_turn(
         .bind(turn_end)
         .fetch_all(&mut *tx)
         .await?;
-        rows.into_iter().map(decode_turn).collect::<Result<_, _>>()?
+        let turns = rows.into_iter().map(decode_turn).collect::<Result<Vec<_>, _>>()?;
+        with_takes(&mut *tx, turns).await?
     };
     if let Some(d) = done.first() {
         if d.turn_end == turn_end && (d.round, d.turn) == (round, turn) {

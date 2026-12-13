@@ -23,7 +23,7 @@ Synthetic data only (pilots "TL..." with account ids 843001..). Nothing is
 sent anywhere but 127.0.0.1. Inputs are generated, never recorded.
 
 Why Python: the existing test clients (tools/gateway_client.py,
-tools/core_api_client.py) and the war simulation (meta_karte_sim.py) are
+tools/core_api_client.py) and the war simulation (meta_karte_hex_sim.py) are
 Python; the tool needs only the standard library, the "cryptography" package
 (Ed25519 tickets, certificates) and the PostgreSQL client programs. It drives
 the release binary from outside, exactly like a deployment, so it can also
@@ -33,7 +33,7 @@ Typical run (about 2 h 45 min for 2 rounds of 10-minute turns):
 
     python tools/timelapse.py --binary target/release/sbcampaign \
         --pg-bin "C:/Program Files/PostgreSQL/18/bin" \
-        --meta-sim ../SteelBattalion/orchestra/kampagne/werkzeuge/meta_karte_sim.py
+        --meta-sim ../SteelBattalion/orchestra/kampagne/werkzeuge/meta_karte_hex_sim.py
 
 See deploy/README.md, "Time lapse of a season".
 """
@@ -742,8 +742,9 @@ class Run:
                        "bot_plans": 0, "bot_results": {}, "carry_chosen": 0, "award_claims": 0,
                        "award_claim_failed": 0, "cheater_battles": 0, "farmer_bot_battles": 0,
                        "api_errors": 0, "proto_errors": 0, "captures": 0, "captures_refused": 0}
-        self.war_state = None       # replay of the meta map: (war, owners {code: owner}, alive)
+        self.war_state = None       # W880 replay of the war: (war, sim Board, decided side or None)
         self.abs_turn = 0
+        self.played_turns = 0
         self.change_stats = []
         self.export_stats = []
         self.claims_before = {}
@@ -765,7 +766,7 @@ class Run:
     def build_roster(self):
         n = self.a.pilots
         shares = {"hsd": 0.40, "prf": 0.33, "rb": 0.27}
-        # HSD is clearly the strongest side, so the open war ends within the first round or two.
+        # HSD is clearly the strongest side, so the war is decided within the first rounds (W880: ends with that round).
         skill = {"hsd": 1.6, "prf": 1.0, "rb": 0.9}
         sides = []
         for s in SIDES:
@@ -1574,40 +1575,53 @@ class Run:
         self.check("war r%dt%d sector wins" % (rnd, turn), mywon == won and mypts == points and mypossible == possible,
                    "server won %s possible %s points %s, recount %s %s %s" % (won, possible, points, mywon,
                                                                             mypossible, mypts))
-        # Replay with meta_karte_sim.take_open.
+        # W880: replay with meta_karte_hex_sim.step (fields, k, front, rule b).
         if self.war_state is None or self.war_state[0] != war:
-            self.war_state = (war, dict(self.sim_start), list(SIDES))
-        _, owners, alive = self.war_state
-        comp = [s for s in SIDES if s in alive and possible[SIDES.index(s)] > 0]
-        rank = sorted(comp, key=lambda s: (-won[SIDES.index(s)] / possible[SIDES.index(s)],
-                                           -points[SIDES.index(s)], SIDES.index(s)))
+            self.war_state = (war, self.sim.Board(3), None)
+        _, board, decided = self.war_state
         server_rank = (r[11] or "").split(",") if r[11] else []
-        change = None
-        if any(won[SIDES.index(s)] > 0 for s in comp) and rank:
-            reg = self.sim.take_open(owners, rank)
-            if reg:
-                change = (reg, owners[reg], rank[0])
-        server_change = None
-        if r[12]:
-            server_change = (self.region_code[r[12]], r[13] or "neu", r[14])
-        ok = server_rank == rank and server_change == change
-        self.check("war r%dt%d placement and change = meta_karte_sim.take_open" % (rnd, turn), ok,
-                   "server %s %s, sim %s %s" % (server_rank, server_change, rank, change))
-        if change:
-            reg, prev, to = change
-            owners[reg] = to
-            if reg in self.sim.HQ and self.sim.HQ[reg] == prev and prev in alive:
-                alive.remove(prev)
-        ended = len(alive) == 1 and all(v == alive[0] for v in owners.values())
-        self.check("war r%dt%d war_won" % (rnd, turn), (r[16] == "t") == ended, "server %s, replay %s" % (r[16], ended))
-        db_owners = {self.region_code[a]: (b or "neu") for a, b in self.pg.q("SELECT region, owner FROM meta.region WHERE war = %s", war)}
-        self.check("war r%dt%d owners" % (rnd, turn), db_owners == owners, "differ: %s" % {
-            k: (db_owners.get(k), owners.get(k)) for k in owners if db_owners.get(k) != owners.get(k)})
+        ex = self.pg.q("SELECT fields_due, frozen, war_ended FROM meta.turn WHERE round = %s AND turn = %s "
+                       "ORDER BY turn_end DESC LIMIT 1", rnd, turn)[0]
+        server_k, server_frozen, server_ended = int(ex[0]), ex[1] == "t", ex[2] == "t"
+        server_takes = [(self.region_code[a], b or "neu", c) for a, b, c in self.pg.q(
+            "SELECT k.region, k.from_side, k.to_side FROM meta.turn_take k JOIN meta.turn t USING (turn_end) "
+            "WHERE t.round = %s AND t.turn = %s AND t.turn_end = (SELECT max(turn_end) FROM meta.turn WHERE round = %s "
+            "AND turn = %s) ORDER BY k.seq", rnd, turn, rnd, turn)]
+        wonmap = dict(zip(SIDES, won))
+        ptsmap = dict(zip(SIDES, points))
+        if decided:
+            alive = [f for f in SIDES if board.total(f) > 0 and possible[SIDES.index(f)] > 0]
+            rank = sorted(alive, key=lambda f: (-won[SIDES.index(f)] / 3, -points[SIDES.index(f)], SIDES.index(f)))
+            k, log_ = 0, []
+            newly = None
+        else:
+            rank, k, log_ = self.sim.step(board, turn, wonmap, points=ptsmap)
+            newly = self.sim.holder(board)
+            decided = newly
+        ended = decided is not None and turn == TURNS_PER_ROUND
+        takes = [(reg, src, att) for reg, src, att in log_]
+        ok = server_rank == rank and server_k == k and server_takes == takes
+        self.check("war r%dt%d placement, k and fields = meta_karte_hex_sim.step" % (rnd, turn), ok,
+                   "server %s k=%d %s, sim %s k=%d %s" % (server_rank, server_k, server_takes, rank, k, takes))
+        self.check("war r%dt%d decided / frozen / ended (rule b)" % (rnd, turn),
+                   ((r[16] == "t") == (newly is not None)) and server_frozen == (k == 0 and self.war_state[2] is not None)
+                   and server_ended == ended,
+                   "server decided %s frozen %s ended %s, replay %s %s %s" % (r[16], server_frozen, server_ended, newly,
+                                                                       self.war_state[2] is not None, ended))
+        db = {self.region_code[a]: ((b or "neu"), [int(h), int(p), int(x), int(n)]) for a, b, h, p, x, n in self.pg.q(
+            "SELECT region, owner, hsd, prf, rb, neutral FROM meta.region WHERE war = %s", war)}
+        mine = {reg: (board.own[reg], [board.hexes[reg][f] for f in SIDES + ["neu"]]) for reg in board.hexes}
+        self.check("war r%dt%d board (fields and owners)" % (rnd, turn), db == mine, "differ: %s" % {
+            k2: (db.get(k2), mine.get(k2)) for k2 in mine if db.get(k2) != mine.get(k2)})
+        self.war_state = (war, board, decided)
+        if newly:
+            self.events["wars_decided"] = self.events.get("wars_decided", 0) + 1
+            log("war %d decided by %s in round %d turn %d" % (war, newly, rnd, turn))
         if ended:
             self.events["wars_ended"] = self.events.get("wars_ended", 0) + 1
-            log("war %d won by %s in round %d turn %d" % (war, alive[0], rnd, turn))
+            log("war %d won by %s, ends with round %d" % (war, decided, rnd))
             self.war_state = None
-        self.last_war = (war, {s: sum(1 for v in owners.values() if v == s) for s in SIDES + ["neu"]}, rank, change)
+        self.last_war = (war, {s2: board.total(s2) for s2 in SIDES + ["neu"]}, rank, takes)
 
     def check_purchases(self, rnd, turn):
         rows = self.pg.q(
@@ -1801,6 +1815,10 @@ class Run:
                 db = {a: b for a, b in self.pg.q("SELECT region, owner FROM meta.region WHERE war = %s", cur)}
                 if w.get("owners") != db:
                     problems.append("war %s owners differ from meta.region" % cur)
+                dbf = {a: {"hsd": int(h), "prf": int(p), "rb": int(x), "neutral": int(n)} for a, h, p, x, n in self.pg.q(
+                    "SELECT region, hsd, prf, rb, neutral FROM meta.region WHERE war = %s", cur)}
+                if w.get("fields") != dbf:
+                    problems.append("war %s fields differ from meta.region" % cur)
             else:
                 problems.append("war/%s/war.json missing" % cur)
         if turn == TURNS_PER_ROUND:
@@ -1907,10 +1925,14 @@ class Run:
             side_mean["hsd"] >= (side_mean[s] or 0) for s in SIDES), "%s" % side_mean)
         # War.
         if self.sim is not None:
-            # Expected only for a whole season of two rounds or more (HSD takes one region per turn at best).
-            played = self.a.rounds * TURNS_PER_ROUND - self.a.start_turn + 1
-            self.check("war: at least one war ended", ev.get("wars_ended", 0) >= 1 or played < 2 * TURNS_PER_ROUND,
-                       "%d ended" % ev.get("wars_ended", 0))
+            # Expected only for a whole season of two rounds or more (W880: HSD takes 1 or 3 fields per turn,
+            # 24 to take; the war ends with the round of its decision).
+            played = self.played_turns
+            self.check("war: at least one war decided", ev.get("wars_decided", 0) >= 1 or played < 2 * TURNS_PER_ROUND,
+                       "%d decided" % ev.get("wars_decided", 0))
+            self.check("war: every decided war ended with its round", ev.get("wars_ended", 0) >= ev.get("wars_decided", 0)
+                       - (1 if self.war_state and self.war_state[2] else 0), "%d decided, %d ended" % (
+                           ev.get("wars_decided", 0), ev.get("wars_ended", 0)))
         # Rounds and carry-over.
         if self.a.rounds >= 2:
             self.check("carry-over chosen over the Core API", ev["carry_chosen"] > 0, "%d choices" % ev["carry_chosen"])
@@ -1920,7 +1942,8 @@ class Run:
                    "%d protocol, %d Core API" % (ev["proto_errors"], ev["api_errors"]))
         errs = self.server_log_errors()
         self.check("server log without errors", not errs, "; ".join(errs[:4]))
-        farm_turns = self.a.rounds - (1 if self.a.start_turn > 4 else 0)
+        # The farm plays in turn 4 of every round (W880: a run may stop early, --stop-after-war).
+        farm_turns = sum(1 for m in self.metrics if m["turn"] == 4)
         want = self.a.bot_cap + 1
         self.check("farmer ran his bot farm", ev["farmer_bot_battles"] >= want * farm_turns or self.a.farm_battles < want,
                    "%d bot-only battles in %d farm turns" % (ev["farmer_bot_battles"], farm_turns))
@@ -1952,8 +1975,8 @@ def load_sim(path):
     if not path:
         return None
     if not os.path.exists(path):
-        raise SetupError("meta_karte_sim.py not found: %s" % path)
-    spec = importlib.util.spec_from_file_location("meta_karte_sim", path)
+        raise SetupError("meta_karte_hex_sim.py not found: %s" % path)
+    spec = importlib.util.spec_from_file_location("meta_karte_hex_sim", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -1980,7 +2003,9 @@ def main():
                     help="[campaign] bot_only_battles_per_turn (rule 6; 1 so that the farm passes it in a short turn)")
     ap.add_argument("--farm-battles", type=int, default=2, help="bot-only battles of the farmer in turn 4 (cap + 1)")
     ap.add_argument("--checks-mode", default="enforce", choices=["observe", "enforce"])
-    ap.add_argument("--meta-sim", help="path of meta_karte_sim.py (Steelbound orchestra/kampagne/werkzeuge)")
+    ap.add_argument("--meta-sim", help="path of meta_karte_hex_sim.py (Steelbound orchestra/kampagne/werkzeuge)")
+    ap.add_argument("--stop-after-war", action="store_true",
+                    help="W880: stop after the round in which a war ended (the next war's first turn included)")
     ap.add_argument("--vt-doc", help="LOC_BOTS_VT_WAFFEN_DATEN.md for real VT values (default: synthetic values)")
     ap.add_argument("--workdir", help="work directory (default: a new temporary directory, deleted at the end)")
     ap.add_argument("--keep", action="store_true", help="keep the work directory and the database")
@@ -2026,13 +2051,17 @@ def main():
         if sim is not None:
             import json as _j
             regions = _j.load(open(os.path.join(REPO, "src", "campaign_core", "meta_hai_shi_dao.json"), encoding="utf-8"))["regions"]
-            code_of = {v: k for k, v in sim.NAMES.items()}
-            run.region_code = {r["id"]: code_of[r["name"]] for r in regions}
-            run.sim_start = {run.region_code[r["id"]]: (r.get("start") or "neu") for r in regions}
+            # The map order is the tool's ORDER (test meta_map_region_order_is_the_tools_order).
+            run.region_code = {r["id"]: sim.ORDER[i] for i, r in enumerate(regions)}
         run.build_roster()
         pg.psql(["-c", "SELECT pg_stat_statements_reset()"])
+        stop_at = None
         for rnd in range(1, a.rounds + 1):
+            if stop_at and (rnd, 1) > stop_at:
+                break
             for turn in range(a.start_turn if rnd == 1 else 1, TURNS_PER_ROUND + 1):
+                if stop_at and (rnd, turn) > stop_at:
+                    break
                 run.abs_turn = (rnd - 1) * TURNS_PER_ROUND + turn
                 # Wait for the turn's settings row (the service writes it at the change).
                 while True:
@@ -2047,6 +2076,11 @@ def main():
                 change = run.wait_change(rnd, turn, end)
                 run.change_stats.append(change)
                 run.checks_after_turn(rnd, turn, change)
+                run.played_turns += 1
+                if a.stop_after_war and stop_at is None and run.events.get("wars_ended", 0) > 0:
+                    # W880: the war ended with this round; play the first turn of the next war, then stop.
+                    stop_at = (rnd + 1, 1)
+                    log("a war ended: the run stops after round %d turn 1" % (rnd + 1))
         run.final_checks()
         code = 0 if all(ok for _, ok, _ in run.results) else 1
     except SetupError as e:

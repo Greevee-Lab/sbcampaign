@@ -300,13 +300,13 @@ pub fn round_file_name(season: i16, round: i16) -> String {
     format!("season-{season}-round-{round}.json")
 }
 
-/// One turn of the chronicle (compact: per side as `[hsd, prf, rb]`).
+/// One turn of the chronicle (compact: per side as `[hsd, prf, rb]`, the
+/// fields taken as `[zone, from, to]`; operation and season are in the
+/// round sections, decision and frozen turns in `event`).
 fn chronicle_entry(map: &MetaMap, t: &DecidedTurn, before: &Board, after: &Board) -> Value {
     json!({
         "week": t.week,
-        "season": t.season,
         "round": t.round,
-        "operation": operation(t.round),
         "turn": t.turn,
         "placement": placement_json(&t.rank),
         "won": trio(t.score.quotas.map(|q| q.won)),
@@ -314,10 +314,8 @@ fn chronicle_entry(map: &MetaMap, t: &DecidedTurn, before: &Board, after: &Board
         "event": event(t, before, after),
         "change": change_json(map, &t.change),
         "k": t.k,
-        "takes": takes_json(map, before, &t.takes),
+        "takes": t.takes.iter().map(|x| json!([map.regions[x.region].id, owner(x.from), side(x.to)])).collect::<Vec<_>>(),
         "fields": trio(after.totals()),
-        "decided": t.war_won && t.change.is_none(),
-        "frozen": t.frozen,
         "war_ended": t.war_ended,
     })
 }

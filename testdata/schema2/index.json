@@ -4,23 +4,34 @@
     "name": "Steelcore Campaign"
   },
   "current": 2,
-  "generated_at": "2027-07-23T06:00:00Z",
+  "generated_at": "2027-09-24T06:00:00Z",
   "kind": "war_index",
   "schema": 2,
   "wars": [
     {
-      "ended_at": "2027-04-19T06:00:00Z",
+      "decided": {
+        "operation": "Operation Cobalt",
+        "round": 3,
+        "season": 1,
+        "side": "hsd",
+        "turn": 4,
+        "week": 20
+      },
+      "ended_at": "2027-06-21T06:00:00Z",
+      "model": "fields",
       "path": "1/war.json",
       "started_at": "2027-01-04T06:00:00Z",
       "status": "ended",
       "war": 1,
-      "weeks": 15,
+      "weeks": 24,
       "winner": "hsd"
     },
     {
+      "decided": null,
       "ended_at": null,
+      "model": "fields",
       "path": "2/war.json",
-      "started_at": "2027-04-19T06:00:00Z",
+      "started_at": "2027-06-21T06:00:00Z",
       "status": "running",
       "war": 2,
       "weeks": 13,
