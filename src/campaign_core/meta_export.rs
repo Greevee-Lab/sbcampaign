@@ -363,7 +363,7 @@ fn sector_wins_by_turn(doc: &Value) -> Vec<[i64; 3]> {
 
 /// Build the archive of a finished round of the meta map from its decided
 /// turns (with the ownership before and after each) and the schema 1
-/// document of that round (`public::build_all` on a snapshot of the round;
+/// document of that round (`public::build_for_archive` on a snapshot of the round;
 /// `Value::Null` when the campaign data of the round is gone, e.g. after a
 /// season reset).
 pub fn build_round(
@@ -572,11 +572,11 @@ pub async fn export(
             .collect();
         // The campaign data of the round exists only in the season it was played in.
         let (doc, vts) = if Some(season) == current_season {
-            let mut snap = public::collect(pool, cfg.battles, Some(round)).await?;
+            let mut snap = public::collect(pool, cfg, Some(round)).await?;
             // The whole round is over: every turn closed.
             snap.period.round = round;
             snap.period.turn = TURNS_PER_ROUND + 1;
-            let (doc, _) = public::build_all(cfg, &snap, names);
+            let doc = public::build_for_archive(cfg, &snap, names);
             let vts: Vec<(String, String, i64)> =
                 snap.side_vts.iter().map(|(f, t, n)| (f.clone(), public::vt_display_name(&snap.vt_names, *t), *n)).collect();
             (doc, vts)

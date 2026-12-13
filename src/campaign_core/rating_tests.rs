@@ -434,7 +434,7 @@ async fn db_elo_not_in_the_public_export() {
     .parse()
     .unwrap();
     let cfg = PublicConfig::from_toml(&root).unwrap();
-    let snap = collect(&pool, cfg.battles, Some(round)).await.unwrap();
+    let snap = collect(&pool, &cfg, Some(round)).await.unwrap();
     let (doc, pilots) = build_all(&cfg, &snap, &mut Placeholders::new(&[7u8; 32], "test"));
     let mut text = String::from_utf8(render(&doc).unwrap()).unwrap();
     for (_, file) in render_pilots(&pilots).unwrap() {

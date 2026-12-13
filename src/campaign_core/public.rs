@@ -24,7 +24,11 @@
 //!   profile survives the change of the round; same fields, empty round
 //!   values when the pilot has not played in the round. At most
 //!   `MAX_PROFILES`; they give way (least relevant first) before the
-//!   document outgrows its limit.
+//!   document outgrows its limit. Security review W875: a war pilot only
+//!   under an own name held since the war (never a placeholder), a side only
+//!   with a mission in the round, none in a round archive
+//!   (`build_for_archive`); old pilot files go after the new document is in
+//!   place (`publish`).
 //! - One `REPEATABLE READ READ ONLY` transaction: a consistent snapshot that
 //!   cannot write.
 //!
@@ -312,19 +316,24 @@ pub struct TurnRow {
 pub struct SeasonPilot {
     pub player: Uuid,
     pub name: Option<String>,
-    /// The side of the account now (as `Standing::faction`).
-    pub faction: Option<String>,
     /// Kill points of the season (order of the profiles when they are cut).
     pub points: i64,
 }
 
-/// W875: the sums of one pilot in one war (`meta.war_pilot`) with the side of
-/// the account now; the pilots the war's leaderboards name get a profile.
+/// W875: the sums of one pilot in one war (`meta.war_pilot`); the pilots the
+/// war's leaderboards name get a profile.
 #[derive(Debug, Clone)]
 pub struct WarEntry {
     pub war: i32,
     pub pilot: super::meta_export::WarPilot,
-    pub faction: Option<String>,
+    /// Security review W875: the name `war.json` shows for this pilot is the
+    /// one the pilot holds now: the war still runs (its file is rewritten on
+    /// every export) or the pilot's display name was set before the war
+    /// ended (an ended war's file is written once after its end and then
+    /// never again; names are unique at any moment and every change moves
+    /// `display_name.changed_at`). Otherwise the frozen file shows an older
+    /// name, and a profile under the current one would not belong to it.
+    pub name_held: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -383,7 +392,10 @@ pub(crate) const HIDDEN: &str = "(SELECT xuid FROM public.accounts WHERE banned 
 
 /// Read the snapshot in one read-only transaction.
 /// `round` overrides the current round (tests); the period still comes from `settings`.
-pub async fn collect(pool: &PgPool, battles: usize, round: Option<i16>) -> Result<Snapshot, sqlx::Error> {
+/// From `cfg`: `battles` (the recent battles) and `leaderboard_size` (the war
+/// rows read for the profiles).
+pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> Result<Snapshot, sqlx::Error> {
+    let (battles, board_size) = (cfg.battles, cfg.leaderboard_size);
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
     // A slow query must not hold the snapshot (and its locks) for long; the timer simply tries again.
@@ -649,36 +661,48 @@ pub async fn collect(pool: &PgPool, battles: usize, round: Option<i16>) -> Resul
     // W875: pilots with values in the season (the leaderboard holds the
     // rounds of the current season) and the war sums, so profiles survive the
     // change of the round. Hidden players are left out as everywhere.
+    // Security review W875: no side of the account here (a pilot without a
+    // mission in the round shows none; the war side is in `war.json`).
     let season_sums = (1..=10).map(|i| format!("SUM(l.stat{i}) <> 0")).collect::<Vec<_>>().join(" OR ");
-    let rows: Vec<(Uuid, Option<String>, Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT l.xuid, d.name, a.faction::text, coalesce(SUM(l.stat4), 0)::bigint
+    let rows: Vec<(Uuid, Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT l.xuid, d.name, coalesce(SUM(l.stat4), 0)::bigint
          FROM public.leaderboard l
-         LEFT JOIN public.accounts a ON a.xuid = l.xuid
          LEFT JOIN core.display_name d ON d.player_id = l.xuid
          WHERE l.xuid NOT IN {HIDDEN}
-         GROUP BY l.xuid, d.name, a.faction
+         GROUP BY l.xuid, d.name
          HAVING {season_sums}"
     )))
     .fetch_all(&mut *tx)
     .await?;
-    let season_pilots =
-        rows.into_iter().map(|(player, name, faction, points)| SeasonPilot { player, name, faction, points }).collect();
-    let rows: Vec<(i32, Uuid, Option<String>, String, i64, i64, i64, i64, i64, Option<String>)> =
+    let season_pilots = rows.into_iter().map(|(player, name, points)| SeasonPilot { player, name, points }).collect();
+    // Only the rows the leaderboards of `war.json` can name (overall and per
+    // side, `leaderboard_size` each): `rank()` keeps every tie at the last
+    // place, the exact order (ties by the shown name) follows in
+    // `meta_export::board_players`. Hidden players are left out first, as in
+    // `meta_store::war_stats`.
+    let rows: Vec<(i32, Uuid, Option<String>, String, i64, i64, i64, i64, i64, bool)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT p.war, p.player, d.name, p.side, p.points, p.kills, p.deaths, p.wins, p.sorties, a.faction::text
-             FROM meta.war_pilot p
-             LEFT JOIN core.display_name d ON d.player_id = p.player
-             LEFT JOIN public.accounts a ON a.xuid = p.player
-             WHERE p.player NOT IN {HIDDEN}"
+            "SELECT war, player, name, side, points, kills, deaths, wins, sorties, name_held FROM (
+                 SELECT p.war, p.player, d.name, p.side, p.points, p.kills, p.deaths, p.wins, p.sorties,
+                        coalesce(w.ended_at IS NULL OR d.changed_at <= w.ended_at, false) AS name_held,
+                        rank() OVER (PARTITION BY p.war ORDER BY p.points DESC, p.kills DESC) AS overall,
+                        rank() OVER (PARTITION BY p.war, p.side ORDER BY p.points DESC, p.kills DESC) AS in_side
+                 FROM meta.war_pilot p
+                 JOIN meta.war w ON w.war = p.war
+                 LEFT JOIN core.display_name d ON d.player_id = p.player
+                 WHERE p.player NOT IN {HIDDEN}
+             ) r
+             WHERE r.overall <= $1 OR r.in_side <= $1"
         )))
+        .bind(board_size as i64)
         .fetch_all(&mut *tx)
         .await?;
     let war_pilots = rows
         .into_iter()
-        .map(|(war, player, name, side, points, kills, deaths, wins, sorties, faction)| WarEntry {
+        .map(|(war, player, name, side, points, kills, deaths, wins, sorties, name_held)| WarEntry {
             war,
             pilot: super::meta_export::WarPilot { player, name, side: Some(side), points, kills, deaths, wins, sorties },
-            faction,
+            name_held,
         })
         .collect();
     tx.rollback().await?;
@@ -1093,6 +1117,23 @@ pub fn build(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) -> V
 
 /// The public document plus one file per listed pilot (`<slug>`, document).
 pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) -> (Value, Vec<(String, Value)>) {
+    build_doc(cfg, snap, names, true)
+}
+
+/// Security review W875: the document of a finished round for its archive
+/// (`meta_export`). No profiles outside the list (`profiles[]` stays empty):
+/// the archive keeps none of them, so they must not take the room of its
+/// matches when the document is cut to size.
+pub fn build_for_archive(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) -> Value {
+    build_doc(cfg, snap, names, false).0
+}
+
+fn build_doc(
+    cfg: &PublicConfig,
+    snap: &Snapshot,
+    names: &mut Placeholders,
+    with_profiles: bool,
+) -> (Value, Vec<(String, Value)>) {
     let period = &snap.period;
     // Placeholder numbers for everyone who may appear, before any is used.
     let mut everyone: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
@@ -1216,8 +1257,9 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     // change of the round (the round's list starts empty): pilots of the
     // round beyond `ranking_pilots`, of the season, and the pilots the war
     // leaderboards name (the Hall of Fame links them). Most relevant first,
-    // at most `MAX_PROFILES`.
-    let profile_only = profile_selection(cfg, snap, &rows, &listed, names);
+    // at most `MAX_PROFILES`. None in a round archive.
+    let profile_only =
+        if with_profiles { profile_selection(cfg, snap, &rows, &listed, names) } else { Vec::new() };
     // W527: slugs (profile links) for the listed pilots, unique in the document.
     let slugs: HashMap<Uuid, String> = assign_slugs(
         &rows
@@ -1623,11 +1665,15 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
         .map(|(_, (n, s))| pilot_doc(s.player, n, s.faction.as_deref(), Some(s)))
         .collect();
     // W875: the profiles outside `pilots[]` (a pilot of the round beyond the
-    // list keeps the round values), indexed in `profiles[]`.
+    // list keeps the round values), indexed in `profiles[]`. Security review
+    // W875: the side only with a mission in this round (as in `pilots[]`);
+    // a pilot of the season or a war without one shows none, so the side the
+    // account has chosen since stays private (the war side is in `war.json`).
     let standing_of: HashMap<Uuid, &Standing> = rows.iter().map(|(_, s)| (s.player, *s)).collect();
     let mut profiles: Vec<Value> = Vec::with_capacity(profile_only.len());
     for p in &profile_only {
-        let doc = pilot_doc(p.player, &p.shown, p.faction.as_deref(), standing_of.get(&p.player).copied());
+        let standing = standing_of.get(&p.player).copied();
+        let doc = pilot_doc(p.player, &p.shown, standing.and_then(|s| s.faction.as_deref()), standing);
         profiles.push(json!({"pilot": p.shown, "slug": doc.0}));
         pilot_docs.push(doc);
     }
@@ -1722,7 +1768,6 @@ pub struct ProfileOnly {
     pub player: Uuid,
     pub shown: String,
     pub placeholder: bool,
-    pub faction: Option<String>,
 }
 
 /// W875: the pilots that get a profile without a place in `pilots[]`, most
@@ -1731,6 +1776,14 @@ pub struct ProfileOnly {
 /// kill points of the season), (3) pilots the leaderboards of a war name (the
 /// latest war first, then the best place). Hidden players never reach the
 /// snapshot. Ties: the shown name.
+///
+/// Security review W875: a war pilot gets a profile only under the name the
+/// war's file shows for that pilot. Never under a placeholder (`Pilot #NNNN`
+/// is a number of the current season and of the current document; an ended
+/// war's file keeps the number of its own time, which may be someone else's
+/// now), and never when the pilot has changed the display name since the war
+/// ended (`WarEntry::name_held`). A war pilot that is also a pilot of the
+/// round or the season keeps the profile from there.
 pub fn profile_selection(
     cfg: &PublicConfig,
     snap: &Snapshot,
@@ -1743,9 +1796,9 @@ pub fn profile_selection(
         None => (names.label(player), true),
     };
     let in_list: HashSet<Uuid> = rows.iter().enumerate().filter(|(i, _)| listed.contains(i)).map(|(_, (_, s))| s.player).collect();
-    // player -> (priority, shown name, placeholder, side now)
-    let mut best: HashMap<Uuid, ((u8, i64, i64), String, bool, Option<String>)> = HashMap::new();
-    let mut offer = |player: Uuid, key: (u8, i64, i64), name: Option<&str>, faction: Option<&str>| {
+    // player -> (priority, shown name, placeholder)
+    let mut best: HashMap<Uuid, ((u8, i64, i64), String, bool)> = HashMap::new();
+    let mut offer = |player: Uuid, key: (u8, i64, i64), name: Option<&str>| {
         if in_list.contains(&player) {
             return;
         }
@@ -1754,31 +1807,35 @@ pub fn profile_selection(
             Some(e) => e.0 = key,
             None => {
                 let (n, ph) = shown(&player, name);
-                best.insert(player, (key, n, ph, faction.map(str::to_owned)));
+                best.insert(player, (key, n, ph));
             }
         }
     };
     for (i, (_, s)) in rows.iter().enumerate() {
-        offer(s.player, (0, i as i64, 0), s.name.as_deref(), s.faction.as_deref());
+        offer(s.player, (0, i as i64, 0), s.name.as_deref());
     }
     for p in &snap.season_pilots {
-        offer(p.player, (1, -p.points, 0), p.name.as_deref(), p.faction.as_deref());
+        offer(p.player, (1, -p.points, 0), p.name.as_deref());
     }
     let mut by_war: HashMap<i32, Vec<&WarEntry>> = HashMap::new();
     for w in &snap.war_pilots {
         by_war.entry(w.war).or_default().push(w);
     }
     for (war, entries) in &by_war {
+        // The places over every pilot of the war (as in `war.json`), the
+        // profile only for those with a name of their own held since then.
         let pilots: Vec<super::meta_export::WarPilot> = entries.iter().map(|w| w.pilot.clone()).collect();
         let of: HashMap<Uuid, &WarEntry> = entries.iter().map(|w| (w.pilot.player, *w)).collect();
         for (player, place) in super::meta_export::board_players(&pilots, names, cfg.leaderboard_size) {
             let w = of[&player];
-            offer(player, (2, -i64::from(*war), place as i64), w.pilot.name.as_deref(), w.faction.as_deref());
+            if w.name_held && clean_name(w.pilot.name.as_deref()).is_some() {
+                offer(player, (2, -i64::from(*war), place as i64), w.pilot.name.as_deref());
+            }
         }
     }
     let mut out: Vec<((u8, i64, i64), ProfileOnly)> = best
         .into_iter()
-        .map(|(player, (key, shown, placeholder, faction))| (key, ProfileOnly { player, shown, placeholder, faction }))
+        .map(|(player, (key, shown, placeholder))| (key, ProfileOnly { player, shown, placeholder }))
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.shown.cmp(&b.1.shown)).then(a.1.player.cmp(&b.1.player)));
     out.truncate(MAX_PROFILES);
@@ -1840,13 +1897,11 @@ pub fn render_pilots(docs: &[(String, Value)]) -> Result<Vec<(String, Vec<u8>)>,
 }
 
 /// Write the pilot files: changed ones atomically (unchanged files keep their
-/// time stamp, so their ETag stays), then remove the files of pilots that are
-/// no longer listed. Only names of the slug form are ever touched.
-/// Returns (written, removed).
-pub fn sync_pilot_files(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<(usize, usize)> {
+/// time stamp, so their ETag stays). Removes nothing. Returns the number
+/// written.
+pub fn write_pilot_files(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<usize> {
     std::fs::create_dir_all(dir)?;
     let mut written = 0;
-    let keep: HashSet<String> = files.iter().map(|(s, _)| format!("{s}.json")).collect();
     for (slug, data) in files {
         let path = dir.join(format!("{slug}.json"));
         if std::fs::read(&path).is_ok_and(|old| old == *data) {
@@ -1855,8 +1910,22 @@ pub fn sync_pilot_files(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Res
         write_atomic(&path, data)?;
         written += 1;
     }
+    Ok(written)
+}
+
+/// Remove the pilot files (and left-over temporary files) of pilots that are
+/// not in `files`. Only names of the slug form are ever touched. Call it only
+/// after the main document that no longer names them is in place
+/// (`publish`). Returns the number removed.
+pub fn remove_stale_pilot_files(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<usize> {
+    let keep: HashSet<String> = files.iter().map(|(s, _)| format!("{s}.json")).collect();
     let mut removed = 0;
-    for e in std::fs::read_dir(dir)? {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    for e in entries {
         let e = e?;
         let Some(name) = e.file_name().to_str().map(str::to_owned) else { continue };
         let ours = name.strip_suffix(".json").is_some_and(valid_slug)
@@ -1866,6 +1935,18 @@ pub fn sync_pilot_files(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Res
             removed += 1;
         }
     }
+    Ok(removed)
+}
+
+/// Publish one export: (1) the pilot files, so every slug of the new
+/// document has its file; (2) the main document, atomically; (3) only then
+/// the files the new document no longer names. Security review W875: any
+/// error before (3) leaves every old file in place, so the document still
+/// online never links a removed profile. Returns (written, removed).
+pub fn publish(doc_path: &Path, doc: &[u8], dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<(usize, usize)> {
+    let written = write_pilot_files(dir, files)?;
+    write_atomic(doc_path, doc)?;
+    let removed = remove_stale_pilot_files(dir, files)?;
     Ok((written, removed))
 }
 
@@ -1910,18 +1991,14 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), String> {
 pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = PublicConfig::from_toml(root)?;
     let key = load_or_create_key(&cfg.name_key)?;
-    let snap = collect(pool, cfg.battles, None).await?;
+    let snap = collect(pool, &cfg, None).await?;
     let mut names = Placeholders::new(&key, &cfg.season);
     let (doc, pilots) = build_all(&cfg, &snap, &mut names);
     let bytes = render(&doc)?;
     let pilot_files = render_pilots(&pilots)?;
     // Pilot files first, so every slug in the new document has its file; old
     // files go only after the document no longer names them.
-    let dir = pilot_dir(&cfg);
-    let (written, _) = sync_pilot_files(&dir, &pilot_files)?;
-    let path = cfg.out_file();
-    write_atomic(&path, &bytes)?;
-    let (_, removed) = sync_pilot_files(&dir, &pilot_files)?;
+    let (written, removed) = publish(&cfg.out_file(), &bytes, &pilot_dir(&cfg), &pilot_files)?;
     eprintln!(
         "public export: {} round {} turn {}, {} pilots, {} profiles outside the list, {} battles, {} matches, {} bytes; pilot files {} ({} written, {} removed)",
         cfg.campaign,
