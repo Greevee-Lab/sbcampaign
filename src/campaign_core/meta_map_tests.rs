@@ -833,3 +833,15 @@ fn island_memory_over_operations() {
     // Out-of-range sectors are ignored.
     assert_eq!(island_memory(&[(24, Some(HSD)), (-1, Some(HSD))]).iter().map(|m| m.fought).sum::<i64>(), 0);
 }
+
+#[test]
+fn w880_separated_by_shows_ties() {
+    let score = TurnScore::new(3, [2, 2, 1], [100, 100, 900]).unwrap();
+    let rank = rank_turn(&score, [true; 3]);
+    assert_eq!(rank, [0, 1, 2]);
+    assert_eq!(separated_by(&score, &rank), ["order", "quota"]);
+    let score = TurnScore::new(3, [1, 1, 1], [100, 200, 300]).unwrap();
+    let rank = rank_turn(&score, [true; 3]);
+    assert_eq!((rank.clone(), separated_by(&score, &rank)), (vec![2, 1, 0], vec!["points", "points"]));
+    assert!(separated_by(&score, &[1]).is_empty());
+}

@@ -1274,6 +1274,10 @@
     ],
     "round": 5,
     "season": 1,
+    "separated_by": [
+      "quota",
+      "points"
+    ],
     "stakes": [
       {
         "attacker": "hsd",

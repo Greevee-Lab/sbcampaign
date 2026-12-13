@@ -192,14 +192,16 @@ first turn (for war 1 the start of the campaign).
 ```json
 {"week": 14, "season": 1, "round": 4, "operation": "Drumfire", "turn": 5, "ends_at": "2027-07-26T06:00:00Z",
  "stakes": [{"sector": 12, "zone": "com-dang", "attacker": "prf", "defender": "hsd"}, "..."],
- "placement": ["hsd", "prf", "rb"], "won": [1, 0, 0], "possible": [3, 3, 3], "points": [158, 0, 74],
+ "placement": ["hsd", "prf", "rb"], "separated_by": ["quota", "points"], "won": [1, 0, 0], "possible": [3, 3, 3], "points": [158, 0, 74],
  "k": 3, "takes": [{"zone": "wei-gu-pass", "from": "rb", "to": "hsd", "hq": false, "owner_change": null}, "..."],
  "frozen": false, "decides": null, "war_won": null, "ends_war": false,
  "owners": {"xin-feng-tian": "hsd", "...": "..."}, "fields": {"xin-feng-tian": {"hsd": 3, "prf": 0, "rb": 0, "neutral": 0}, "...": "..."},
  "options": [{"placement": ["hsd", "prf", "rb"], "takes": ["..."], "decides_with": null}, "..."]}
 ```
 
-"If the turn ended now": `won`/`points` as `wartide` stands, the placement,
+"If the turn ended now": `won`/`points` as `wartide` stands, the placement
+(`separated_by`, W880 addendum 5: `"quota"`/`"points"`/`"order"` between
+each two neighbouring places, see "Forecast" below),
 `k` and the fields it would take, the owners and fields after it, `decides`
 (the side that would then hold everything; `war_won` is the same value under
 its old name) and `ends_war` (decided and this is turn 8). `options` lists
@@ -268,3 +270,40 @@ latest fight, `null` when it had no strict leader or never), `streak`
 change; the weeks of the season running at the W880 deploy are filled in
 from `wartide`, earlier seasons are not known. `island` is `null` without
 the meta campaign.
+
+### Theatre map (W880 addendum 5)
+
+The server hands out the 103 hex fields of the theatre map (the game's "War
+situation" screen) itself, so the web page and the launcher need no game
+tables: one field per percent of war influence (`sides[].influence`), HSD,
+PRF and RB pick in turn from the game's priority lists, then the game's swaps
+for some pairs of percentages, before RB joins field 8 shows field 2, every
+side in the war holds its base field (HSD 51, PRF 63, RB 8). Same result as
+`forceOwners` of the web page up to now.
+
+```json
+"theatre": {"owners": ["hsd", "hsd", null, "prf", "..."]}
+```
+
+- `theatre.owners`: 103 entries, field index as in the page's `cells[]`
+  (the map geometry stays with the page); `"hsd"`/`"prf"`/`"rb"` or `null`
+  (no side). From `sides[].influence` of the running turn.
+- `turns[].theatre`: the same after every turn so far, from
+  `turns[].influence` (RB only from turn 3); the running turn equals
+  `theatre`.
+- Both are `null` when the server has no tables (`[public] theatre_tables`
+  missing or not the game's; logged at every export). Readers then show the
+  base fields only, as the Steelbound client does without the game.
+
+### Forecast "If the turn ended now" (`live`, W880 addendum 5)
+
+`live` above is the forecast: the same rule as the real turn change
+(`play_turn`, nothing written) on the sector wins as they stand. Placement by
+sector share (`won` / `possible`), then war points, then the order of the
+sides; `separated_by` (one entry per two neighbouring places of `placement`)
+says which: `"quota"`, `"points"` or `"order"` (a full tie, the side order
+decides). `k`, `takes`, `owners`, `fields`, `decides`, `ends_war` as the
+turn would end. With no further result until the end of the turn the decided
+week equals it (`last_week.k`/`takes`, top-level `owners`/`fields`; test
+`db_meta_forecast_equals_the_turn_end`).
+

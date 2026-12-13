@@ -35,11 +35,14 @@ pub mod trade_market;
 mod trade_view;
 pub mod supply;
 pub mod takt;
+pub mod theatre;
 pub mod turn;
 pub mod vt_combat;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod theatre_tests;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]

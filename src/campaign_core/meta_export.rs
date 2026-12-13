@@ -18,7 +18,7 @@
 
 use super::meta_map::{
     Board, Change, FIELDS_PER_REGION, Fields, MetaBoard, MetaMap, Order, Owner, SIDES, Take, orders, play_turn,
-    possible_in_turn, rank_by, stakes, turn_options,
+    possible_in_turn, rank_by, separated_by, stakes, turn_options,
 };
 use super::meta_store::{DecidedTurn, LiveTurn, WarRow, boards_after, round_orders};
 use super::operation::Operations;
@@ -423,6 +423,8 @@ fn live_json(map: &MetaMap, board: &Board, decided: Option<usize>, l: &LiveTurn,
         "ends_at": ts(l.ends_at),
         "stakes": if decided.is_some() { json!([]) } else { stakes_json(map, ords, board, l.turn) },
         "placement": placement_json(&out.rank),
+        // W880 addendum 5: what separates each two neighbouring places (a tie is visible).
+        "separated_by": separated_by(&l.score, &out.rank),
         "won": trio(l.score.quotas.map(|q| q.won)),
         "possible": trio(l.score.quotas.map(|q| q.possible)),
         "points": trio(l.score.points),

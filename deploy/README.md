@@ -29,6 +29,7 @@ script takes the ssh target from the environment.
 | `/var/lib/steelcore/status/` | collected status and table fingerprints | service |
 | `/var/lib/steelcore/public/` | public campaign data `<campaign>.json` (0755/0644, read by steelnet) | service |
 | `/var/lib/steelcore/public-name.key` | secret key of the `Pilot #NNNN` placeholders (0600) | service |
+| `/var/lib/steelcore/theatre-tables.bin` | W880: the game's theatre tables from the operator's `loc.xbe` (0640, never in a repository; optional, see "Theatre tables") | admin, read by service |
 
 The services run as user `steelcore` in `steelcore.slice` (one core, 512 MB in
 total) and may only write `/var/lib/steelcore` and `/etc/steelcore`. The
@@ -482,6 +483,35 @@ with the Core API (`AdminService.SetIdentitySuspended`).
 connect until it is started again. To keep it off across reboots also run
 `sudo steelnet-admin svc disable steelcore`. Data stays untouched.
 
+## Theatre tables (W880)
+
+The public export hands out the fields of the theatre map ("War situation"
+screen) with the game's own priority lists and swaps
+(`src/campaign_core/theatre.rs`). They are game data and are **not** in this
+repository; the server reads them from a data file, `[public]
+theatre_tables` (default `/var/lib/steelcore/theatre-tables.bin`), at every
+export run. Without the file, or with a file that is not the game's table
+block (length 0x488, SHA-256 checked), the export logs one line
+(`theatre tables not loaded`) and writes `theatre: null`; nothing else
+changes and nothing fails.
+
+Making the file needs the operator's own `loc.xbe` (Line of Contact); the
+tool only reads it and checks the block, it contains no game bytes itself:
+
+```sh
+python3 tools/theatre_tables.py /path/to/loc.xbe theatre-tables.bin   # exit 0: written, 1: no match
+```
+
+Copy it to the server and place it as `/var/lib/steelcore/theatre-tables.bin`,
+readable by user `steelcore` (for example `root:steelcore`, mode 0640; the
+host admin does this, like the TLS files). The next export run picks it up;
+no restart needed.
+
+Only the `steelcore` user (the export) has to read it. The file never goes
+into a repository, a release artifact or a backup outside the server. A new
+release needs no new file; the tables only change with another game version
+(the check then refuses them, logged).
+
 ## Public campaign data
 
 The steelcore web page (core.steelbound.dev) shows the campaign map, rankings,
@@ -547,6 +577,9 @@ W531: `battles[].vt`, `matches[].sides[].pilots[].vt`, pilot files
 3), `vts_since` (UTC day of the first recorded sortie or `null`), pilot files
 `vts[] {vt, driven, lost, wins, kills, points}`, `favorite_vt {vt, battles} |
 null`, `killed_by_type[] {vt, kills}`.
+W880 addendum 5: `theatre {owners[103]}` and `turns[].theatre` (owner of
+every field of the theatre map, `null` without the game's tables; see
+"Theatre tables (W880)" and docs/SCHEMA2.md).
 W835: `battles[].unrated` and pilot files `battles[].unrated` (`true` only for
 a result whose stats were never booked for the rankings: unpaired, annulled
 battle, battle against bots only; absent otherwise); the battle entries show

@@ -133,6 +133,12 @@ pub struct PublicConfig {
     pub side_names: [String; 3],
     /// Length of one turn (`[campaign] turn_minutes`, default one week).
     pub turn_length: Duration,
+    /// W880: data file with the game's theatre tables (`theatre_tables`,
+    /// outside the repository; see `theatre`).
+    pub theatre_tables: PathBuf,
+    /// The tables once loaded ([`PublicConfig::load_theatre`]); `None`: no
+    /// `theatre` result in the export.
+    pub theatre: Option<std::sync::Arc<super::theatre::Tables>>,
 }
 
 /// W835 (schema 1, additive): a battle entry whose stats were not booked for
@@ -243,8 +249,27 @@ impl PublicConfig {
             sector_names,
             side_names,
             turn_length: super::turn::turn_length(turn_minutes),
+            theatre_tables: PathBuf::from(
+                text(p, "theatre_tables", 200)?.unwrap_or(super::theatre::DEFAULT_PATH.into()),
+            ),
+            theatre: None,
             campaign,
         })
+    }
+
+    /// W880: read the theatre tables (once per export run); a missing or
+    /// wrong file is logged and leaves the export without `theatre`.
+    pub fn load_theatre(&mut self) {
+        self.theatre = super::theatre::load_for_export(&self.theatre_tables);
+    }
+
+    /// W880: the theatre map for war influence `inf` in turn `turn`
+    /// (`{"owners": [side or null per field]}`), `None` without tables.
+    pub fn theatre_json(&self, inf: [i64; 3], turn: i16) -> Option<Value> {
+        let t = self.theatre.as_deref()?;
+        let in_war = [true, true, turn >= RB_START_TURN];
+        let own = super::theatre::owners(t, inf, in_war);
+        Some(json!({"owners": own.iter().map(|o| o.map(|s| SIDES[s])).collect::<Vec<_>>()}))
     }
 
     pub fn out_file(&self) -> PathBuf {
@@ -1590,6 +1615,8 @@ fn build_doc(
                 "battles": battles_t,
                 "war_points": {"hsd": wp[0], "prf": wp[1], "rb": wp[2]},
                 "influence": {"hsd": inf[0], "prf": inf[1], "rb": inf[2]},
+                // W880: the theatre map after the turn (absent without the game's tables).
+                "theatre": cfg.theatre_json(inf, t),
                 "pilot": pilot,
                 "closest": close.map(|(i, l, g, m)| json!({"sector": i, "leader": l.map(|l| SIDES[l]), "gap": g, "margin": m})),
             });
@@ -1769,6 +1796,8 @@ fn build_doc(
             "turn_ends_at": ts(period.ends_at),
         },
         "sides": sides,
+        // W880: the theatre map as it stands (`null` without the game's tables).
+        "theatre": cfg.theatre_json(infl, period.turn),
         "sectors": sectors,
         "island": island_json(snap),
         "leaderboards": boards,
@@ -2066,7 +2095,8 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), String> {
 /// `sbcampaign <config> --public-export`: collect, build, write. Exit code != 0 on any error;
 /// the previous file then stays as it was.
 pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = PublicConfig::from_toml(root)?;
+    let mut cfg = PublicConfig::from_toml(root)?;
+    cfg.load_theatre();
     let key = load_or_create_key(&cfg.name_key)?;
     let snap = collect(pool, &cfg, None).await?;
     let mut names = Placeholders::new(&key, &cfg.season);

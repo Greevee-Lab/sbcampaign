@@ -56,6 +56,8 @@ pub(super) const KEYS: &[&str] = &[
     "profiles",
     // W880: operation name of the round; island memory (KRIEG_UND_KAMPAGNE.md 8.5/8.7).
     "operation", "island", "landings", "fought", "last", "streak",
+    // W880 addendum 5: theatre map (owner per field, from the game's tables outside the repository).
+    "theatre", "owners",
 ];
 
 /// Keys of a pilot file (W527).
@@ -893,7 +895,7 @@ fn row(n: u128, turn: i16, f: &str, stats: [i64; 10]) -> TurnRow {
 }
 
 /// Turn 3 of round 1: turns 1 and 2 are closed.
-fn snapshot_with_turns() -> Snapshot {
+pub(super) fn snapshot_with_turns() -> Snapshot {
     let mut snap = snapshot();
     // stats: hits, shots, kills, kill points, deaths, wins, missions, base captures, captures, tippings
     snap.turn_rows = vec![

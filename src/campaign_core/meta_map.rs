@@ -265,6 +265,25 @@ pub fn rank_turn(score: &TurnScore, alive: [bool; 3]) -> Vec<usize> {
 }
 
 
+/// W880 addendum 5: how each two neighbouring places of `rank` (from
+/// [`rank_turn`]) are separated: `"quota"` (more sectors of the possible),
+/// `"points"` (equal quota, more war points) or `"order"` (both equal: the
+/// order of the sides decides). One entry less than `rank`.
+pub fn separated_by(score: &TurnScore, rank: &[usize]) -> Vec<&'static str> {
+    rank.windows(2)
+        .map(|w| {
+            let (a, b) = (w[0], w[1]);
+            if score.quotas[a].units() != score.quotas[b].units() {
+                "quota"
+            } else if score.points[a] != score.points[b] {
+                "points"
+            } else {
+                "order"
+            }
+        })
+        .collect()
+}
+
 // ---- Field model (W880) -------------------------------------------------------
 
 /// Fields of every region.

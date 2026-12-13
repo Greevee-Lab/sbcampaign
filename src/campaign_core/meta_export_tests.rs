@@ -180,6 +180,8 @@ const KEYS2: &[&str] = &[
     "rank", "pilot", "side", "kills", "deaths", "wins", "sorties", "vt_mix", "vt", "battles", "totals", "pilots",
     "wars", "path", "turns", "sector_wins", "war_points", "meta", "decided_at", "owners_before", "owners_after",
     "sectors", "matches",
+    // W880 addendum 5: what separates two neighbouring places of the live turn (a tie is visible).
+    "separated_by",
 ];
 
 fn assert_keys(doc: &Value) {
@@ -1327,4 +1329,51 @@ async fn db_meta_time_lapse() {
     assert_eq!(idx["current"], want_wars.last().unwrap().war);
     assert_eq!(std::fs::read(&w1).unwrap(), bytes);
     std::fs::remove_dir_all(&out).unwrap();
+}
+
+/// W880 addendum 5: `war.json` of war 1 as the export builds it (with the live turn when one runs).
+async fn war_doc(pool: &sqlx::PgPool, live: Option<&LiveTurn>, now: DateTime<Utc>) -> Value {
+    let map = MetaMap::hai_shi_dao();
+    let war = meta_store::wars(pool).await.unwrap().into_iter().find(|w| w.war == 1).unwrap();
+    let turns = meta_store::decided_turns(pool, 1).await.unwrap();
+    let (c, n, s, now) = header(now);
+    let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
+    build_war(&h, map, &war, &turns, live, &WarStats::default(), &mut names(), 10, &ops(&turns, live))
+}
+
+#[tokio::test]
+async fn db_meta_forecast_equals_the_turn_end() {
+    // "If the turn ended now" (`live`): with no more results until the end of the turn, the decided week
+    // equals the forecast - placement, k, fields, owners, the decision.
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let t = t0();
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    // (turn, won, points, separated_by, k): quota 2:1 -> k 2; equal quota, points decide; all equal, the
+    // order of the sides decides; nobody wins; a clean sweep (k 3).
+    let cases: [(i16, [i16; 3], [i64; 3], &[&str], i64); 5] = [
+        (1, [2, 1, 0], [200, 100, 0], &["quota"], 2),
+        (2, [1, 1, 0], [100, 300, 0], &["points"], 1),
+        (3, [1, 1, 1], [100, 100, 100], &["order", "order"], 1),
+        (4, [0, 0, 0], [0, 0, 0], &["order", "order"], 0),
+        (5, [3, 0, 0], [300, 0, 0], &["quota", "order"], 3),
+    ];
+    for (i, (turn, won, points, sep, k)) in cases.into_iter().enumerate() {
+        let end = at(t, i as i64 + 1);
+        tides(&pool, base, turn, won, points).await;
+        let live = meta_store::live_turn(&pool, (base, turn, end), 0).await.unwrap().unwrap();
+        let before = war_doc(&pool, Some(&live), end - Duration::hours(1)).await;
+        let f = &before["live"];
+        assert_eq!(f["separated_by"], json!(sep), "turn {turn}");
+        assert_eq!(f["k"], k, "turn {turn}");
+        let d = meta_store::turn_end(&mut *conn(&pool).await, base, turn, end, 0).await.unwrap();
+        let after = war_doc(&pool, None, end).await;
+        let w = &after["last_week"];
+        assert_eq!(f["placement"], json!(d.rank.iter().map(|&s| SIDES[s]).collect::<Vec<_>>()), "turn {turn}");
+        assert_eq!((&f["k"], &f["takes"]), (&w["k"], &w["takes"]), "turn {turn}");
+        assert_eq!((&f["owners"], &f["fields"]), (&after["owners"], &after["fields"]), "turn {turn}");
+        assert_eq!(f["decides"].is_string(), d.war_won, "turn {turn}");
+    }
 }

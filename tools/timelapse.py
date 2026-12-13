@@ -436,6 +436,9 @@ out_dir = "{fwd(os.path.join(workdir, "public"))}"
 name_key = "{fwd(os.path.join(workdir, "public-name.key"))}"
 map_base = 1
 '''
+    if a.theatre_tables:
+        # W880 addendum 5: the game's theatre tables (operator's data file, never in the repository).
+        cfg += 'theatre_tables = "%s"\n' % fwd(os.path.abspath(a.theatre_tables))
     # The placeholder key of the export (32 random bytes). The server creates it itself on every
     # platform since W862; the tool writes it first so that the leak check knows the key.
     name_key = secrets.token_bytes(32)
@@ -1871,6 +1874,13 @@ class Run:
             j = json.load(open(top, encoding="utf-8"))
             if j.get("schema") != 1:
                 problems.append("schema 1 file has schema %s" % j.get("schema"))
+            # W880 addendum 5: the theatre map with the tables, null without them.
+            maps = [j.get("theatre")] + [t.get("theatre") for t in j.get("turns") or []]
+            if self.a.theatre_tables:
+                if not all(isinstance(m, dict) and len(m.get("owners") or []) == 103 for m in maps):
+                    problems.append("theatre map missing or not 103 fields")
+            elif any(m is not None for m in maps):
+                problems.append("theatre map without tables")
         idx = os.path.join(base, CAMPAIGN_ID, "war", "index.json")
         if not os.path.exists(idx):
             problems.append("war/index.json missing")
@@ -2080,6 +2090,8 @@ def main():
     ap.add_argument("--keep", action="store_true", help="keep the work directory and the database")
     ap.add_argument("--report", help="write the report (JSON) to this file")
     ap.add_argument("--snapshots", help="W880: copy the public export after every turn to <dir>/r<round>t<turn>")
+    ap.add_argument("--theatre-tables", help="W880: data file with the game's theatre tables (tools/theatre_tables.py); "
+                    "the export must then carry the theatre map, without it theatre is null")
     a = ap.parse_args()
     if not 20 <= a.pilots <= 40:
         ap.error("--pilots must be 20..40")
