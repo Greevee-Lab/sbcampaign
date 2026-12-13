@@ -54,8 +54,8 @@ pub(super) const KEYS: &[&str] = &[
     "unrated",
     // W875: profiles outside the full ranking list (name and slug only).
     "profiles",
-    // W880: operation name of the round.
-    "operation",
+    // W880: operation name of the round; island memory (KRIEG_UND_KAMPAGNE.md 8.5/8.7).
+    "operation", "island", "landings", "fought", "last", "streak",
 ];
 
 /// Keys of a pilot file (W527).
@@ -154,6 +154,9 @@ pub(super) fn snapshot() -> Snapshot {
         vt_rows_complete: true,
         season_pilots: Vec::new(),
         war_pilots: Vec::new(),
+        // W880: the 3rd operation; sector 0 won twice by HSD, sector 1 once by PRF, sector 2 a draw.
+        operation: Some(3),
+        island: super::meta_store::island_memory(&[(0, Some(0)), (1, Some(1)), (2, None), (0, Some(0))]),
     }
 }
 
@@ -593,7 +596,8 @@ fn public_document_size_is_bounded() {
     let kept = doc["matches"].as_array().unwrap().len();
     // W531: with a VT name (20 characters) on every battle and pilot, 5 matches
     // stay in this extreme case (W529 without VTs: 8); matches give way first.
-    assert!(kept >= 5, "the largest configuration still shows {kept} matches");
+    // W880: the island memory (24 sectors) costs one more: 4.
+    assert!(kept >= 4, "the largest configuration still shows {kept} matches");
     eprintln!("worst case: {kept} of 50 matches kept");
     // W875: 750 pilots of the round beyond the list: profiles as far as they
     // fit next to the first matches, each with its file.
@@ -1644,7 +1648,7 @@ fn war_board_names(c: &PublicConfig, snap: &Snapshot, war: i32, names: &mut Plac
     let h = Header { campaign: &c.campaign, name: &c.name, side_names: &side_names, now: snap.now, turn_secs: None };
     let row = WarRow::new(war, snap.now);
     let map = super::meta_map::MetaMap::hai_shi_dao();
-    let doc = build_war(&h, map, &row, &[], None, &stats, names, c.leaderboard_size);
+    let doc = build_war(&h, map, &row, &[], None, &stats, names, c.leaderboard_size, &Default::default());
     let mut out = HashSet::new();
     for (_, board) in doc["leaderboards"].as_object().unwrap() {
         for p in board.as_array().unwrap() {
@@ -1787,7 +1791,7 @@ async fn db_public_profiles_after_the_round_change() {
     let Some(pool) = test_pool().await else { return };
     // Schema meta is global: hold the lock of the meta tests and empty it.
     let _m = super::meta_export_tests::META_DB.lock().await;
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
     let round = 2000 + (fresh() % 28000) as i16;
     let tag = fresh() % 100_000;
     let ace = format!("Prof Ace {tag}");
@@ -1853,7 +1857,7 @@ async fn db_public_profiles_after_the_round_change() {
     let mut want = vec![ace.clone(), wolf.clone()];
     want.sort();
     assert_eq!(on_board, want);
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }
 
 // ---- Security review W875 ------------------------------------------------
@@ -1943,7 +1947,7 @@ fn secrev_round_archive_keeps_its_matches() {
         now: snap.now,
         turn_secs: None,
     };
-    let mut round = super::meta_export::build_round(&h, super::meta_map::MetaMap::hai_shi_dao(), 1, 1, &[], &arch, &[]);
+    let mut round = super::meta_export::build_round(&h, super::meta_map::MetaMap::hai_shi_dao(), 1, 1, &[], &arch, &[], &Default::default());
     super::meta_export::render_round(&mut round).unwrap();
     assert_eq!(round["matches"].as_array().unwrap().len(), arch_kept);
 }
@@ -1984,7 +1988,7 @@ fn secrev_publish_removes_old_pilot_files_last() {
 async fn db_secrev_war_rows_names_held_and_board_places() {
     let Some(pool) = test_pool().await else { return };
     let _m = super::meta_export_tests::META_DB.lock().await;
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
     let tag = fresh() % 100_000;
     let named = |s: &str| format!("Sr {s} {tag}");
     let old = player(&pool, "hsd", Some(&named("Old")), false, false).await;
@@ -2060,5 +2064,5 @@ async fn db_secrev_war_rows_names_held_and_board_places() {
     let on_board: HashSet<Uuid> =
         super::meta_export::board_players(&all, &names, c.leaderboard_size).into_iter().map(|(p, _)| p).collect();
     assert!(on_board.is_subset(&war2), "the prefilter keeps every pilot of the leaderboards");
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }

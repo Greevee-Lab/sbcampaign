@@ -17,11 +17,11 @@
 //! left out.
 
 use super::meta_map::{
-    Board, Change, FIELDS_PER_REGION, Fields, MetaBoard, MetaMap, Owner, SIDES, Take, play_turn, possible_in_turn,
-    rank_by, turn_options,
+    Board, Change, FIELDS_PER_REGION, Fields, MetaBoard, MetaMap, Order, Owner, SIDES, Take, orders, play_turn,
+    possible_in_turn, rank_by, stakes, turn_options,
 };
-use super::meta_store::{DecidedTurn, LiveTurn, WarRow, boards_after};
-use super::operation::operation_name;
+use super::meta_store::{DecidedTurn, LiveTurn, WarRow, boards_after, round_orders};
+use super::operation::Operations;
 use super::public::{self, Placeholders, PublicConfig, TURNS_PER_ROUND};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
@@ -93,8 +93,68 @@ fn takes_json(map: &MetaMap, before: &Board, takes: &[Take]) -> Value {
         .collect()
 }
 
-fn operation(round: i16) -> Value {
-    operation_name(round).map_or(Value::Null, Value::from)
+/// Code word of operation (season, round) ("Cobalt"; W880 addendum 1: the
+/// word only, without "Operation").
+fn operation(ops: &Operations, season: i16, round: i16) -> Value {
+    ops.word(season, round).map_or(Value::Null, Value::from)
+}
+
+/// The orders of a round (KRIEG_UND_KAMPAGNE.md 8.2/8.7): the attack orders
+/// issued at its start (`until_turn`: 8, or the turn that decided the war),
+/// and "consolidate" for the side that decided the war in turn `decided.1`
+/// (from the next turn on; none when that was the last turn).
+fn orders_json(map: &MetaMap, ords: &[Order], decided: Option<(usize, i16)>) -> Value {
+    let until = decided.map_or(TURNS_PER_ROUND, |d| d.1);
+    let mut v: Vec<Value> = ords
+        .iter()
+        .filter(|o| o.from_turn <= until)
+        .map(|o| {
+            json!({"side": side(o.side), "kind": "attack", "zone": map.regions[o.region].id,
+                "from_turn": o.from_turn, "until_turn": until})
+        })
+        .collect();
+    if let Some((w, t)) = decided.filter(|d| d.1 < TURNS_PER_ROUND) {
+        v.push(json!({"side": side(w), "kind": "consolidate", "zone": null, "from_turn": t + 1,
+            "until_turn": TURNS_PER_ROUND}));
+    }
+    Value::Array(v)
+}
+
+/// What the 3 sectors of turn `turn` are fought for on `board` (8.3):
+/// sector index of the round as in the campaign export, zone, attacker,
+/// defender. Empty when the board does not move (decided, region model).
+fn stakes_json(map: &MetaMap, ords: &[Order], board: &Board, turn: i16) -> Value {
+    stakes(ords, board, turn)
+        .into_iter()
+        .map(|st| {
+            json!({
+                "sector": (turn - 1) * public::SECTORS_PER_TURN + st.slot,
+                "zone": map.regions[st.region].id,
+                "attacker": side(st.attacker),
+                "defender": owner(st.defender),
+            })
+        })
+        .collect()
+}
+
+/// The fields of a turn per (zone, from, to) in the order they fell, with
+/// their number (8.7 `moves`); a region of the region model moved with all
+/// its fields.
+fn moves_json(map: &MetaMap, takes: &[Take], change: &Option<Change>) -> Value {
+    let mut groups: Vec<(usize, Owner, usize, i16)> = Vec::new();
+    if let Some(c) = change {
+        groups.push((c.region, c.from, c.to, FIELDS_PER_REGION));
+    }
+    for t in takes {
+        match groups.iter_mut().find(|g| (g.0, g.1, g.2) == (t.region, t.from, t.to)) {
+            Some(g) => g.3 += 1,
+            None => groups.push((t.region, t.from, t.to, 1)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(r, f, to, n)| json!({"zone": map.regions[r].id, "from": owner(f), "to": side(to), "n": n}))
+        .collect()
 }
 
 fn placement_json(rank: &[usize]) -> Value {
@@ -114,6 +174,7 @@ pub fn board_json(map: &MetaMap, board: &MetaBoard) -> Value {
         "fields_per_zone": FIELDS_PER_REGION,
         "zones": map.regions.iter().zip(&board.zones).map(|(r, z)| json!({
             "id": r.id,
+            "zone": z.zone,
             "name": z.name,
             "lore": z.lore,
             "kind": z.kind,
@@ -335,14 +396,14 @@ fn round_sections(turns: &[DecidedTurn]) -> Vec<(i16, i16, i32, i32)> {
 /// The live state: the running turn as it stands, and every placement it can
 /// still end with. While the war is decided the board is frozen: no fields,
 /// no options.
-fn live_json(map: &MetaMap, board: &Board, decided: Option<usize>, l: &LiveTurn) -> Value {
-    let out = play_turn(map, board, decided, l.turn, &l.score);
+fn live_json(map: &MetaMap, board: &Board, decided: Option<usize>, l: &LiveTurn, ords: &[Order], ops: &Operations) -> Value {
+    let out = play_turn(map, board, decided, l.turn, &l.score, ords);
     let alive = board.alive();
     let compared: Vec<usize> = (0..3).filter(|&s| alive[s] && possible_in_turn(s, l.turn) > 0).collect();
     let options: Vec<Value> = if decided.is_some() {
         Vec::new()
     } else {
-        turn_options(map, board, &compared)
+        turn_options(map, board, &compared, l.turn, ords)
             .into_iter()
             .map(|o| {
                 json!({
@@ -356,9 +417,11 @@ fn live_json(map: &MetaMap, board: &Board, decided: Option<usize>, l: &LiveTurn)
     json!({
         "week": l.week,
         "round": l.round,
-        "operation": operation(l.round),
+        "season": l.season,
+        "operation": operation(ops, l.season, l.round),
         "turn": l.turn,
         "ends_at": ts(l.ends_at),
+        "stakes": if decided.is_some() { json!([]) } else { stakes_json(map, ords, board, l.turn) },
         "placement": placement_json(&out.rank),
         "won": trio(l.score.quotas.map(|q| q.won)),
         "possible": trio(l.score.quotas.map(|q| q.possible)),
@@ -387,6 +450,7 @@ pub fn build_war(
     stats: &WarStats,
     names: &mut Placeholders,
     leaderboard_size: usize,
+    ops: &Operations,
 ) -> Value {
     // Placeholder numbers for every pilot first (the order of calls does not matter).
     names.assign(&stats.pilots.iter().map(|p| p.player).collect::<Vec<_>>());
@@ -425,11 +489,34 @@ pub fn build_war(
     // Order of the sides on the board now: fields, then regions, then turns won, then the order of the sides.
     let keys = [0, 1, 2].map(|s| (fields[s], regions[s], turn_wins(s)));
     let order = rank_by(&[0, 1, 2], &keys, |a, b| a.cmp(b));
+    // Decision of the war in round (season, round): (side, turn).
+    let decided_in = |s: i16, r: i16| war.decided.filter(|d| (d.season, d.round) == (s, r)).map(|d| (d.side, d.turn));
     let sections: Vec<Value> = round_sections(turns)
         .into_iter()
-        .map(|(s, r, a, b)| json!({"season": s, "round": r, "operation": operation(r), "first_week": a, "last_week": b,
-            "archive": format!("rounds/{}", round_file_name(s, r))}))
+        .map(|(s, r, a, b)| {
+            let first_i = turns.iter().position(|t| (t.season, t.round) == (s, r)).expect("section of these turns");
+            let ords = orders(map, before(first_i));
+            let round_turns: Vec<Value> = turns
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| (t.season, t.round) == (s, r))
+                .map(|(i, t)| {
+                    let st = if t.frozen || t.change.is_some() { json!([]) } else { stakes_json(map, &ords, before(i), t.turn) };
+                    json!({"turn": t.turn, "week": t.week, "stakes": st, "moves": moves_json(map, &t.takes, &t.change)})
+                })
+                .collect();
+            json!({"season": s, "round": r, "operation": operation(ops, s, r), "number": ops.number(s, r),
+                "first_week": a, "last_week": b, "archive": format!("rounds/{}", round_file_name(s, r)),
+                "orders": orders_json(map, &ords, decided_in(s, r)), "turns": round_turns})
+        })
         .collect();
+    // The running operation: the live round, else the round of the last decided turn.
+    let current_key = live.map(|l| (l.season, l.round)).or(turns.last().map(|t| (t.season, t.round)));
+    let operation_doc = current_key.map(|(s, r)| {
+        let ords = round_orders(map, turns, &board, s, r);
+        json!({"name": operation(ops, s, r), "number": ops.number(s, r), "season": s, "round": r,
+            "orders": orders_json(map, &ords, decided_in(s, r))})
+    });
     let first = turns.first();
     let last = turns.last();
     // Rule b: decided, ends with the round of the decision.
@@ -449,8 +536,8 @@ pub fn build_war(
             "season": d.season,
             "round": d.round,
             "turn": d.turn,
-            "operation": operation(d.round),
-            "ends_with": {"season": d.season, "round": d.round, "operation": operation(d.round), "turn": TURNS_PER_ROUND},
+            "operation": operation(ops, d.season, d.round),
+            "ends_with": {"season": d.season, "round": d.round, "operation": operation(ops, d.season, d.round), "turn": TURNS_PER_ROUND},
             "turns_left": if ended { 0 } else { left },
             "ends_at": ends_at,
         })
@@ -461,7 +548,7 @@ pub fn build_war(
             "week": t.week,
             "season": t.season,
             "round": t.round,
-            "operation": operation(t.round),
+            "operation": operation(ops, t.season, t.round),
             "turn": t.turn,
             "event": event(t, before(i), &boards[i]),
             "k": t.k,
@@ -482,10 +569,13 @@ pub fn build_war(
             "decided": decided,
             "weeks": turns.len(),
             "week": live.map_or(turns.len() as i32, |l| l.week),
-            "first": first.map(|t| json!({"season": t.season, "round": t.round, "turn": t.turn, "operation": operation(t.round)})),
-            "current": live.map(|l| json!({"week": l.week, "round": l.round, "turn": l.turn, "operation": operation(l.round)})),
+            "first": first.map(|t| json!({"season": t.season, "round": t.round, "turn": t.turn,
+                "operation": operation(ops, t.season, t.round)})),
+            "current": live.map(|l| json!({"week": l.week, "season": l.season, "round": l.round, "turn": l.turn,
+                "operation": operation(ops, l.season, l.round)})),
         }),
     );
+    m.insert("operation".into(), operation_doc.unwrap_or(Value::Null));
     m.insert("sides".into(), Value::Array(sides));
     m.insert("order".into(), placement_json(&order));
     m.insert("map".into(), map_json(map));
@@ -493,7 +583,13 @@ pub fn build_war(
     m.insert("owners".into(), owners_json(map, &board.owners));
     m.insert("fields".into(), fields_json(map, &board));
     m.insert("last_week".into(), last_week.unwrap_or(Value::Null));
-    m.insert("live".into(), live.map_or(Value::Null, |l| live_json(map, &board, war.decided.map(|d| d.side), l)));
+    m.insert(
+        "live".into(),
+        live.map_or(Value::Null, |l| {
+            let ords = round_orders(map, turns, &board, l.season, l.round);
+            live_json(map, &board, war.decided.map(|d| d.side), l, &ords, ops)
+        }),
+    );
     m.insert("rounds".into(), Value::Array(sections));
     m.insert(
         "chronicle".into(),
@@ -522,6 +618,7 @@ fn sector_wins_by_turn(doc: &Value) -> Vec<[i64; 3]> {
 /// document of that round (`public::build_for_archive` on a snapshot of the round;
 /// `Value::Null` when the campaign data of the round is gone, e.g. after a
 /// season reset).
+#[allow(clippy::too_many_arguments)]
 pub fn build_round(
     h: &Header,
     map: &MetaMap,
@@ -530,8 +627,15 @@ pub fn build_round(
     turns: &[(DecidedTurn, Board, Board)],
     doc: &Value,
     vts: &[(String, String, i64)],
+    ops: &Operations,
 ) -> Value {
     let wins = sector_wins_by_turn(doc);
+    // Orders of the operation from the board before its first decided turn;
+    // the decision of a war in this round (field model).
+    let ords = turns.first().map(|(_, b, _)| orders(map, b)).unwrap_or_default();
+    let decided = turns.iter().find(|(d, _, _)| d.war_won && d.change.is_none()).map(|(d, _, a)| {
+        (a.holder().unwrap_or(d.rank[0]), d.turn)
+    });
     let turn_docs = doc["turns"].as_array().cloned().unwrap_or_default();
     let turns_json: Vec<Value> = (1..=TURNS_PER_ROUND)
         .map(|t| {
@@ -557,6 +661,8 @@ pub fn build_round(
                     "change": change_json(map, &d.change),
                     "k": d.k,
                     "takes": takes_json(map, before, &d.takes),
+                    "stakes": if d.frozen || d.change.is_some() { json!([]) } else { stakes_json(map, &ords, before, d.turn) },
+                    "moves": moves_json(map, &d.takes, &d.change),
                     "decided": d.war_won && d.change.is_none(),
                     "frozen": d.frozen,
                     "war_ended": d.war_ended,
@@ -583,7 +689,9 @@ pub fn build_round(
     let mut m = head(h, "round");
     m.insert("season".into(), season.into());
     m.insert("round".into(), round.into());
-    m.insert("operation".into(), operation(round));
+    m.insert("operation".into(), operation(ops, season, round));
+    m.insert("number".into(), ops.number(season, round).into());
+    m.insert("orders".into(), if turns.is_empty() { json!([]) } else { orders_json(map, &ords, decided) });
     m.insert("wars".into(), {
         let mut w: Vec<i32> = turns.iter().map(|(d, _, _)| d.war).collect();
         w.dedup();
@@ -605,7 +713,7 @@ pub fn build_round(
 }
 
 /// `war/index.json`: every war with its result, the running one marked.
-pub fn build_index(h: &Header, wars: &[(WarRow, Vec<DecidedTurn>)]) -> Value {
+pub fn build_index(h: &Header, wars: &[(WarRow, Vec<DecidedTurn>)], ops: &Operations) -> Value {
     let list: Vec<Value> = wars
         .iter()
         .map(|(w, turns)| {
@@ -618,7 +726,7 @@ pub fn build_index(h: &Header, wars: &[(WarRow, Vec<DecidedTurn>)]) -> Value {
                 "winner": w.winner.map(side),
                 "model": w.model.as_str(),
                 "decided": w.decided.map(|d| json!({"side": side(d.side), "week": d.week, "season": d.season,
-                    "round": d.round, "turn": d.turn, "operation": operation(d.round)})),
+                    "round": d.round, "turn": d.turn, "operation": operation(ops, d.season, d.round)})),
                 "path": format!("{}/war.json", w.war),
             })
         })
@@ -638,6 +746,23 @@ pub fn render(doc: &Value) -> Result<Vec<u8>, String> {
         return Err(format!("schema 2 document too large ({} bytes, limit {MAX_BYTES})", out.len()));
     }
     Ok(out)
+}
+
+/// Render `war.json`; when it is too large the details of the oldest round
+/// sections (`rounds[].turns` and `rounds[].orders`, both also in the round
+/// archives) give way first (`null`).
+pub fn render_war(doc: &mut Value) -> Result<Vec<u8>, String> {
+    loop {
+        let out = render(doc);
+        if out.is_ok() {
+            return out;
+        }
+        let Some(sec) = doc["rounds"].as_array_mut().and_then(|v| v.iter_mut().find(|s| !s["turns"].is_null())) else {
+            return out;
+        };
+        sec["turns"] = Value::Null;
+        sec["orders"] = Value::Null;
+    }
 }
 
 /// Render a round archive; the oldest matches give way when it is too large.
@@ -718,6 +843,10 @@ pub async fn export(
     let live = meta_store::live_turn(pool, period, cfg.map_base).await?;
     let vt_names = meta_store::vt_names(pool).await?;
     let all = meta_store::all_turns(pool).await?;
+    let mut ops = Operations::from_turns(all.iter().map(|t| (t.season, t.round)));
+    if let Some(l) = &live {
+        ops = ops.with_running(l.season, l.round);
+    }
 
     // The board before and after every decided turn (per war, from its start).
     let mut before_after: Vec<(Board, Board)> = Vec::with_capacity(all.len());
@@ -759,7 +888,7 @@ pub async fn export(
         } else {
             (Value::Null, Vec::new())
         };
-        let mut doc = build_round(&h, map, season, round, &turns, &doc, &vts);
+        let mut doc = build_round(&h, map, season, round, &turns, &doc, &vts, &ops);
         let bytes = render_round(&mut doc)?;
         if write_once(&path, &bytes)? {
             stats.archives_written += 1;
@@ -778,15 +907,15 @@ pub async fn export(
         if !(w.winner.is_some() && ended_file()) {
             // An ended war is written one last time, then it does not change any more.
             let st = meta_store::war_stats(pool, w.war, &vt_names).await?;
-            let doc = build_war(&h, map, w, &turns, live.as_ref(), &st, names, cfg.leaderboard_size);
-            let bytes = render(&doc)?;
+            let mut doc = build_war(&h, map, w, &turns, live.as_ref(), &st, names, cfg.leaderboard_size, &ops);
+            let bytes = render_war(&mut doc)?;
             public::write_atomic(&path, &bytes)?;
             stats.war_bytes = stats.war_bytes.max(bytes.len());
         }
         listed.push((w.clone(), turns));
     }
     stats.wars = listed.len();
-    let bytes = render(&build_index(&h, &listed))?;
+    let bytes = render(&build_index(&h, &listed, &ops))?;
     public::write_atomic(&dir.join("index.json"), &bytes)?;
     Ok(stats)
 }

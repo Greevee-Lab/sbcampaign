@@ -243,28 +243,33 @@ fn q(won: i16, possible: i16) -> Quota {
 }
 
 #[test]
-fn meta_map_k_steps_exactly_at_115_and_135_percent() {
+fn meta_map_k_steps_exactly_at_150_and_250_percent() {
     // Equal quotas: 1.
     assert_eq!(k_of(q(2, 3), q(2, 3)), 1);
-    // 23/24 against 5/6: exactly 1.15 -> 2; 1/3 against 7/24: 1.1428... -> 1.
-    assert_eq!(k_of(q(23, 24), q(5, 6)), 2);
-    assert_eq!(k_of(q(23, 24), q(10, 12)), 2);
-    assert_eq!(k_of(q(1, 3), q(7, 24)), 1);
-    assert_eq!(k_of(q(2, 3), q(7, 12)), 1);
-    // 9/12 against 5/9: exactly 1.35 -> 3; 5/6 against 13/21: 1.346... -> 2.
-    assert_eq!(k_of(q(9, 12), q(5, 9)), 3);
-    assert_eq!(k_of(q(9, 15), q(4, 9)), 3);
-    assert_eq!(k_of(q(5, 6), q(13, 21)), 2);
+    // 3/4 against 1/2: exactly 1.5 -> 2; 17/24 against 1/2: 1.4166... -> 1; 11/15 against 1/2: 1.466... -> 1.
+    assert_eq!(k_of(q(9, 12), q(1, 2 * 3)), 3); // 0.75 / 0.1666 = 4.5
+    assert_eq!(k_of(q(9, 12), q(6, 12)), 2);
+    assert_eq!(k_of(q(17, 24), q(12, 24)), 1);
+    assert_eq!(k_of(q(11, 15), q(6, 12)), 1);
+    // 5/6 against 1/3: exactly 2.5 -> 3; 19/24 against 1/3: 2.375 -> 2; 20/24 against 8/24 (= 2.5) -> 3.
+    assert_eq!(k_of(q(5, 6), q(1, 3)), 3);
+    assert_eq!(k_of(q(19, 24), q(8, 24)), 2);
+    assert_eq!(k_of(q(20, 24), q(8, 24)), 3);
     // Last place with quota 0: 3 (the ratio is unbounded); both 0: 1 (no change is due anyway).
     assert_eq!(k_of(q(1, 3), q(0, 3)), 3);
     assert_eq!(k_of(q(0, 3), q(0, 3)), 1);
-    // A turn has 3 sectors: ratios are 1 or at least 1.5, so k is 1 or 3 in practice.
+    // A turn has 3 sectors: k takes all three values (1:1 -> 1, 2:1 -> 2, x:0 -> 3).
+    let mut seen = std::collections::BTreeSet::new();
     for a in 0..=3 {
         for b in 0..=a {
-            let k = k_of(q(a, 3), q(b, 3));
-            assert!(k == 1 || k == 3, "{a}/{b}: {k}");
+            if a + b <= 3 {
+                seen.insert(k_of(q(a, 3), q(b, 3)));
+            }
         }
     }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(k_of(q(2, 3), q(1, 3)), 2);
+    assert_eq!(k_of(q(1, 3), q(1, 3)), 1);
 }
 
 /// A board from 4 digits per region (hsd prf rb neutral) and one owner letter
@@ -308,20 +313,20 @@ fn meta_map_front_takes_where_the_winner_stands_or_borders() {
     // Start: HSD does not border PRF, so it takes neutral fields; NARR (Zhong Huan Plains) borders HSD twice.
     let mut b = Board::start(m);
     let mut t = Vec::new();
-    assert_eq!(b.take(m, HSD, Some(PRF), 3, &mut t), 0);
-    assert_eq!(b.take(m, HSD, None, 3, &mut t), 3);
+    assert_eq!(b.take(m, HSD, Some(PRF), 3, None, &mut t), 0);
+    assert_eq!(b.take(m, HSD, None, 3, None, &mut t), 3);
     assert!(t.iter().all(|x| x.region == r("zhong-huan-plains") && x.from.is_none() && x.to == HSD));
     assert_eq!(b.owners[r("zhong-huan-plains")], Some(HSD));
     // A started region first: HSD has 1 field in NARR, so the next neutral field is NARR again, not VALE.
     let mut b = Board::start(m);
     let mut t = Vec::new();
-    b.take(m, HSD, None, 1, &mut t);
-    b.take(m, HSD, None, 1, &mut t);
+    b.take(m, HSD, None, 1, None, &mut t);
+    b.take(m, HSD, None, 1, None, &mut t);
     assert_eq!([t[0].region, t[1].region], [r("zhong-huan-plains"); 2]);
     // PRF against RB: NGTE (Tisho Rin) borders two PRF regions, ASHF one; RB's HQ is protected.
     let mut b = Board::start(m);
     let mut t = Vec::new();
-    b.take(m, PRF, Some(RB), 1, &mut t);
+    b.take(m, PRF, Some(RB), 1, None, &mut t);
     assert_eq!(t[0].region, r("tisho-rin"));
 }
 
@@ -332,7 +337,7 @@ fn meta_map_hq_fields_protected_while_the_side_has_other_fields() {
     let mut b = board("30003000300020103000300000303000300030003000", "HHHHHHRHHHH");
     let mut t = Vec::new();
     // First the field outside the HQ, then the HQ (3 fields) once nothing else is left.
-    assert_eq!(b.take(m, HSD, Some(RB), 3, &mut t), 3);
+    assert_eq!(b.take(m, HSD, Some(RB), 3, None, &mut t), 3);
     assert_eq!(t[0].region, r("com-dang"));
     assert_eq!([t[1].region, t[2].region], [r("er-ting-highlands"); 2]);
     assert_eq!(b.total(RB), 1);
@@ -361,7 +366,7 @@ fn meta_map_fallback_neutral_then_place_2() {
 fn meta_map_single_side_takes_one_neutral_field() {
     let m = map();
     let b = board("30003000300030000003000330003000300030003000", "HHHHNNHHHHH");
-    let out = play_turn(m, &b, None, 5, &score(5, [3, 0, 0], [0; 3]));
+    let out = play_turn(m, &b, None, 5, &score(5, [3, 0, 0], [0; 3]), &[]);
     assert_eq!(out.rank, vec![HSD]);
     assert_eq!((out.k, out.takes.len()), (1, 1));
     assert_eq!(out.takes[0].from, None);
@@ -371,7 +376,7 @@ fn meta_map_single_side_takes_one_neutral_field() {
 fn meta_map_no_sector_won_no_change() {
     let m = map();
     let b = Board::start(m);
-    let out = play_turn(m, &b, None, 4, &score(4, [0, 0, 0], [10, 0, 0]));
+    let out = play_turn(m, &b, None, 4, &score(4, [0, 0, 0], [10, 0, 0]), &[]);
     assert_eq!((out.k, out.takes.len(), out.decided), (0, 0, None));
     assert_eq!(out.board_after, b);
 }
@@ -387,7 +392,7 @@ fn meta_map_rule_b_decided_in_any_turn_ends_with_the_round() {
     for turn in 1..=8i16 {
         let b = one_field_left();
         let won = [1, 0, 0];
-        let out = play_turn(m, &b, None, turn, &score(turn, won, [0; 3]));
+        let out = play_turn(m, &b, None, turn, &score(turn, won, [0; 3]), &[]);
         assert_eq!(out.decided, Some(HSD), "turn {turn}");
         assert_eq!(out.board_after.holder(), Some(HSD));
         assert!(!out.frozen);
@@ -395,7 +400,7 @@ fn meta_map_rule_b_decided_in_any_turn_ends_with_the_round() {
         // Frozen afterwards: the following turns of the round move nothing, the last one ends the war.
         let mut board = out.board_after.clone();
         for later in turn + 1..=8 {
-            let o = play_turn(m, &board, Some(HSD), later, &score(later, [0, 3, 0], [0; 3]));
+            let o = play_turn(m, &board, Some(HSD), later, &score(later, [0, 3, 0], [0; 3]), &[]);
             assert!(o.frozen && o.takes.is_empty() && o.k == 0 && o.decided.is_none(), "turn {later}");
             assert_eq!(o.ends_war, later == 8);
             board = o.board_after;
@@ -405,12 +410,15 @@ fn meta_map_rule_b_decided_in_any_turn_ends_with_the_round() {
 
 #[test]
 fn meta_map_balanced_war_has_no_end() {
-    // The sides take turns at winning (the tool's step() with the same input ends at 12/9/9
-    // fields after 50 rounds): no side ever holds everything, the war does not end.
+    // The sides take turns at winning (the tool's step() with orders and the same input ends at
+    // 11/9/9 fields after 50 rounds, k 2 in 100 and 3 in 300 turns): no side ever holds
+    // everything, the war does not end.
     let m = map();
     let mut b = Board::start(m);
     let mut decided = None;
+    let mut ks = [0; 4];
     for round in 1..=50i16 {
+        let ords = orders(m, &b);
         for turn in 1..=8i16 {
             let won = if turn >= 3 {
                 [[2, 1, 0], [0, 2, 1], [1, 0, 2]][((round * 8 + turn) % 3) as usize]
@@ -419,20 +427,22 @@ fn meta_map_balanced_war_has_no_end() {
             } else {
                 [2, 1, 0]
             };
-            let o = play_turn(m, &b, decided, turn, &score(turn, won, [0; 3]));
+            let o = play_turn(m, &b, decided, turn, &score(turn, won, [0; 3]), &ords);
             assert!(!o.ends_war, "round {round} turn {turn}");
+            ks[o.k as usize] += 1;
             decided = decided.or(o.decided);
             b = o.board_after;
         }
     }
     assert_eq!(decided, None);
-    assert_eq!(b.totals(), [12, 9, 9]);
+    assert_eq!(b.totals(), [11, 9, 9]);
+    assert_eq!(ks, [0, 0, 100, 300]);
 }
 
 #[test]
 fn meta_map_turn_options_list_k_max_and_the_deciding_k() {
     let m = map();
-    let opts = turn_options(m, &one_field_left(), &[HSD, PRF]);
+    let opts = turn_options(m, &one_field_left(), &[HSD, PRF], 4, &[]);
     assert_eq!(opts.len(), 2);
     let hsd_first = opts.iter().find(|o| o.rank == [HSD, PRF]).unwrap();
     assert_eq!(hsd_first.decides_with, Some(1));
@@ -446,7 +456,7 @@ fn meta_map_turn_options_list_k_max_and_the_deciding_k() {
         let all = apply_rank(m, &Board::start(m), vec![HSD, PRF, RB], K_MAX);
         assert_eq!(o.takes[..], all.takes[..k as usize]);
     }
-    assert_eq!(turn_options(m, &Board::start(m), &[HSD, PRF, RB]).len(), 6);
+    assert_eq!(turn_options(m, &Board::start(m), &[HSD, PRF, RB], 4, &[]).len(), 6);
 }
 
 #[test]
@@ -496,6 +506,14 @@ fn operation_names_alphabetical_with_ullage_and_a_second_pass() {
     assert_eq!(operation_name(0), None);
     assert_eq!(operation_name(-3), None);
     assert!(!CODE_WORDS.contains(&"Umber"));
+    // Addendum 1: the bot call signs Kestrel and Yarrow are replaced.
+    assert!(!CODE_WORDS.contains(&"Kestrel") && !CODE_WORDS.contains(&"Yarrow"));
+    assert_eq!((CODE_WORDS[10], CODE_WORDS[24]), ("Kittiwake", "Yardarm"));
+    assert_eq!(super::operation::code_word(3).as_deref(), Some("Cobalt"));
+    for n in 1..=26 * 40 {
+        let w = super::operation::code_word(n).unwrap();
+        assert!((1..=24).contains(&w.len()), "{w}");
+    }
     for (i, w) in CODE_WORDS.iter().enumerate() {
         assert_eq!(w.as_bytes()[0], b'A' + i as u8, "{w}");
     }
@@ -507,7 +525,8 @@ fn operation_names_alphabetical_with_ullage_and_a_second_pass() {
 // ---- Cross-check against the tool (meta_karte_hex_sim.py) -----------------------------------
 
 /// The tool's `trace` (server rules: whole-number quotas, RB from turn 3,
-/// rule b, place 2 as fallback) for 16 campaigns of 10 rounds:
+/// rule b, place 2 as fallback, steps 3/2 and 5/2, orders of every round
+/// and the fields in place 1's order zone first) for 16 campaigns of 10 rounds:
 /// `python -I meta_karte_hex_sim.py trace testdata/w880/hex_trace.json`.
 /// Every turn is played through [`play_turn`]; placement, k, the fields
 /// taken, the board, decision, frozen turns and the end of each war must be
@@ -518,15 +537,41 @@ fn meta_map_matches_the_tool_trace() {
     let doc: serde_json::Value = serde_json::from_str(include_str!("../../testdata/w880/hex_trace.json")).unwrap();
     let side = |s: &serde_json::Value| s.as_str().map(|x| SIDES.iter().position(|y| *y == x).unwrap());
     let mut turns_checked = 0;
+    let mut orders_checked = 0;
     let mut wars_ended = 0;
     for case in doc["cases"].as_array().unwrap() {
         let mut b = Board::start(m);
         let mut decided: Option<usize> = None;
+        let mut ords: Vec<Order> = Vec::new();
         for t in case["turns"].as_array().unwrap() {
             let turn = t["turn"].as_i64().unwrap() as i16;
-            let won: Vec<i16> = t["won"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i16).collect();
-            let out = play_turn(m, &b, decided, turn, &score(turn, [won[0], won[1], won[2]], [0; 3]));
             let ctx = format!("seed {} war {} week {}", case["seed"], t["war"], t["week"]);
+            if turn == 1 {
+                // Orders from the board at the start of the round (a round never starts decided).
+                assert_eq!(decided, None, "{ctx}");
+                ords = orders(m, &b);
+                let want: Vec<Order> = SIDES
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(s, id)| {
+                        let o = &t["orders"][*id];
+                        o.as_array().map(|o| Order {
+                            side: s,
+                            region: tool(o[0].as_str().unwrap()),
+                            from_turn: o[1].as_i64().unwrap() as i16,
+                        })
+                    })
+                    .collect();
+                assert_eq!(ords, want, "{ctx}");
+                orders_checked += 1;
+            }
+            // Stakes of the 3 sectors (attacking side of each), nothing while decided.
+            let st: Vec<usize> =
+                if decided.is_some() { Vec::new() } else { stakes(&ords, &b, turn).iter().map(|x| x.attacker).collect() };
+            let want_st: Vec<usize> = t["stakes"].as_array().unwrap().iter().map(|x| side(x).unwrap()).collect();
+            assert_eq!(st, want_st, "{ctx}");
+            let won: Vec<i16> = t["won"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i16).collect();
+            let out = play_turn(m, &b, decided, turn, &score(turn, [won[0], won[1], won[2]], [0; 3]), &ords);
             let rank: Vec<usize> = t["rank"].as_array().unwrap().iter().map(|x| side(x).unwrap()).collect();
             assert_eq!(out.rank, rank, "{ctx}");
             assert_eq!(out.k, t["k"].as_i64().unwrap() as i16, "{ctx}");
@@ -553,6 +598,7 @@ fn meta_map_matches_the_tool_trace() {
         }
     }
     assert_eq!(turns_checked, 16 * 10 * 8);
+    assert_eq!(orders_checked, 16 * 10);
     assert!(wars_ended >= 16, "{wars_ended} wars ended");
 }
 
@@ -622,4 +668,168 @@ fn meta_map_tool_hex_war_statistics() {
     assert_eq!(median_p90(&s.turns), (14, 19));
     assert_eq!(s.turns.iter().sum::<u32>(), 42_959);
     assert_eq!(s.wins, [3_000, 0, 0]);
+}
+
+// ---- Orders, stakes, order zone (W880 addendum 2, KRIEG_UND_KAMPAGNE.md 8.2/8.3) -------------
+
+#[test]
+fn meta_map_orders_from_the_start_board() {
+    let m = map();
+    let b = Board::start(m);
+    let o = orders(m, &b);
+    // Start: HSD 9, PRF 9, RB 9 fields. HSD: leading opponent PRF (equal: order of the sides) has
+    // no field at HSD's front -> RB (Com D'Ang borders Wei Gu Pass) -> attack Com D'Ang.
+    // PRF: HSD has no field at its front, RB: Tisho Rin (borders Lo Gui and Ji Feng Basin).
+    // RB: HSD first -> Wei Gu Pass (borders Com D'Ang), from turn 3.
+    assert_eq!(
+        o,
+        [
+            Order { side: HSD, region: r("com-dang"), from_turn: 1 },
+            Order { side: PRF, region: r("tisho-rin"), from_turn: 1 },
+            Order { side: RB, region: r("wei-gu-pass"), from_turn: 3 },
+        ]
+    );
+    // The tool's orders on the same board (trace, first round of every case).
+    assert_eq!(o[0].region, tool("ASHF"));
+    // Deterministic.
+    assert_eq!(orders(m, &b), o);
+}
+
+#[test]
+fn meta_map_order_target_prefers_the_leading_side_then_neutral() {
+    let m = map();
+    // PRF leads (Zhong Huan Plains is PRF: 12 fields): HSD attacks PRF where it can (Zhong Huan
+    // Plains borders Wei Gu Pass and Jian Da), not RB's Com D'Ang.
+    let b = Board::from_owners(&owners("HHHRPNRRPPP"));
+    assert_eq!(b.totals(), [9, 12, 9]);
+    assert_eq!(order_target(m, &b, HSD), Some(r("zhong-huan-plains")));
+    // Without fields of an opponent at the front: neutral (Zhong Huan Plains borders two HSD zones).
+    let b = Board::from_owners(&owners("HHHNNNRRPPP"));
+    assert_eq!(order_target(m, &b, HSD), Some(r("zhong-huan-plains")));
+    // A started zone first: HSD already stands in Tisho Rin (1 of 3 fields; PRF has nothing at
+    // HSD's front) -> Tisho Rin, not Com D'Ang.
+    let mut b = Board::from_owners(&owners("HHHRNNRRPPP"));
+    b.fields[r("tisho-rin")] = Fields { sides: [1, 0, 2], neutral: 0 };
+    assert_eq!(order_target(m, &b, HSD), Some(r("tisho-rin")));
+    // HQ: RB holds only its HQ, so it is a target; PRF without fields gets no order.
+    let b = Board::from_owners(&owners("HHHHHHRHHHH"));
+    assert_eq!(order_target(m, &b, HSD), Some(r("er-ting-highlands")));
+    let o = orders(m, &b);
+    assert_eq!(o.iter().map(|x| x.side).collect::<Vec<_>>(), [HSD, RB]);
+    // RB: neighbours of its HQ, equal keys -> the first in map order.
+    assert_eq!(o[1], Order { side: RB, region: r("com-dang"), from_turn: 3 });
+    // HQ protected while the side has fields elsewhere: the start board never targets an HQ.
+    for o in orders(m, &Board::start(m)) {
+        assert!(m.regions[o.region].hq.is_none());
+    }
+}
+
+#[test]
+fn meta_map_fields_fall_in_the_order_zone_of_place_1_first() {
+    let m = map();
+    // Turn 4, HSD first, RB last without a sector: k = 3. RB has one field in Zhong Huan Plains;
+    // by the front rule HSD takes it first (two HSD neighbours), then Com D'Ang.
+    let mut b = Board::start(m);
+    b.fields[r("zhong-huan-plains")] = Fields { sides: [0, 0, 1], neutral: 2 };
+    let sc = score(4, [2, 1, 0], [0; 3]);
+    let without = play_turn(m, &b, None, 4, &sc, &[]);
+    assert_eq!(without.k, 3);
+    assert_eq!(
+        without.takes.iter().map(|t| t.region).collect::<Vec<_>>(),
+        [r("zhong-huan-plains"), r("com-dang"), r("com-dang")]
+    );
+    // HSD's order on Com D'Ang: all three fields there.
+    let ords = [Order { side: HSD, region: r("com-dang"), from_turn: 1 }];
+    let with = play_turn(m, &b, None, 4, &sc, &ords);
+    assert_eq!(with.takes, vec![Take { region: r("com-dang"), from: Some(RB), to: HSD }; 3]);
+    // The order of another side (not place 1) changes nothing.
+    let other = [Order { side: PRF, region: r("com-dang"), from_turn: 1 }, Order { side: RB, region: r("wei-gu-pass"), from_turn: 3 }];
+    assert_eq!(play_turn(m, &b, None, 4, &sc, &other).takes, without.takes);
+    // An order that does not count yet (from turn 3, turn 2) changes nothing.
+    let late = [Order { side: HSD, region: r("com-dang"), from_turn: 3 }];
+    let sc2 = score(2, [2, 1, 0], [0; 3]);
+    assert_eq!(play_turn(m, &b, None, 2, &sc2, &late).takes, play_turn(m, &b, None, 2, &sc2, &[]).takes);
+    // When the order zone runs out of the source's fields, the front rule goes on: one RB field
+    // left in Com D'Ang -> 1 there, then Zhong Huan Plains, then Com D'Ang is empty of RB ...
+    let mut b3 = b.clone();
+    b3.fields[r("com-dang")] = Fields { sides: [2, 0, 1], neutral: 0 };
+    let o = play_turn(m, &b3, None, 4, &sc, &ords);
+    assert_eq!(o.takes[0].region, r("com-dang"));
+    assert_eq!(o.takes[1].region, r("zhong-huan-plains"));
+    // Neutral fields (the last place has none at the front): in the order zone first.
+    let b = Board::start(m);
+    let sc1 = score(1, [3, 0, 0], [0; 3]);
+    assert!(play_turn(m, &b, None, 1, &sc1, &[]).takes.iter().all(|t| t.region == r("zhong-huan-plains")));
+    let ords = [Order { side: HSD, region: r("hong-shan"), from_turn: 1 }];
+    let o = play_turn(m, &b, None, 1, &sc1, &ords);
+    assert_eq!(o.takes, vec![Take { region: r("hong-shan"), from: None, to: HSD }; 3]);
+}
+
+#[test]
+fn meta_map_stakes_rotate_over_the_active_orders() {
+    let m = map();
+    let b = Board::start(m);
+    let ords = orders(m, &b);
+    // Turns 1 and 2: HSD and PRF (n = 2): sector j -> order (j + turn) mod 2.
+    let att = |turn: i16| stakes(&ords, &b, turn).iter().map(|s| s.attacker).collect::<Vec<_>>();
+    assert_eq!(att(1), [PRF, HSD, PRF]);
+    assert_eq!(att(2), [HSD, PRF, HSD]);
+    // From turn 3 RB too (n = 3).
+    assert_eq!(att(3), [HSD, PRF, RB]);
+    assert_eq!(att(4), [PRF, RB, HSD]);
+    assert_eq!(att(5), [RB, HSD, PRF]);
+    let st = stakes(&ords, &b, 3);
+    assert_eq!(st.iter().map(|s| s.slot).collect::<Vec<_>>(), [0, 1, 2]);
+    // Defender: the other side with the most fields in the zone.
+    assert_eq!(st[0], Stake { slot: 0, region: r("com-dang"), attacker: HSD, defender: Some(RB) });
+    // A side out of the war has no active order.
+    let mut b2 = b.clone();
+    for f in &mut b2.fields {
+        f.sides[PRF] = 0;
+        f.neutral = FIELDS_PER_REGION - f.sides[HSD] - f.sides[RB];
+    }
+    assert_eq!(stakes(&ords, &b2, 3).iter().map(|s| s.attacker).collect::<Vec<_>>(), [RB, HSD, RB]);
+    // Neutral zone: no defender.
+    let ords = [Order { side: HSD, region: r("zhong-huan-plains"), from_turn: 1 }];
+    assert_eq!(stakes(&ords, &b, 1)[0].defender, None);
+    assert!(stakes(&[], &b, 1).is_empty());
+}
+
+#[test]
+fn operation_numbers_count_over_seasons() {
+    use super::operation::{Operations, running_season};
+    // Season 1 rounds 1-3, then a season reset: season 2 rounds 1-2.
+    let keys = [(1, 1), (1, 1), (1, 2), (1, 3), (1, 3), (2, 1), (2, 2)];
+    let ops = Operations::from_turns(keys);
+    assert_eq!(ops.count(), 5);
+    assert_eq!(ops.number(1, 3), Some(3));
+    assert_eq!(ops.number(2, 1), Some(4));
+    assert_eq!(ops.word(2, 2).as_deref(), Some("Emberline"));
+    assert_eq!(ops.number(3, 1), None);
+    // The running round: the same season while the counter goes on, the next after a reset.
+    assert_eq!(running_season(Some((2, 2, 8)), 3, 1), 2);
+    assert_eq!(running_season(Some((2, 2, 5)), 2, 6), 2);
+    assert_eq!(running_season(Some((2, 2, 8)), 1, 1), 3);
+    assert_eq!(running_season(None, 4, 2), 1);
+    let ops = ops.with_running(2, 3);
+    assert_eq!((ops.number(2, 3), ops.count()), (Some(6), 6));
+    // Already there: unchanged.
+    assert_eq!(ops.clone().with_running(2, 3), ops);
+}
+
+#[test]
+fn island_memory_over_operations() {
+    use super::meta_store::island_memory;
+    // Sector 4: HSD, HSD, draw, PRF, PRF, PRF; sector 0: RB; sector 23 never played.
+    let rows = [(4, Some(HSD)), (0, Some(RB)), (4, Some(HSD)), (4, None), (4, Some(PRF)), (4, Some(PRF)), (4, Some(PRF))];
+    let mem = island_memory(&rows);
+    assert_eq!(mem.len(), 24);
+    assert_eq!((mem[4].fought, mem[4].wins, mem[4].last, mem[4].streak), (6, [2, 3, 0], Some(PRF), 3));
+    assert_eq!((mem[0].fought, mem[0].wins, mem[0].last, mem[0].streak), (1, [0, 0, 1], Some(RB), 1));
+    assert_eq!((mem[23].fought, mem[23].last, mem[23].streak), (0, None, 0));
+    // A draw ends a streak.
+    let mem = island_memory(&[(1, Some(HSD)), (1, None)]);
+    assert_eq!((mem[1].last, mem[1].streak), (None, 0));
+    // Out-of-range sectors are ignored.
+    assert_eq!(island_memory(&[(24, Some(HSD)), (-1, Some(HSD))]).iter().map(|m| m.fought).sum::<i64>(), 0);
 }

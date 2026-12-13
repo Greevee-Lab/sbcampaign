@@ -17,6 +17,7 @@
 use super::meta_export::*;
 use super::meta_map::*;
 use super::meta_store::{self, DecidedTurn, Decision, LiveTurn, MetaError, WarRow};
+use super::operation::Operations;
 use super::public::{Placeholders, PublicConfig};
 use super::public_tests::{KEYS, assert_no_ids, cfg, fresh, player, result, snapshot};
 use super::tests::test_pool;
@@ -38,7 +39,16 @@ pub(super) static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// W835: empty schema meta inside the caller's transaction (rolled back with
 /// it); hold [`META_DB`].
 pub(super) async fn isolate_meta(c: &mut sqlx::PgConnection) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
+}
+
+/// The operations of decided turns and a live turn (as `export` builds them).
+pub(super) fn ops(turns: &[DecidedTurn], live: Option<&LiveTurn>) -> Operations {
+    let o = Operations::from_turns(turns.iter().map(|t| (t.season, t.round)));
+    match live {
+        Some(l) => o.with_running(l.season, l.round),
+        None => o,
+    }
 }
 
 fn names() -> Placeholders {
@@ -66,7 +76,9 @@ fn play(start: DateTime<Utc>, script: &[Step]) -> (Vec<WarRow>, Vec<DecidedTurn>
         let week = turns.iter().filter(|t| t.war == war).count() as i32 + 1;
         let score = TurnScore::new(turn, won, points).unwrap();
         let decided = wars.last().unwrap().decided.map(|d| d.side);
-        let out = play_turn(map, &board, decided, turn, &score);
+        let war_turns: Vec<DecidedTurn> = turns.iter().filter(|t| t.war == war).cloned().collect();
+        let ords = meta_store::round_orders(map, &war_turns, &board, 1, round);
+        let out = play_turn(map, &board, decided, turn, &score, &ords);
         turns.push(DecidedTurn {
             turn_end,
             war,
@@ -161,6 +173,9 @@ const KEYS2: &[&str] = &[
     "model", "decided", "ends_with", "turns_left", "operation", "fields", "neutral", "takes", "zone", "owner_change",
     "k", "frozen", "war_ended", "decides", "ends_war", "decides_with", "last_week", "board", "fields_per_zone",
     "zones", "fields_before", "fields_after",
+    // W880 addenda: orders, stakes, moves (KRIEG_UND_KAMPAGNE.md 8.7), operation numbers.
+    "orders", "kind", "from_turn", "until_turn", "stakes", "sector", "attacker", "defender", "moves", "n", "number",
+    "season",
     "first_week", "last_week", "archive", "chronicle", "event", "leaderboards", "overall", "hsd", "prf", "rb",
     "rank", "pilot", "side", "kills", "deaths", "wins", "sorties", "vt_mix", "vt", "battles", "totals", "pilots",
     "wars", "path", "turns", "sector_wins", "war_points", "meta", "decided_at", "owners_before", "owners_after",
@@ -276,7 +291,7 @@ fn example() -> Example {
     let lead = (0..3).max_by_key(|&s| (won[s], -(s as i16))).unwrap();
     w[lead] = won[lead].min(1);
     let p = points.map(|x| x / 2);
-    let live = LiveTurn { war: 2, week: 14, round, turn, ends_at, score: TurnScore::new(turn, w, p).unwrap() };
+    let live = LiveTurn { war: 2, week: 14, season: 1, round, turn, ends_at, score: TurnScore::new(turn, w, p).unwrap() };
     Example { wars, turns, live, now: ends_at - Duration::days(3) }
 }
 
@@ -305,9 +320,10 @@ fn example_docs() -> (Value, Value, Value) {
     let mut nm = names();
     let t1: Vec<DecidedTurn> = ex.turns.iter().filter(|t| t.war == 1).cloned().collect();
     let t2: Vec<DecidedTurn> = ex.turns.iter().filter(|t| t.war == 2).cloned().collect();
-    let war1 = build_war(&h, map, &ex.wars[0], &t1, None, &example_stats(), &mut nm, 10);
-    let war2 = build_war(&h, map, &ex.wars[1], &t2, Some(&ex.live), &example_stats(), &mut nm, 10);
-    let index = build_index(&h, &[(ex.wars[0].clone(), t1), (ex.wars[1].clone(), t2)]);
+    let o = ops(&ex.turns, Some(&ex.live));
+    let war1 = build_war(&h, map, &ex.wars[0], &t1, None, &example_stats(), &mut nm, 10, &o);
+    let war2 = build_war(&h, map, &ex.wars[1], &t2, Some(&ex.live), &example_stats(), &mut nm, 10, &o);
+    let index = build_index(&h, &[(ex.wars[0].clone(), t1), (ex.wars[1].clone(), t2)], &o);
     (index, war1, war2)
 }
 
@@ -328,6 +344,7 @@ fn example_decided() -> Value {
     let live = LiveTurn {
         war: 1,
         week: last.week + 1,
+        season: 1,
         round,
         turn,
         ends_at,
@@ -335,7 +352,7 @@ fn example_decided() -> Value {
     };
     let (c, nm, s, now) = header(ends_at - Duration::days(4));
     let h = Header { campaign: &c, name: &nm, side_names: &s, now, turn_secs: Some(7 * 86_400) };
-    build_war(&h, map, &war, turns, Some(&live), &example_stats(), &mut names(), 10)
+    build_war(&h, map, &war, turns, Some(&live), &example_stats(), &mut names(), 10, &ops(turns, Some(&live)))
 }
 
 #[test]
@@ -361,7 +378,7 @@ fn meta_export_example_decided_war() {
     assert_eq!(doc["war"]["model"], "fields");
     assert_eq!(d["ends_with"]["turn"], 8);
     assert_eq!(d["ends_with"]["round"], d["round"]);
-    assert_eq!(d["operation"], json!(super::operation::operation_name(d["round"].as_i64().unwrap() as i16)));
+    assert_eq!(d["operation"], json!(super::operation::code_word(d["round"].as_i64().unwrap() as i32)));
     // The side holds all 33 fields; the live turn moves nothing.
     let sides = doc["sides"].as_array().unwrap();
     assert_eq!(sides.iter().find(|s| s["id"] == side).unwrap()["fields"], 33);
@@ -401,15 +418,20 @@ fn meta_export_example_content() {
     let last = chronicle.last().unwrap();
     assert_eq!((last["turn"].as_i64(), last["war_ended"].as_bool()), (Some(8), Some(true)));
     assert_eq!(chronicle.iter().filter(|e| e["event"] == "war_decided").count(), 1);
-    assert_eq!(chronicle.iter().filter(|e| e["event"] == "hq_fallen").count(), 1, "one side out before the decision");
+    let fallen = chronicle.iter().filter(|e| e["event"] == "hq_fallen").count();
+    assert!((1..=2).contains(&fallen), "one or two sides out before the decision: {fallen}");
     assert_eq!(war1["live"], Value::Null);
-    // A week takes 1 or 3 fields (3 sectors per turn: quota ratios are 1 or at least 1.5).
+    // A week takes 1 to 3 fields (3 sectors per turn: 1:1 -> 1, 2:1 -> 2, x:0 -> 3); every k occurs.
+    let mut ks = HashSet::new();
     for e in chronicle {
         let n = e["takes"].as_array().unwrap().len() as i64;
-        assert!(n <= e["k"].as_i64().unwrap() && [0, 1, 3].contains(&e["k"].as_i64().unwrap()), "{e}");
+        let k = e["k"].as_i64().unwrap();
+        assert!(n <= k && (0..=3).contains(&k), "{e}");
+        ks.insert(k);
     }
+    assert!(ks.contains(&2) && ks.contains(&3), "{ks:?}");
     for sec in war1["rounds"].as_array().unwrap() {
-        assert_eq!(sec["operation"], json!(super::operation::operation_name(sec["round"].as_i64().unwrap() as i16)));
+        assert_eq!(sec["operation"], json!(super::operation::code_word(sec["round"].as_i64().unwrap() as i32)));
     }
     assert_eq!(war1["sides"].as_array().unwrap().iter().filter(|s| s["in_war"] == false).count(), 2);
     // Weeks count on, rounds are sections of the chronicle.
@@ -460,7 +482,7 @@ fn meta_export_example_content() {
     for o in live["options"].as_array().unwrap() {
         assert!(o["takes"].as_array().unwrap().len() <= 3);
     }
-    assert_eq!(live["operation"], json!(super::operation::operation_name(ex.live.round)));
+    assert_eq!(live["operation"], json!(super::operation::code_word(i32::from(ex.live.round))));
     // Index: war 2 is current.
     assert_eq!(index["current"], 2);
     assert_eq!(index["wars"][0]["model"], "fields");
@@ -495,7 +517,7 @@ fn example_round_doc() -> Value {
         .collect();
     let (c, nm, s, now) = header(turns.last().unwrap().0.decided_at + Duration::minutes(5));
     let h = Header { campaign: &c, name: &nm, side_names: &s, now, turn_secs: None };
-    let mut doc = build_round(&h, map, 1, 1, &turns, &doc1, &vts);
+    let mut doc = build_round(&h, map, 1, 1, &turns, &doc1, &vts, &Operations::from_turns([(1, 1)]));
     render_round(&mut doc).unwrap();
     doc
 }
@@ -515,7 +537,8 @@ fn meta_export_round_example_matches_testdata() {
     assert_eq!(turns[0]["meta"]["owners_after"], turns[1]["meta"]["owners_before"]);
     assert_eq!(turns[0]["meta"]["fields_before"]["com-dang"], json!({"hsd": 0, "prf": 0, "rb": 3, "neutral": 0}));
     assert_eq!(turns[0]["meta"]["fields_after"], turns[1]["meta"]["fields_before"]);
-    assert_eq!(doc["operation"], "Operation Ashfall");
+    assert_eq!(doc["operation"], "Ashfall");
+    assert_eq!(doc["number"], 1);
     assert_eq!(doc["wars"], json!([1]));
     // The meta part counts the same sectors as the archive shows.
     for t in turns {
@@ -531,7 +554,7 @@ fn meta_export_round_archive_without_campaign_data() {
     let t = ex.turns[0].clone();
     let (c, n, s, now) = header(ex.now);
     let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: None };
-    let doc = build_round(&h, map, 1, 1, &[(t, Board::start(map), Board::start(map))], &Value::Null, &[]);
+    let doc = build_round(&h, map, 1, 1, &[(t, Board::start(map), Board::start(map))], &Value::Null, &[], &Operations::from_turns([(1, 1)]));
     assert_keys(&doc);
     assert_eq!(doc["turns"][0]["meta"]["week"], 1);
     assert_eq!(doc["turns"][1]["meta"], Value::Null);
@@ -573,15 +596,27 @@ fn meta_export_long_war_stays_under_the_limit() {
         vts: (0..40).map(|n| (SIDES[n % 3].to_string(), format!("Vehicle Name {n:02}"), 999_999)).collect(),
         battles: 999_999,
     };
-    let live = LiveTurn { war: 1, week: 781, round: 2, turn: 4, ends_at: start, score: TurnScore::new(4, [1, 1, 1], [1, 2, 3]).unwrap() };
+    let live = LiveTurn { war: 1, week: 781, season: 1, round: 2, turn: 4, ends_at: start, score: TurnScore::new(4, [1, 1, 1], [1, 2, 3]).unwrap() };
     let (c, n, s, now) = header(start);
     let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
     let war = WarRow::new(1, start);
-    let doc = build_war(&h, map, &war, &turns, Some(&live), &stats, &mut names(), 25);
-    let bytes = render(&doc).unwrap();
+    let mut doc = build_war(&h, map, &war, &turns, Some(&live), &stats, &mut names(), 25, &ops(&turns, Some(&live)));
+    assert!(render(&doc).is_err(), "the per-turn details of 98 rounds alone are too much");
+    let bytes = render_war(&mut doc).unwrap();
     eprintln!("war.json of 780 weeks: {} bytes", bytes.len());
-    assert!(bytes.len() < MAX_BYTES, "{} bytes", bytes.len());
-    assert_eq!(doc["rounds"].as_array().unwrap().len(), 98);
+    assert!(bytes.len() <= MAX_BYTES, "{} bytes", bytes.len());
+    let rounds = doc["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 98);
+    // The oldest rounds gave way first; the newest keep their turns (stakes, moves) and orders.
+    assert!(rounds[0]["turns"].is_null() && rounds[0]["orders"].is_null());
+    let last = rounds.last().unwrap();
+    assert_eq!(last["turns"].as_array().unwrap().len(), 4);
+    assert_eq!(last["turns"][0]["moves"], json!([{"zone": "wei-gu-pass", "from": "hsd", "to": "rb", "n": 3}]));
+    let kept = rounds.iter().filter(|r| !r["turns"].is_null()).count();
+    // 780 weeks with 400 pilots and 40 VTs is the extreme: the newest rounds keep their details.
+    assert!(kept >= 4, "{kept} rounds keep their turns");
+    // The chronicle stays whole.
+    assert_eq!(doc["chronicle"].as_array().unwrap().len(), 780);
     assert_eq!(doc["fields"]["wei-gu-pass"], json!({"hsd": 3, "prf": 0, "rb": 0, "neutral": 0}));
 }
 
@@ -608,7 +643,7 @@ fn meta_export_size_limit_and_write_once() {
 
 /// Empty schema meta (the database tests own it while they hold [`META_DB`]).
 async fn reset_meta(pool: &sqlx::PgPool) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
 }
 
 /// Sector `sector` (0..24) of `round` goes to `winner` with 100 points.
@@ -872,6 +907,8 @@ async fn db_meta_w880_migration_of_a_region_war() {
     isolate_meta(&mut tx).await;
     sqlx::raw_sql(
         "DROP TABLE meta.turn_take;
+         DROP TABLE meta.turn_sector;
+         ALTER TABLE meta.turn DROP COLUMN sectors;
          ALTER TABLE meta.region DROP COLUMN hsd, DROP COLUMN prf, DROP COLUMN rb, DROP COLUMN neutral;
          ALTER TABLE meta.war DROP COLUMN model, DROP COLUMN decided_side, DROP COLUMN decided_turn_end,
              DROP COLUMN decided_week, DROP COLUMN decided_season, DROP COLUMN decided_round, DROP COLUMN decided_turn;

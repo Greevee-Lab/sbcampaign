@@ -980,7 +980,8 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
         assert_eq!(d.score.quotas.map(|q| q.won), want_won, "turn {k}: bots win sectors");
         assert_eq!(d.rank, rank_turn(&d.score, board.alive()), "turn {k}");
         // W880: fields and rule b, exactly like the rule on the stored score.
-        let out = play_turn(map, &board, decided, d.turn, &d.score);
+        let ords = meta_store::round_orders(map, &all[..all.len() - 1], &board, d.season, d.round);
+        let out = play_turn(map, &board, decided, d.turn, &d.score, &ords);
         assert_eq!((d.k, &d.takes, d.frozen, d.war_ended), (out.k, &out.takes, out.frozen, out.ends_war), "turn {k}");
         assert_eq!(d.change, None);
         assert_eq!(d.war_won, out.decided.is_some());
@@ -1035,11 +1036,12 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     // The export files of the war from the stored turns (schema 2).
     let names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
     let h = super::meta_export::Header { campaign: "test", name: "Test", side_names: &names, now: p.period, turn_secs: None };
-    let index = super::meta_export::build_index(&h, &[(war1.clone(), first.clone())]);
+    let o = super::meta_export_tests::ops(&first, None);
+    let index = super::meta_export::build_index(&h, &[(war1.clone(), first.clone())], &o);
     assert_eq!((index["current"].clone(), index["wars"][0]["status"].clone()), (1.into(), "running".into()), "{index}");
     let stats = super::meta_export::WarStats { pilots: vec![], vts: vec![], battles: 0 };
     let mut ph = super::public::Placeholders::new(&[7u8; 32], "test");
-    let doc = super::meta_export::build_war(&h, map, &war1, &first, None, &stats, &mut ph, 10);
+    let doc = super::meta_export::build_war(&h, map, &war1, &first, None, &stats, &mut ph, 10, &o);
     let chronicle = doc.to_string();
     assert!(super::meta_export::render(&doc).is_ok());
     let taken = first.iter().find_map(|t| t.takes.first()).expect("fields changed hands");

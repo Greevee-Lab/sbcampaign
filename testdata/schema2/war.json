@@ -7,47 +7,50 @@
         "hq": "hsd",
         "id": "xin-feng-tian",
         "kind": "hq",
-        "lore": "Headquarters of the Hai Shi Dao government forces. It cannot be taken while the HSD hold any other position.",
-        "name": "HSD High Command",
+        "lore": "Seat of the HSD government and its high command. If it falls, the HSD are out of the war.",
+        "name": "Capital Command",
         "neighbours": [
           "wei-gu-pass",
           "jian-da"
         ],
-        "start": "hsd"
+        "start": "hsd",
+        "zone": "capital-command"
       },
       {
         "hq": null,
         "id": "jian-da",
         "kind": "sea",
-        "lore": "Harbours and coastal convoys that bring fuel and spare parts to the western front.",
-        "name": "Coastal Shipping",
+        "lore": "The deep-water harbour and its convoys. Whatever reaches the island by sea comes in here.",
+        "name": "Sea Gateway",
         "neighbours": [
           "xin-feng-tian",
           "wei-gu-pass",
           "zhong-huan-plains",
           "hong-shan"
         ],
-        "start": "hsd"
+        "start": "hsd",
+        "zone": "sea-gateway"
       },
       {
         "hq": null,
         "id": "wei-gu-pass",
         "kind": "rail",
-        "lore": "Rail lines that move armour and ammunition between the lowlands and the mountains.",
-        "name": "Rail Network",
+        "lore": "The few routes on which VTs can cross from the lowlands into the highlands.",
+        "name": "Mountain Passes",
         "neighbours": [
           "com-dang",
           "xin-feng-tian",
           "zhong-huan-plains",
           "jian-da"
         ],
-        "start": "hsd"
+        "start": "hsd",
+        "zone": "mountain-passes"
       },
       {
         "hq": null,
         "id": "com-dang",
         "kind": "reserve",
-        "lore": "Depots of vehicles and munitions held back for the decisive weeks.",
+        "lore": "Depots of VTs, crews and spare parts held back for the decisive weeks. Seizing them let the RB break away.",
         "name": "Strategic Reserve",
         "neighbours": [
           "er-ting-highlands",
@@ -55,14 +58,15 @@
           "ji-feng-basin",
           "zhong-huan-plains"
         ],
-        "start": "rb"
+        "start": "rb",
+        "zone": "strategic-reserve"
       },
       {
         "hq": null,
         "id": "zhong-huan-plains",
-        "kind": "air",
-        "lore": "Airspace that no side controls. Whoever holds it sees the movements of the others first.",
-        "name": "Contested Airspace",
+        "kind": "contested",
+        "lore": "Neutral at the start: the junction at the centre of the board. Whoever holds it can reach every front.",
+        "name": "Crossroads",
         "neighbours": [
           "ji-feng-basin",
           "com-dang",
@@ -71,53 +75,57 @@
           "hong-shan",
           "jian-da"
         ],
-        "start": null
+        "start": null,
+        "zone": "crossroads"
       },
       {
         "hq": null,
         "id": "hong-shan",
-        "kind": "sea",
-        "lore": "Sea lanes beyond the coast, open to the side that can patrol them.",
-        "name": "Open Sea",
+        "kind": "opensea",
+        "lore": "Neutral at the start: the waters and coast between the harbour and the beachhead. No side controls them yet.",
+        "name": "Southern Approaches",
         "neighbours": [
           "zhong-huan-plains",
           "jian-da",
           "sha-wan-hills"
         ],
-        "start": null
+        "start": null,
+        "zone": "southern-approaches"
       },
       {
         "hq": "rb",
         "id": "er-ting-highlands",
         "kind": "hq",
-        "lore": "Headquarters of the Resistance Brigade. It cannot be taken while the RB hold any other position.",
-        "name": "RB High Command",
+        "lore": "Command of the RB in the mountain fortress they broke away with. If it falls, the RB are out of the war.",
+        "name": "Highland Command",
         "neighbours": [
           "com-dang",
           "tisho-rin",
           "ji-feng-basin"
         ],
-        "start": "rb"
+        "start": "rb",
+        "zone": "highland-command"
       },
       {
         "hq": null,
         "id": "tisho-rin",
-        "kind": "signals",
-        "lore": "Relay stations and radio links that keep the units in contact with their command.",
-        "name": "Signals Network",
+        "kind": "air",
+        "lore": "Airfields and routes for heavy transports, the fastest way to bring VTs and parts to the front.",
+        "name": "Airlift",
         "neighbours": [
           "er-ting-highlands",
           "ji-feng-basin",
           "lo-gui"
         ],
-        "start": "rb"
+        "start": "rb",
+        "zone": "airlift"
       },
       {
         "hq": null,
         "id": "ji-feng-basin",
-        "kind": "air",
-        "lore": "Air routes for transport and reconnaissance flights behind the front.",
-        "name": "Air Corridor",
+        "kind": "fuel",
+        "lore": "Roads and convoys that carry fuel, ammunition and spare parts from the coast to the front.",
+        "name": "Supply Lines",
         "neighbours": [
           "er-ting-highlands",
           "tisho-rin",
@@ -126,34 +134,37 @@
           "lo-gui",
           "sha-wan-hills"
         ],
-        "start": "prf"
+        "start": "prf",
+        "zone": "supply-lines"
       },
       {
         "hq": null,
         "id": "sha-wan-hills",
-        "kind": "fuel",
-        "lore": "Storage tanks and pipelines that keep the vertical tanks moving.",
-        "name": "Fuel Reserves",
+        "kind": "industry",
+        "lore": "Repair yards behind the front that put damaged VTs back into the field.",
+        "name": "Field Workshops",
         "neighbours": [
           "zhong-huan-plains",
           "ji-feng-basin",
           "lo-gui",
           "hong-shan"
         ],
-        "start": "prf"
+        "start": "prf",
+        "zone": "field-workshops"
       },
       {
         "hq": "prf",
         "id": "lo-gui",
         "kind": "hq",
-        "lore": "Headquarters of the Pacific Rim Forces. It cannot be taken while the PRF hold any other position.",
-        "name": "PRF High Command",
+        "lore": "Command of the PRF behind the sea wall where they came ashore. If it falls, the PRF are out of the war.",
+        "name": "Beachhead Command",
         "neighbours": [
           "tisho-rin",
           "ji-feng-basin",
           "sha-wan-hills"
         ],
-        "start": "prf"
+        "start": "prf",
+        "zone": "beachhead-command"
       }
     ]
   },
@@ -211,11 +222,11 @@
       "change": null,
       "event": "region_taken",
       "fields": [
-        15,
-        6,
+        14,
+        7,
         9
       ],
-      "k": 3,
+      "k": 2,
       "placement": [
         "hsd",
         "prf"
@@ -227,11 +238,6 @@
       ],
       "round": 4,
       "takes": [
-        [
-          "ji-feng-basin",
-          "prf",
-          "hsd"
-        ],
         [
           "ji-feng-basin",
           "prf",
@@ -275,16 +281,16 @@
       "takes": [
         [
           "ji-feng-basin",
+          "prf",
+          "rb"
+        ],
+        [
+          "wei-gu-pass",
           "hsd",
           "rb"
         ],
         [
-          "ji-feng-basin",
-          "hsd",
-          "rb"
-        ],
-        [
-          "ji-feng-basin",
+          "wei-gu-pass",
           "hsd",
           "rb"
         ]
@@ -302,8 +308,8 @@
       "change": null,
       "event": "region_taken",
       "fields": [
-        12,
-        3,
+        9,
+        6,
         15
       ],
       "k": 3,
@@ -320,18 +326,18 @@
       "round": 4,
       "takes": [
         [
-          "sha-wan-hills",
-          "prf",
+          "wei-gu-pass",
+          "hsd",
           "rb"
         ],
         [
-          "sha-wan-hills",
-          "prf",
+          "ji-feng-basin",
+          "hsd",
           "rb"
         ],
         [
-          "sha-wan-hills",
-          "prf",
+          "ji-feng-basin",
+          "hsd",
           "rb"
         ]
       ],
@@ -346,9 +352,9 @@
     },
     {
       "change": null,
-      "event": "neutral_taken",
+      "event": "region_taken",
       "fields": [
-        15,
+        12,
         3,
         15
       ],
@@ -366,18 +372,18 @@
       "round": 4,
       "takes": [
         [
-          "hong-shan",
-          null,
+          "sha-wan-hills",
+          "prf",
           "hsd"
         ],
         [
-          "hong-shan",
-          null,
+          "sha-wan-hills",
+          "prf",
           "hsd"
         ],
         [
-          "hong-shan",
-          null,
+          "sha-wan-hills",
+          "prf",
           "hsd"
         ]
       ],
@@ -394,7 +400,7 @@
       "change": null,
       "event": "region_taken",
       "fields": [
-        15,
+        12,
         6,
         12
       ],
@@ -440,7 +446,7 @@
       "change": null,
       "event": "region_taken",
       "fields": [
-        12,
+        9,
         6,
         15
       ],
@@ -486,7 +492,7 @@
       "change": null,
       "event": "fields_taken",
       "fields": [
-        11,
+        8,
         6,
         16
       ],
@@ -504,7 +510,7 @@
       "round": 4,
       "takes": [
         [
-          "wei-gu-pass",
+          "jian-da",
           "hsd",
           "rb"
         ]
@@ -520,7 +526,7 @@
     },
     {
       "change": null,
-      "event": "no_change",
+      "event": "neutral_taken",
       "fields": [
         11,
         6,
@@ -537,7 +543,23 @@
         0
       ],
       "round": 5,
-      "takes": [],
+      "takes": [
+        [
+          "hong-shan",
+          null,
+          "hsd"
+        ],
+        [
+          "hong-shan",
+          null,
+          "hsd"
+        ],
+        [
+          "hong-shan",
+          null,
+          "hsd"
+        ]
+      ],
       "turn": 1,
       "war_ended": false,
       "week": 9,
@@ -555,7 +577,7 @@
         6,
         16
       ],
-      "k": 3,
+      "k": 2,
       "placement": [
         "hsd",
         "prf"
@@ -644,7 +666,7 @@
           "prf"
         ],
         [
-          "sha-wan-hills",
+          "com-dang",
           "rb",
           "prf"
         ]
@@ -680,7 +702,7 @@
       "round": 5,
       "takes": [
         [
-          "sha-wan-hills",
+          "com-dang",
           "prf",
           "rb"
         ],
@@ -731,10 +753,10 @@
       "rb": 2
     },
     "jian-da": {
-      "hsd": 3,
+      "hsd": 2,
       "neutral": 0,
       "prf": 0,
-      "rb": 0
+      "rb": 1
     },
     "lo-gui": {
       "hsd": 0,
@@ -743,10 +765,10 @@
       "rb": 0
     },
     "sha-wan-hills": {
-      "hsd": 0,
+      "hsd": 3,
       "neutral": 0,
       "prf": 0,
-      "rb": 3
+      "rb": 0
     },
     "tisho-rin": {
       "hsd": 0,
@@ -755,10 +777,10 @@
       "rb": 0
     },
     "wei-gu-pass": {
-      "hsd": 2,
+      "hsd": 0,
       "neutral": 0,
       "prf": 0,
-      "rb": 1
+      "rb": 3
     },
     "xin-feng-tian": {
       "hsd": 3,
@@ -779,7 +801,7 @@
     "change": null,
     "event": "region_taken",
     "k": 3,
-    "operation": "Operation Emberline",
+    "operation": "Emberline",
     "round": 5,
     "season": 1,
     "takes": [
@@ -788,7 +810,7 @@
         "hq": false,
         "owner_change": null,
         "to": "rb",
-        "zone": "sha-wan-hills"
+        "zone": "com-dang"
       },
       {
         "from": "prf",
@@ -983,10 +1005,10 @@
         "rb": 0
       },
       "sha-wan-hills": {
-        "hsd": 0,
+        "hsd": 3,
         "neutral": 0,
         "prf": 0,
-        "rb": 3
+        "rb": 0
       },
       "tisho-rin": {
         "hsd": 0,
@@ -995,10 +1017,10 @@
         "rb": 0
       },
       "wei-gu-pass": {
-        "hsd": 3,
+        "hsd": 0,
         "neutral": 0,
         "prf": 0,
-        "rb": 0
+        "rb": 3
       },
       "xin-feng-tian": {
         "hsd": 3,
@@ -1015,7 +1037,7 @@
     },
     "frozen": false,
     "k": 3,
-    "operation": "Operation Emberline",
+    "operation": "Emberline",
     "options": [
       {
         "decides_with": null,
@@ -1030,7 +1052,7 @@
             "hq": false,
             "owner_change": null,
             "to": "hsd",
-            "zone": "wei-gu-pass"
+            "zone": "jian-da"
           },
           {
             "from": "rb",
@@ -1060,18 +1082,18 @@
         ],
         "takes": [
           {
-            "from": "rb",
+            "from": "prf",
             "hq": false,
             "owner_change": null,
             "to": "hsd",
-            "zone": "wei-gu-pass"
+            "zone": "ji-feng-basin"
           },
           {
             "from": "rb",
             "hq": false,
             "owner_change": null,
             "to": "hsd",
-            "zone": "zhong-huan-plains"
+            "zone": "jian-da"
           },
           {
             "from": "rb",
@@ -1081,7 +1103,7 @@
               "to": "hsd"
             },
             "to": "hsd",
-            "zone": "zhong-huan-plains"
+            "zone": "ji-feng-basin"
           }
         ]
       },
@@ -1115,7 +1137,7 @@
             "hq": false,
             "owner_change": null,
             "to": "prf",
-            "zone": "sha-wan-hills"
+            "zone": "com-dang"
           }
         ]
       },
@@ -1128,24 +1150,24 @@
         ],
         "takes": [
           {
-            "from": "rb",
-            "hq": false,
-            "owner_change": {
-              "from": "rb",
-              "to": "prf"
-            },
-            "to": "prf",
-            "zone": "ji-feng-basin"
-          },
-          {
-            "from": "rb",
+            "from": "hsd",
             "hq": false,
             "owner_change": null,
             "to": "prf",
-            "zone": "ji-feng-basin"
+            "zone": "sha-wan-hills"
           },
           {
-            "from": "rb",
+            "from": "hsd",
+            "hq": false,
+            "owner_change": {
+              "from": "hsd",
+              "to": "prf"
+            },
+            "to": "prf",
+            "zone": "sha-wan-hills"
+          },
+          {
+            "from": "hsd",
             "hq": false,
             "owner_change": null,
             "to": "prf",
@@ -1203,14 +1225,7 @@
               "to": "rb"
             },
             "to": "rb",
-            "zone": "wei-gu-pass"
-          },
-          {
-            "from": "hsd",
-            "hq": false,
-            "owner_change": null,
-            "to": "rb",
-            "zone": "wei-gu-pass"
+            "zone": "jian-da"
           },
           {
             "from": "hsd",
@@ -1218,6 +1233,13 @@
             "owner_change": null,
             "to": "rb",
             "zone": "jian-da"
+          },
+          {
+            "from": "hsd",
+            "hq": false,
+            "owner_change": null,
+            "to": "rb",
+            "zone": "hong-shan"
           }
         ]
       }
@@ -1229,9 +1251,9 @@
       "ji-feng-basin": "rb",
       "jian-da": "hsd",
       "lo-gui": "prf",
-      "sha-wan-hills": "rb",
+      "sha-wan-hills": "hsd",
       "tisho-rin": "prf",
-      "wei-gu-pass": "hsd",
+      "wei-gu-pass": "rb",
       "xin-feng-tian": "hsd",
       "zhong-huan-plains": "hsd"
     },
@@ -1251,13 +1273,34 @@
       3
     ],
     "round": 5,
+    "season": 1,
+    "stakes": [
+      {
+        "attacker": "hsd",
+        "defender": "rb",
+        "sector": 15,
+        "zone": "jian-da"
+      },
+      {
+        "attacker": "prf",
+        "defender": "rb",
+        "sector": 16,
+        "zone": "ji-feng-basin"
+      },
+      {
+        "attacker": "rb",
+        "defender": "hsd",
+        "sector": 17,
+        "zone": "jian-da"
+      }
+    ],
     "takes": [
       {
         "from": "rb",
         "hq": false,
         "owner_change": null,
         "to": "hsd",
-        "zone": "wei-gu-pass"
+        "zone": "jian-da"
       },
       {
         "from": "rb",
@@ -1472,6 +1515,35 @@
       }
     ]
   },
+  "operation": {
+    "name": "Emberline",
+    "number": 5,
+    "orders": [
+      {
+        "from_turn": 1,
+        "kind": "attack",
+        "side": "hsd",
+        "until_turn": 8,
+        "zone": "jian-da"
+      },
+      {
+        "from_turn": 1,
+        "kind": "attack",
+        "side": "prf",
+        "until_turn": 8,
+        "zone": "ji-feng-basin"
+      },
+      {
+        "from_turn": 3,
+        "kind": "attack",
+        "side": "rb",
+        "until_turn": 8,
+        "zone": "jian-da"
+      }
+    ],
+    "round": 5,
+    "season": 1
+  },
   "order": [
     "rb",
     "hsd",
@@ -1484,9 +1556,9 @@
     "ji-feng-basin": "rb",
     "jian-da": "hsd",
     "lo-gui": "prf",
-    "sha-wan-hills": "rb",
+    "sha-wan-hills": "hsd",
     "tisho-rin": "prf",
-    "wei-gu-pass": "hsd",
+    "wei-gu-pass": "rb",
     "xin-feng-tian": "hsd",
     "zhong-huan-plains": "rb"
   },
@@ -1495,17 +1567,502 @@
       "archive": "rounds/season-1-round-4.json",
       "first_week": 1,
       "last_week": 8,
-      "operation": "Operation Drumfire",
+      "number": 4,
+      "operation": "Drumfire",
+      "orders": [
+        {
+          "from_turn": 1,
+          "kind": "attack",
+          "side": "hsd",
+          "until_turn": 8,
+          "zone": "com-dang"
+        },
+        {
+          "from_turn": 1,
+          "kind": "attack",
+          "side": "prf",
+          "until_turn": 8,
+          "zone": "tisho-rin"
+        },
+        {
+          "from_turn": 3,
+          "kind": "attack",
+          "side": "rb",
+          "until_turn": 8,
+          "zone": "wei-gu-pass"
+        }
+      ],
       "round": 4,
-      "season": 1
+      "season": 1,
+      "turns": [
+        {
+          "moves": [
+            {
+              "from": null,
+              "n": 3,
+              "to": "hsd",
+              "zone": "zhong-huan-plains"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 0,
+              "zone": "tisho-rin"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 1,
+              "zone": "com-dang"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 2,
+              "zone": "tisho-rin"
+            }
+          ],
+          "turn": 1,
+          "week": 1
+        },
+        {
+          "moves": [
+            {
+              "from": "prf",
+              "n": 2,
+              "to": "hsd",
+              "zone": "ji-feng-basin"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 3,
+              "zone": "com-dang"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 4,
+              "zone": "tisho-rin"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 5,
+              "zone": "com-dang"
+            }
+          ],
+          "turn": 2,
+          "week": 2
+        },
+        {
+          "moves": [
+            {
+              "from": "prf",
+              "n": 1,
+              "to": "rb",
+              "zone": "ji-feng-basin"
+            },
+            {
+              "from": "hsd",
+              "n": 2,
+              "to": "rb",
+              "zone": "wei-gu-pass"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 6,
+              "zone": "com-dang"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 7,
+              "zone": "tisho-rin"
+            },
+            {
+              "attacker": "rb",
+              "defender": "hsd",
+              "sector": 8,
+              "zone": "wei-gu-pass"
+            }
+          ],
+          "turn": 3,
+          "week": 3
+        },
+        {
+          "moves": [
+            {
+              "from": "hsd",
+              "n": 1,
+              "to": "rb",
+              "zone": "wei-gu-pass"
+            },
+            {
+              "from": "hsd",
+              "n": 2,
+              "to": "rb",
+              "zone": "ji-feng-basin"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 9,
+              "zone": "tisho-rin"
+            },
+            {
+              "attacker": "rb",
+              "defender": "hsd",
+              "sector": 10,
+              "zone": "wei-gu-pass"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 11,
+              "zone": "com-dang"
+            }
+          ],
+          "turn": 4,
+          "week": 4
+        },
+        {
+          "moves": [
+            {
+              "from": "prf",
+              "n": 3,
+              "to": "hsd",
+              "zone": "sha-wan-hills"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "rb",
+              "defender": null,
+              "sector": 12,
+              "zone": "wei-gu-pass"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 13,
+              "zone": "com-dang"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 14,
+              "zone": "tisho-rin"
+            }
+          ],
+          "turn": 5,
+          "week": 5
+        },
+        {
+          "moves": [
+            {
+              "from": "rb",
+              "n": 3,
+              "to": "prf",
+              "zone": "tisho-rin"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 15,
+              "zone": "com-dang"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 16,
+              "zone": "tisho-rin"
+            },
+            {
+              "attacker": "rb",
+              "defender": null,
+              "sector": 17,
+              "zone": "wei-gu-pass"
+            }
+          ],
+          "turn": 6,
+          "week": 6
+        },
+        {
+          "moves": [
+            {
+              "from": "hsd",
+              "n": 3,
+              "to": "rb",
+              "zone": "zhong-huan-plains"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "prf",
+              "defender": null,
+              "sector": 18,
+              "zone": "tisho-rin"
+            },
+            {
+              "attacker": "rb",
+              "defender": null,
+              "sector": 19,
+              "zone": "wei-gu-pass"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 20,
+              "zone": "com-dang"
+            }
+          ],
+          "turn": 7,
+          "week": 7
+        },
+        {
+          "moves": [
+            {
+              "from": "hsd",
+              "n": 1,
+              "to": "rb",
+              "zone": "jian-da"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "rb",
+              "defender": null,
+              "sector": 21,
+              "zone": "wei-gu-pass"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 22,
+              "zone": "com-dang"
+            },
+            {
+              "attacker": "prf",
+              "defender": null,
+              "sector": 23,
+              "zone": "tisho-rin"
+            }
+          ],
+          "turn": 8,
+          "week": 8
+        }
+      ]
     },
     {
       "archive": "rounds/season-1-round-5.json",
       "first_week": 9,
       "last_week": 13,
-      "operation": "Operation Emberline",
+      "number": 5,
+      "operation": "Emberline",
+      "orders": [
+        {
+          "from_turn": 1,
+          "kind": "attack",
+          "side": "hsd",
+          "until_turn": 8,
+          "zone": "jian-da"
+        },
+        {
+          "from_turn": 1,
+          "kind": "attack",
+          "side": "prf",
+          "until_turn": 8,
+          "zone": "ji-feng-basin"
+        },
+        {
+          "from_turn": 3,
+          "kind": "attack",
+          "side": "rb",
+          "until_turn": 8,
+          "zone": "jian-da"
+        }
+      ],
       "round": 5,
-      "season": 1
+      "season": 1,
+      "turns": [
+        {
+          "moves": [
+            {
+              "from": null,
+              "n": 3,
+              "to": "hsd",
+              "zone": "hong-shan"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 0,
+              "zone": "ji-feng-basin"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 1,
+              "zone": "jian-da"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 2,
+              "zone": "ji-feng-basin"
+            }
+          ],
+          "turn": 1,
+          "week": 9
+        },
+        {
+          "moves": [],
+          "stakes": [
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 3,
+              "zone": "jian-da"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 4,
+              "zone": "ji-feng-basin"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 5,
+              "zone": "jian-da"
+            }
+          ],
+          "turn": 2,
+          "week": 10
+        },
+        {
+          "moves": [
+            {
+              "from": "rb",
+              "n": 1,
+              "to": "prf",
+              "zone": "ji-feng-basin"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 6,
+              "zone": "jian-da"
+            },
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 7,
+              "zone": "ji-feng-basin"
+            },
+            {
+              "attacker": "rb",
+              "defender": "hsd",
+              "sector": 8,
+              "zone": "jian-da"
+            }
+          ],
+          "turn": 3,
+          "week": 11
+        },
+        {
+          "moves": [
+            {
+              "from": "rb",
+              "n": 2,
+              "to": "prf",
+              "zone": "ji-feng-basin"
+            },
+            {
+              "from": "rb",
+              "n": 1,
+              "to": "prf",
+              "zone": "com-dang"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "prf",
+              "defender": "rb",
+              "sector": 9,
+              "zone": "ji-feng-basin"
+            },
+            {
+              "attacker": "rb",
+              "defender": "hsd",
+              "sector": 10,
+              "zone": "jian-da"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 11,
+              "zone": "jian-da"
+            }
+          ],
+          "turn": 4,
+          "week": 12
+        },
+        {
+          "moves": [
+            {
+              "from": "prf",
+              "n": 1,
+              "to": "rb",
+              "zone": "com-dang"
+            },
+            {
+              "from": "prf",
+              "n": 2,
+              "to": "rb",
+              "zone": "ji-feng-basin"
+            }
+          ],
+          "stakes": [
+            {
+              "attacker": "rb",
+              "defender": "hsd",
+              "sector": 12,
+              "zone": "jian-da"
+            },
+            {
+              "attacker": "hsd",
+              "defender": "rb",
+              "sector": 13,
+              "zone": "jian-da"
+            },
+            {
+              "attacker": "prf",
+              "defender": null,
+              "sector": 14,
+              "zone": "ji-feng-basin"
+            }
+          ],
+          "turn": 5,
+          "week": 13
+        }
+      ]
     }
   ],
   "schema": 2,
@@ -1518,7 +2075,7 @@
       "name": "HSD",
       "out_week": null,
       "regions": 4,
-      "turn_wins": 3
+      "turn_wins": 4
     },
     {
       "fields": 7,
@@ -1579,15 +2136,16 @@
   },
   "war": {
     "current": {
-      "operation": "Operation Emberline",
+      "operation": "Emberline",
       "round": 5,
+      "season": 1,
       "turn": 6,
       "week": 14
     },
     "decided": null,
     "ended_at": null,
     "first": {
-      "operation": "Operation Drumfire",
+      "operation": "Drumfire",
       "round": 4,
       "season": 1,
       "turn": 1

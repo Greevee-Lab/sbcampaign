@@ -10,12 +10,12 @@
   "wars": [
     {
       "decided": {
-        "operation": "Operation Cobalt",
+        "operation": "Cobalt",
         "round": 3,
         "season": 1,
         "side": "hsd",
-        "turn": 4,
-        "week": 20
+        "turn": 6,
+        "week": 22
       },
       "ended_at": "2027-06-21T06:00:00Z",
       "model": "fields",

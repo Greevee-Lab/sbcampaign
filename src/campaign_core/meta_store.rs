@@ -28,6 +28,16 @@
 //! The live state (the running turn as it stands) is not stored; the export
 //! computes it from `wartide` ([`live_turn`]).
 //!
+//! **Orders** (KRIEG_UND_KAMPAGNE.md 8.2): the orders of a round follow from
+//! the board before its first turn ([`round_orders`]); they are not stored,
+//! every reader derives them the same way.
+//!
+//! **Island memory** (8.5): the winner of every played sector of a decided
+//! turn (`meta.turn_sector`, from `wartide` like the score), over all wars
+//! and seasons; [`island`]. Turns of the running season decided before W880
+//! are filled in from `wartide` by the next turn change (earlier seasons'
+//! sectors are gone with the season reset).
+//!
 //! **Rule b** ([`decide_turn`]): the turn that gives one side every field
 //! decides the war (`meta.war.decided_*`); later turns are stored as frozen
 //! and move nothing. The decided war ends with the last turn of its round
@@ -37,9 +47,10 @@
 //! of the new round instead.
 
 use super::meta_map::{
-    Board, Change, FIELDS_PER_REGION, Fields, MetaMap, Owner, Quota, SIDES, Take, TurnScore, play_turn,
-    possible_in_turn, rank_turn,
+    Board, Change, FIELDS_PER_REGION, Fields, MetaMap, Order, Owner, Quota, SIDES, Take, TurnScore, orders,
+    play_turn, possible_in_turn, rank_turn,
 };
+use super::operation::{Operations, running_season};
 use super::public::{self, SECTORS_PER_TURN, TURNS_PER_ROUND};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -140,6 +151,8 @@ pub struct DecidedTurn {
 pub struct LiveTurn {
     pub war: i32,
     pub week: i32,
+    /// Season of the running round (as `meta.turn` counts it).
+    pub season: i16,
     pub round: i16,
     pub turn: i16,
     pub ends_at: DateTime<Utc>,
@@ -160,25 +173,56 @@ fn opt_side(s: Option<String>) -> Result<Owner, MetaError> {
 pub fn score_from_tides(tides: &[(i16, [i64; 3])], map_base: i16, turn: i16) -> TurnScore {
     let mut won = [0i16; 3];
     let mut points = [0i64; 3];
-    let first = (turn - 1) * SECTORS_PER_TURN;
-    for (m, p) in tides {
-        let idx = m - map_base;
-        if !(first..first + SECTORS_PER_TURN).contains(&idx) {
-            continue;
-        }
-        let mut p = *p;
+    for (_, leader, p) in turn_sectors(tides, map_base, turn) {
         for s in 0..3 {
-            if possible_in_turn(s, turn) == 0 {
-                p[s] = i64::MIN;
-            } else {
+            if possible_in_turn(s, turn) > 0 {
                 points[s] += p[s];
             }
         }
-        if let Some(l) = public::leader(&p) {
+        if let Some(l) = leader {
             won[l] += 1;
         }
     }
     TurnScore::new(turn, won, points).expect("won <= possible by construction")
+}
+
+/// The played sectors of turn `turn` in the war tide rows of its round:
+/// (sector index of the round 0..24, strict leader, points). A side that is
+/// not in the war in this turn (RB before turn 3) cannot lead.
+pub fn turn_sectors(tides: &[(i16, [i64; 3])], map_base: i16, turn: i16) -> Vec<(i16, Option<usize>, [i64; 3])> {
+    let first = (turn - 1) * SECTORS_PER_TURN;
+    let mut out: Vec<(i16, Option<usize>, [i64; 3])> = tides
+        .iter()
+        .filter(|(m, _)| (first..first + SECTORS_PER_TURN).contains(&(m - map_base)))
+        .map(|(m, p)| {
+            let mut q = *p;
+            for s in 0..3 {
+                if possible_in_turn(s, turn) == 0 {
+                    q[s] = i64::MIN;
+                }
+            }
+            (m - map_base, public::leader(&q), *p)
+        })
+        .collect();
+    out.sort_by_key(|x| x.0);
+    out
+}
+
+/// The orders of round (season, round) of a war from its decided turns: from
+/// the board before the war's first turn of that round, or from `now` (the
+/// board as it stands) when the round has no decided turn of this war yet.
+pub fn round_orders(map: &MetaMap, turns: &[DecidedTurn], now: &Board, season: i16, round: i16) -> Vec<Order> {
+    orders(map, &round_start_board(map, turns, now, season, round))
+}
+
+/// The board before the war's first turn of round (season, round) (`now`
+/// when the round has no decided turn of this war yet).
+pub fn round_start_board(map: &MetaMap, turns: &[DecidedTurn], now: &Board, season: i16, round: i16) -> Board {
+    match turns.iter().position(|t| (t.season, t.round) == (season, round)) {
+        None => now.clone(),
+        Some(0) => Board::start(map),
+        Some(i) => boards_after(map, &turns[..i]).pop().expect("i > 0"),
+    }
 }
 
 /// Input of the meta map: the score of (round, turn) as `wartide` stands now.
@@ -589,10 +633,12 @@ async fn decide_turn(
         end_war(&mut *tx, war.war, last_end, d.side).await?;
         war = latest_war(&mut *tx, true).await?.expect("just created");
     }
-    let week = turns_of(&mut *tx, war.war).await?.len() as i32 + 1;
+    let war_turns = turns_of(&mut *tx, war.war).await?;
+    let week = war_turns.len() as i32 + 1;
     let before = board(&mut *tx, war.war).await?;
     let score = turn_score(&mut *tx, round, turn, map_base).await?;
-    let out = play_turn(map, &before, war.decided.map(|d| d.side), turn, &score);
+    let ords = round_orders(map, &war_turns, &before, season, round);
+    let out = play_turn(map, &before, war.decided.map(|d| d.side), turn, &score, &ords);
     let open = open_results();
     let battles: i64 =
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM public.gateway_result g WHERE {open}")))
@@ -716,6 +762,7 @@ async fn decide_turn(
         .execute(&mut *tx)
         .await?;
     }
+    record_sectors(&mut *tx, season, map_base).await?;
     if out.ends_war {
         let w = war.decided.map(|d| d.side).or(out.decided).expect("ends only when decided");
         end_war(&mut *tx, war.war, turn_end, w).await?;
@@ -723,6 +770,99 @@ async fn decide_turn(
     let stored = turns_of(&mut *tx, war.war).await?.pop().expect("just inserted");
     debug_assert_eq!(stored.rank, rank_turn(&score, before.alive()));
     Ok(stored)
+}
+
+/// Island memory: store the played sectors (winner) of every decided turn of
+/// season `season` that has none yet (`meta.turn.sectors`), from `wartide`.
+/// The turn just decided, and after W880's migration the earlier turns of
+/// the running season. Idempotent.
+async fn record_sectors(c: &mut PgConnection, season: i16, map_base: i16) -> Result<(), MetaError> {
+    let todo: Vec<(DateTime<Utc>, i16, i16)> =
+        sqlx::query_as("SELECT turn_end, round, turn FROM meta.turn WHERE season = $1 AND NOT sectors ORDER BY turn_end")
+            .bind(season)
+            .fetch_all(&mut *c)
+            .await?;
+    for (end, round, turn) in todo {
+        let rows: Vec<(i16, i32, i32, i32)> =
+            sqlx::query_as("SELECT \"map\", hsd, prf, rb FROM public.wartide WHERE round = $1")
+                .bind(round)
+                .fetch_all(&mut *c)
+                .await?;
+        let tides: Vec<(i16, [i64; 3])> = rows.into_iter().map(|(m, h, p, b)| (m, [h.into(), p.into(), b.into()])).collect();
+        for (sector, leader, _) in turn_sectors(&tides, map_base, turn) {
+            sqlx::query(
+                "INSERT INTO meta.turn_sector (turn_end, sector, winner) VALUES ($1, $2, $3)
+                 ON CONFLICT (turn_end, sector) DO NOTHING",
+            )
+            .bind(end)
+            .bind(sector)
+            .bind(leader.map(|s| SIDES[s]))
+            .execute(&mut *c)
+            .await?;
+        }
+        sqlx::query("UPDATE meta.turn SET sectors = true WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
+    }
+    Ok(())
+}
+
+/// One sector in the island memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SectorMemory {
+    /// Sector index of a round, 0..24 (as in the campaign export).
+    pub sector: i16,
+    /// Decided turns in which the sector was played.
+    pub fought: i64,
+    pub wins: [i64; 3],
+    /// Winner of the latest fight; None: no fight yet or the latest had no
+    /// strict leader.
+    pub last: Option<usize>,
+    /// Fights in a row (latest first) that `last` won.
+    pub streak: i64,
+}
+
+/// The island memory from the played sectors `(sector, winner)` of every
+/// decided turn, oldest first: all 24 sectors in order.
+pub fn island_memory(rows: &[(i16, Option<usize>)]) -> Vec<SectorMemory> {
+    let mut out: Vec<SectorMemory> = (0..(SECTORS_PER_TURN * TURNS_PER_ROUND))
+        .map(|sector| SectorMemory { sector, ..Default::default() })
+        .collect();
+    for &(sector, winner) in rows {
+        let Some(m) = usize::try_from(sector).ok().and_then(|i| out.get_mut(i)) else { continue };
+        m.fought += 1;
+        if let Some(w) = winner {
+            m.wins[w] += 1;
+        }
+        m.streak = match (winner, m.last) {
+            (Some(w), Some(l)) if w == l => m.streak + 1,
+            (Some(_), _) => 1,
+            (None, _) => 0,
+        };
+        m.last = winner;
+    }
+    out
+}
+
+/// The island memory over all wars and seasons, oldest fight first.
+pub async fn island(c: &mut PgConnection) -> Result<Vec<SectorMemory>, MetaError> {
+    let rows: Vec<(i16, Option<String>)> = sqlx::query_as(
+        "SELECT s.sector, s.winner FROM meta.turn_sector s JOIN meta.turn t ON t.turn_end = s.turn_end
+         ORDER BY t.turn_end, s.sector",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let rows = rows.into_iter().map(|(s, w)| Ok((s, opt_side(w)?))).collect::<Result<Vec<_>, MetaError>>()?;
+    Ok(island_memory(&rows))
+}
+
+/// The operations of the campaign instance and the season of the running
+/// period (round, turn): every (season, round) of `meta.turn`, plus the
+/// running round.
+pub async fn operations(c: &mut PgConnection, round: i16, turn: i16) -> Result<(Operations, i16), MetaError> {
+    let keys: Vec<(i16, i16, i16)> =
+        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end").fetch_all(&mut *c).await?;
+    let season = running_season(keys.last().copied(), round, turn);
+    let ops = Operations::from_turns(keys.iter().map(|&(s, r, _)| (s, r))).with_running(season, round);
+    Ok((ops, season))
 }
 
 /// End war `war` after the turn ending `at`, won by `winner`, and open the
@@ -791,8 +931,13 @@ pub async fn live_turn(
         return Ok(None);
     }
     let weeks: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn WHERE war = $1").bind(war.war).fetch_one(&mut *c).await?;
+    let last: Option<(i16, i16, i16)> =
+        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
+            .fetch_optional(&mut *c)
+            .await?;
+    let season = running_season(last, round, turn);
     let score = turn_score(&mut c, round, turn, map_base).await?;
-    Ok(Some(LiveTurn { war: war.war, week: weeks as i32 + 1, round, turn, ends_at, score }))
+    Ok(Some(LiveTurn { war: war.war, week: weeks as i32 + 1, season, round, turn, ends_at, score }))
 }
 
 /// VT names by type (`shop.name`).

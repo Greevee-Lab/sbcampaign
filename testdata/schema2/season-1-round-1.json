@@ -144,7 +144,31 @@
     ]
   },
   "matches": [],
-  "operation": "Operation Ashfall",
+  "number": 1,
+  "operation": "Ashfall",
+  "orders": [
+    {
+      "from_turn": 1,
+      "kind": "attack",
+      "side": "hsd",
+      "until_turn": 8,
+      "zone": "com-dang"
+    },
+    {
+      "from_turn": 1,
+      "kind": "attack",
+      "side": "prf",
+      "until_turn": 8,
+      "zone": "tisho-rin"
+    },
+    {
+      "from_turn": 3,
+      "kind": "attack",
+      "side": "rb",
+      "until_turn": 8,
+      "zone": "wei-gu-pass"
+    }
+  ],
   "round": 1,
   "schema": 2,
   "season": 1,
@@ -756,6 +780,14 @@
         },
         "frozen": false,
         "k": 1,
+        "moves": [
+          {
+            "from": null,
+            "n": 1,
+            "to": "hsd",
+            "zone": "zhong-huan-plains"
+          }
+        ],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -795,6 +827,26 @@
           3,
           3,
           0
+        ],
+        "stakes": [
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 0,
+            "zone": "tisho-rin"
+          },
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 1,
+            "zone": "com-dang"
+          },
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 2,
+            "zone": "tisho-rin"
+          }
         ],
         "takes": [
           {
@@ -972,6 +1024,7 @@
         },
         "frozen": false,
         "k": 0,
+        "moves": [],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1011,6 +1064,26 @@
           3,
           3,
           0
+        ],
+        "stakes": [
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 3,
+            "zone": "com-dang"
+          },
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 4,
+            "zone": "tisho-rin"
+          },
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 5,
+            "zone": "com-dang"
+          }
         ],
         "takes": [],
         "war": 1,
@@ -1180,6 +1253,14 @@
         },
         "frozen": false,
         "k": 3,
+        "moves": [
+          {
+            "from": "prf",
+            "n": 3,
+            "to": "rb",
+            "zone": "ji-feng-basin"
+          }
+        ],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1220,6 +1301,26 @@
           3,
           3,
           3
+        ],
+        "stakes": [
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 6,
+            "zone": "com-dang"
+          },
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 7,
+            "zone": "tisho-rin"
+          },
+          {
+            "attacker": "rb",
+            "defender": "hsd",
+            "sector": 8,
+            "zone": "wei-gu-pass"
+          }
         ],
         "takes": [
           {
@@ -1414,6 +1515,7 @@
         },
         "frozen": false,
         "k": 0,
+        "moves": [],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1454,6 +1556,26 @@
           3,
           3,
           3
+        ],
+        "stakes": [
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 9,
+            "zone": "tisho-rin"
+          },
+          {
+            "attacker": "rb",
+            "defender": "hsd",
+            "sector": 10,
+            "zone": "wei-gu-pass"
+          },
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 11,
+            "zone": "com-dang"
+          }
         ],
         "takes": [],
         "war": 1,
@@ -1623,6 +1745,7 @@
         },
         "frozen": false,
         "k": 0,
+        "moves": [],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1663,6 +1786,26 @@
           3,
           3,
           3
+        ],
+        "stakes": [
+          {
+            "attacker": "rb",
+            "defender": "hsd",
+            "sector": 12,
+            "zone": "wei-gu-pass"
+          },
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 13,
+            "zone": "com-dang"
+          },
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 14,
+            "zone": "tisho-rin"
+          }
         ],
         "takes": [],
         "war": 1,
@@ -1832,6 +1975,7 @@
         },
         "frozen": false,
         "k": 0,
+        "moves": [],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -1872,6 +2016,26 @@
           3,
           3,
           3
+        ],
+        "stakes": [
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 15,
+            "zone": "com-dang"
+          },
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 16,
+            "zone": "tisho-rin"
+          },
+          {
+            "attacker": "rb",
+            "defender": "hsd",
+            "sector": 17,
+            "zone": "wei-gu-pass"
+          }
         ],
         "takes": [],
         "war": 1,
@@ -2041,6 +2205,7 @@
         },
         "frozen": false,
         "k": 0,
+        "moves": [],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -2081,6 +2246,26 @@
           3,
           3,
           3
+        ],
+        "stakes": [
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 18,
+            "zone": "tisho-rin"
+          },
+          {
+            "attacker": "rb",
+            "defender": "hsd",
+            "sector": 19,
+            "zone": "wei-gu-pass"
+          },
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 20,
+            "zone": "com-dang"
+          }
         ],
         "takes": [],
         "war": 1,
@@ -2250,6 +2435,7 @@
         },
         "frozen": false,
         "k": 0,
+        "moves": [],
         "owners_after": {
           "com-dang": "rb",
           "er-ting-highlands": "rb",
@@ -2290,6 +2476,26 @@
           3,
           3,
           3
+        ],
+        "stakes": [
+          {
+            "attacker": "rb",
+            "defender": "hsd",
+            "sector": 21,
+            "zone": "wei-gu-pass"
+          },
+          {
+            "attacker": "hsd",
+            "defender": "rb",
+            "sector": 22,
+            "zone": "com-dang"
+          },
+          {
+            "attacker": "prf",
+            "defender": "rb",
+            "sector": 23,
+            "zone": "tisho-rin"
+          }
         ],
         "takes": [],
         "war": 1,

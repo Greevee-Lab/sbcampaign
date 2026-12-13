@@ -2,9 +2,9 @@
 //! Meta campaign as an open war on a board of fields (W822, K20; field model
 //! and rule b W880): the rules, without the database.
 //!
-//! Rules (KONZEPT_KAMPAGNE.md 11.4/11.5, KRIEG_UND_KAMPAGNE.md 2.4 and 7.1;
-//! tool `meta_karte_hex_sim.py`, case `H=3, Stufen=(1.15, 1.35)`, place 2
-//! takes nothing, rule b):
+//! Rules (KONZEPT_KAMPAGNE.md 11.4/11.5, KRIEG_UND_KAMPAGNE.md 2.4, 7.1 and 8;
+//! tool `meta_karte_hex_sim.py`, `step`/`trace` with steps 3/2 and 5/2,
+//! place 2 takes nothing, rule b, orders):
 //! - The board: the 11 regions of the map (in the interface "zones" of the
 //!   strategic board, names from `meta_board.json`) with their neighbours,
 //!   start 3/3/3 plus 2 neutral regions. Every region has
@@ -15,8 +15,10 @@
 //!   turn 3 of a round) are placed by their quota of the turn (won of the
 //!   possible sectors), then war points, then the order of the sides.
 //!   **Place 1 takes k fields from the last place**: k = 1, +1 when its quota
-//!   is at least 1.15 times the last one's, +1 at 1.35 times (whole numbers:
-//!   `QUOTA_UNITS`, percent; a last place with quota 0 gives k = 3).
+//!   is at least 1.5 times the last one's, +1 at 2.5 times (whole numbers:
+//!   `QUOTA_UNITS`, percent; a last place with quota 0 gives k = 3). With 3
+//!   sectors per turn: equal quotas 1, 2:1 gives 2, a last place without a
+//!   sector 3.
 //!   A single compared side takes one neutral field. A turn in which no
 //!   compared side won a sector changes nothing.
 //! - **Front:** a field is taken only in a region with fields of the source
@@ -25,6 +27,16 @@
 //!   then the most neighbours it owns, then the fixed map order. Nobody
 //!   chooses. When the last place has no such field: neutral fields, then
 //!   fields of place 2 (the rule of W822).
+//! - **Orders** (KRIEG_UND_KAMPAGNE.md 8.2): at the start of every round each
+//!   side in the war gets an attack order on one zone of its front, from the
+//!   board alone ([`orders`]): the leading opponent first (most fields), then
+//!   the next, then neutral fields; within a source the target rule of the
+//!   front. RB's order counts from turn 3. A decided war has no attack orders
+//!   ("consolidate").
+//! - **Stakes** (8.3): sector j (0..3) of turn t is fought for order
+//!   (j + t) mod n of the n active orders ([`stakes`]; display only). The
+//!   fields of a turn fall **in the order zone of place 1 first** while it
+//!   holds fields of the source, otherwise by the front rule.
 //! - **HQ:** the fields of a side's HQ are protected while the side has
 //!   fields outside it. A side without fields is out of the war (its pilots
 //!   play on).
@@ -260,8 +272,9 @@ pub const FIELDS_PER_REGION: i16 = 3;
 /// Most fields place 1 takes in a turn.
 pub const K_MAX: i16 = 3;
 /// Place 1 takes one field more at each quota ratio first / last of at least
-/// this many percent (1.15 and 1.35).
-pub const K_STEPS_PERCENT: [i64; 2] = [115, 135];
+/// this many percent (1.5 and 2.5; W880 addendum 3: with 3 sectors per turn
+/// the only finite ratio above 1 is 2:1, which gives k = 2).
+pub const K_STEPS_PERCENT: [i64; 2] = [150, 250];
 
 /// Fields of one region per side and neutral.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -382,24 +395,43 @@ impl Board {
         map.border(&self.owners, region, side)
     }
 
+    /// Regions where `att` can take a field of `src` (the tool's `cands`):
+    /// fields of `src` there, not a protected HQ, and `att` stands there or
+    /// borders it. In map order.
+    pub fn candidates(&self, map: &MetaMap, att: usize, src: Owner) -> Vec<usize> {
+        (0..map.regions.len())
+            .filter(|&r| self.fields[r].get(src) > 0)
+            // HQ fields are protected while the side has fields elsewhere.
+            .filter(|&r| {
+                !(src.is_some() && map.regions[r].hq == src && self.total(src.unwrap_or(0)) > self.fields[r].get(src))
+            })
+            .filter(|&r| self.fields[r].sides[att] > 0 || self.border(map, r, att) > 0)
+            .collect()
+    }
+
+    /// The target rule (the tool's `best`): regions where `att` stands first,
+    /// then the most of its fields there, then the most neighbours it owns,
+    /// then the first in the map order.
+    pub fn best(&self, map: &MetaMap, att: usize, cand: &[usize]) -> Option<usize> {
+        cand.iter().copied().max_by(|&a, &b| {
+            let key = |r: usize| (self.fields[r].sides[att] > 0, self.fields[r].sides[att], self.border(map, r, att));
+            // Equal keys: the first in the map order.
+            key(a).cmp(&key(b)).then(b.cmp(&a))
+        })
+    }
+
     /// The tool's `take`: up to `n` fields of `src` to `att`, one at a time at
-    /// the front. Stops when no field qualifies; returns the fields taken.
-    pub fn take(&mut self, map: &MetaMap, att: usize, src: Owner, n: i16, out: &mut Vec<Take>) -> i16 {
+    /// the front; in region `pref` (the order zone of `att`) while it is a
+    /// candidate. Stops when no field qualifies; returns the fields taken.
+    pub fn take(&mut self, map: &MetaMap, att: usize, src: Owner, n: i16, pref: Option<usize>, out: &mut Vec<Take>) -> i16 {
         let mut taken = 0;
         while taken < n {
-            let cand = (0..map.regions.len())
-                .filter(|&r| self.fields[r].get(src) > 0)
-                // HQ fields are protected while the side has fields elsewhere.
-                .filter(|&r| {
-                    !(src.is_some() && map.regions[r].hq == src && self.total(src.unwrap_or(0)) > self.fields[r].get(src))
-                })
-                .filter(|&r| self.fields[r].sides[att] > 0 || self.border(map, r, att) > 0)
-                .max_by(|&a, &b| {
-                    let key = |r: usize| (self.fields[r].sides[att] > 0, self.fields[r].sides[att], self.border(map, r, att));
-                    // Equal keys: the first in the map order.
-                    key(a).cmp(&key(b)).then(b.cmp(&a))
-                });
-            let Some(region) = cand else { break };
+            let cand = self.candidates(map, att, src);
+            let region = match pref {
+                Some(p) if cand.contains(&p) => Some(p),
+                _ => self.best(map, att, &cand),
+            };
+            let Some(region) = region else { break };
             let t = Take { region, from: src, to: att };
             self.apply(&t);
             out.push(t);
@@ -421,20 +453,21 @@ pub fn k_of(first: Quota, last: Quota) -> i16 {
 }
 
 /// The fields of one turn for placement `rank` (first to last) and `k`:
-/// from the last place as long as one qualifies, then neutral, then place 2.
-/// With a single compared side: neutral fields only.
-pub fn take_turn(map: &MetaMap, board: &mut Board, rank: &[usize], k: i16) -> Vec<Take> {
+/// from the last place as long as one qualifies, then neutral, then place 2;
+/// in region `pref` (place 1's order zone) first. With a single compared
+/// side: neutral fields only.
+pub fn take_turn(map: &MetaMap, board: &mut Board, rank: &[usize], k: i16, pref: Option<usize>) -> Vec<Take> {
     let mut takes = Vec::new();
     let Some(&win) = rank.first() else { return takes };
     let mut got = 0;
     if rank.len() > 1 {
-        got += board.take(map, win, rank.last().copied(), k, &mut takes);
+        got += board.take(map, win, rank.last().copied(), k, pref, &mut takes);
     }
     if got < k {
-        got += board.take(map, win, None, k - got, &mut takes);
+        got += board.take(map, win, None, k - got, pref, &mut takes);
     }
     if got < k && rank.len() == 3 {
-        board.take(map, win, Some(rank[1]), k - got, &mut takes);
+        board.take(map, win, Some(rank[1]), k - got, pref, &mut takes);
     }
     takes
 }
@@ -461,20 +494,33 @@ pub struct TurnOutcome {
     pub ends_war: bool,
 }
 
-/// Apply placement `rank` with `k` fields (no check of quotas; the tool's loop).
+/// Apply placement `rank` with `k` fields (no check of quotas, no orders; the tool's loop).
 pub fn apply_rank(map: &MetaMap, board: &Board, rank: Vec<usize>, k: i16) -> TurnOutcome {
+    apply_rank_pref(map, board, rank, k, None)
+}
+
+/// [`apply_rank`] with the order zone `pref` of place 1.
+pub fn apply_rank_pref(map: &MetaMap, board: &Board, rank: Vec<usize>, k: i16, pref: Option<usize>) -> TurnOutcome {
     let mut after = board.clone();
-    let takes = take_turn(map, &mut after, &rank, k);
+    let takes = take_turn(map, &mut after, &rank, k, pref);
     let out = (0..3).filter(|&s| board.total(s) > 0 && after.total(s) == 0).collect();
     let decided = if takes.is_empty() { None } else { after.holder() };
     TurnOutcome { rank, k, takes, board_after: after, out, decided, frozen: false, ends_war: false }
 }
 
 /// Play turn `turn` of a round on `board`: placement of the compared sides,
-/// k from their quotas, the fields. `decided`: the war was decided before
-/// (rule b: nothing moves). The war ends after the last turn of a round once
-/// it is decided.
-pub fn play_turn(map: &MetaMap, board: &Board, decided: Option<usize>, turn: i16, score: &TurnScore) -> TurnOutcome {
+/// k from their quotas, the fields (in place 1's order zone first; `orders`
+/// of the round, [`orders`]). `decided`: the war was decided before (rule b:
+/// nothing moves). The war ends after the last turn of a round once it is
+/// decided.
+pub fn play_turn(
+    map: &MetaMap,
+    board: &Board,
+    decided: Option<usize>,
+    turn: i16,
+    score: &TurnScore,
+    orders: &[Order],
+) -> TurnOutcome {
     let rank = rank_turn(score, board.alive());
     let any_win = rank.iter().any(|&s| score.quotas[s].won > 0);
     let mut out = if decided.is_some() || !any_win {
@@ -493,7 +539,8 @@ pub fn play_turn(map: &MetaMap, board: &Board, decided: Option<usize>, turn: i16
             (Some(&w), n) if n > 1 => k_of(score.quotas[w], score.quotas[rank[n - 1]]),
             _ => 1,
         };
-        apply_rank(map, board, rank, k)
+        let pref = rank.first().and_then(|&w| order_zone(orders, board, turn, w));
+        apply_rank_pref(map, board, rank, k, pref)
     };
     out.ends_war = decided.or(out.decided).is_some() && turn == TURNS_PER_ROUND;
     out
@@ -512,23 +559,108 @@ pub struct TurnOption {
     pub decides_with: Option<i16>,
 }
 
-/// Every placement of the compared sides `sides` with what it would do (for
-/// the live state: "who can take what in this turn").
-pub fn turn_options(map: &MetaMap, board: &Board, sides: &[usize]) -> Vec<TurnOption> {
+/// Every placement of the compared sides `sides` with what it would do in
+/// turn `turn` with the round's `orders` (for the live state: "who can take
+/// what in this turn").
+pub fn turn_options(map: &MetaMap, board: &Board, sides: &[usize], turn: i16, orders: &[Order]) -> Vec<TurnOption> {
     let mut s = sides.to_vec();
     s.sort_unstable();
-    let orders: Vec<Vec<usize>> = match s.len() {
+    let ranks: Vec<Vec<usize>> = match s.len() {
         0 => Vec::new(),
         1 => vec![s.clone()],
         2 => vec![vec![s[0], s[1]], vec![s[1], s[0]]],
         _ => PLACEMENTS.iter().map(|p| p.iter().map(|&i| s[i]).collect()).collect(),
     };
-    orders
+    ranks
         .into_iter()
         .map(|rank| {
-            let takes = apply_rank(map, board, rank.clone(), K_MAX).takes;
-            let decides_with = (1..=K_MAX).find(|&k| apply_rank(map, board, rank.clone(), k).decided.is_some());
+            let pref = order_zone(orders, board, turn, rank[0]);
+            let takes = apply_rank_pref(map, board, rank.clone(), K_MAX, pref).takes;
+            let decides_with =
+                (1..=K_MAX).find(|&k| apply_rank_pref(map, board, rank.clone(), k, pref).decided.is_some());
             TurnOption { rank, takes, decides_with }
+        })
+        .collect()
+}
+
+// ---- Orders and stakes (W880, KRIEG_UND_KAMPAGNE.md 8.2/8.3) ----------------------
+
+/// The attack order of one side for an operation (a round).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Order {
+    pub side: usize,
+    /// The zone (region) to attack.
+    pub region: usize,
+    /// First turn the order counts (RB: [`RB_START_TURN`]).
+    pub from_turn: i16,
+}
+
+/// Target of `att` on `board` (the tool's `target`): a zone at its front with
+/// fields of an opponent (the opponent with the most fields first, equal: the
+/// order of the sides) or neutral fields, by the target rule of the front.
+pub fn order_target(map: &MetaMap, board: &Board, att: usize) -> Option<usize> {
+    let totals = board.totals();
+    let mut opp: Vec<usize> = (0..3).filter(|&s| s != att && totals[s] > 0).collect();
+    opp.sort_by(|&a, &b| totals[b].cmp(&totals[a]).then(a.cmp(&b)));
+    opp.into_iter().map(Some).chain(std::iter::once(None)).find_map(|src| {
+        let cand = board.candidates(map, att, src);
+        board.best(map, att, &cand)
+    })
+}
+
+/// The orders of a round from the board at its start (the tool's `orders`):
+/// every side with fields that has a target, in the order of the sides.
+pub fn orders(map: &MetaMap, board: &Board) -> Vec<Order> {
+    (0..3)
+        .filter(|&s| board.total(s) > 0)
+        .filter_map(|s| {
+            order_target(map, board, s).map(|region| Order { side: s, region, from_turn: if s == 2 { RB_START_TURN } else { 1 } })
+        })
+        .collect()
+}
+
+/// The orders that count in turn `turn` on `board` (the side still has
+/// fields, the turn is not before `from_turn`), in the order of the sides.
+pub fn active_orders<'a>(orders: &'a [Order], board: &Board, turn: i16) -> Vec<&'a Order> {
+    orders.iter().filter(|o| board.total(o.side) > 0 && turn >= o.from_turn).collect()
+}
+
+/// The order zone of `side` in turn `turn`, when its order counts.
+pub fn order_zone(orders: &[Order], board: &Board, turn: i16, side: usize) -> Option<usize> {
+    active_orders(orders, board, turn).into_iter().find(|o| o.side == side).map(|o| o.region)
+}
+
+/// What one sector of a turn is fought for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stake {
+    /// Sector of the turn, 0..3 (the round's sector index is 3 x (turn - 1) + slot).
+    pub slot: i16,
+    pub region: usize,
+    pub attacker: usize,
+    /// The side with the most fields in the zone besides the attacker (equal:
+    /// the zone's owner, then the order of the sides); None: only the
+    /// attacker or neutral fields.
+    pub defender: Option<usize>,
+}
+
+/// Stakes of the 3 sectors of turn `turn` (the tool's `stakes`): sector j ->
+/// active order (j + turn) mod n. Empty without an active order.
+pub fn stakes(orders: &[Order], board: &Board, turn: i16) -> Vec<Stake> {
+    let act = active_orders(orders, board, turn);
+    if act.is_empty() {
+        return Vec::new();
+    }
+    (0..SECTORS_PER_TURN)
+        .map(|j| {
+            let o = act[(j + turn) as usize % act.len()];
+            let f = &board.fields[o.region];
+            let owner = board.owners[o.region];
+            let defender = (0..3)
+                .filter(|&s| s != o.side && f.sides[s] > 0)
+                .max_by(|&a, &b| {
+                    f.sides[a].cmp(&f.sides[b]).then((owner == Some(a)).cmp(&(owner == Some(b)))).then(b.cmp(&a))
+                });
+            Stake { slot: j, region: o.region, attacker: o.side, defender }
         })
         .collect()
 }
@@ -556,6 +688,8 @@ pub struct Change {
 /// How a region is shown on the strategic board: an abstract zone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Zone {
+    /// Display slug of the zone (the website's id, e.g. `capital-command`).
+    pub zone: String,
     pub name: String,
     pub lore: String,
     /// Kind of the zone (the symbol: hq, sea, air, fuel, rail, ...).
@@ -584,8 +718,8 @@ impl MetaBoard {
             }
             let i = map.index(id).ok_or_else(|| format!("unknown region {id:?}"))?;
             let zone: Zone = serde_json::from_value(z.clone()).map_err(|e| format!("{id}: {e}"))?;
-            if zone.name.trim().is_empty() || zone.kind.trim().is_empty() {
-                return Err(format!("{id}: empty name or kind"));
+            if zone.name.trim().is_empty() || zone.kind.trim().is_empty() || !super::public::valid_slug(&zone.zone) {
+                return Err(format!("{id}: empty name or kind, or zone is not a slug"));
             }
             zones[i] = Some(zone);
         }
@@ -595,8 +729,8 @@ impl MetaBoard {
             .map(|(i, z)| z.ok_or_else(|| format!("no zone for region {:?}", map.regions[i].id)))
             .collect::<Result<_, _>>()?;
         for (i, z) in zones.iter().enumerate() {
-            if zones[..i].iter().any(|o| o.name == z.name) {
-                return Err(format!("zone name {:?} twice", z.name));
+            if zones[..i].iter().any(|o| o.name == z.name || o.zone == z.zone) {
+                return Err(format!("zone {:?} / {:?} twice", z.zone, z.name));
             }
         }
         Ok(Self { name, zones })

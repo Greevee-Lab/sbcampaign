@@ -95,3 +95,19 @@ CREATE TABLE IF NOT EXISTS meta.turn_take (
     PRIMARY KEY (turn_end, seq),
     CHECK (from_side IS DISTINCT FROM to_side)
 );
+
+-- W880 addendum 2 (KRIEG_UND_KAMPAGNE.md 8.5): island memory. The winner of
+-- every played sector of a decided turn (sector index of the round 0..23,
+-- strict leader from wartide as the turn's score; NULL: no strict leader).
+-- meta.turn.sectors marks the turns whose sectors are stored. Turns of the
+-- running season decided before W880 are filled in from public.wartide by
+-- the next turn change (meta_store::record_sectors); earlier seasons stay
+-- unknown (their wartide is gone). Orders and stakes (8.2/8.3) are not
+-- stored: they follow from the board at the start of a round.
+ALTER TABLE meta.turn ADD COLUMN IF NOT EXISTS sectors boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS meta.turn_sector (
+    turn_end   timestamptz NOT NULL REFERENCES meta.turn (turn_end) ON DELETE CASCADE,
+    sector     smallint    NOT NULL CHECK (sector BETWEEN 0 AND 23),
+    winner     text        CHECK (winner IN ('hsd', 'prf', 'rb')),
+    PRIMARY KEY (turn_end, sector)
+);

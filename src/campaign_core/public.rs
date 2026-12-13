@@ -384,6 +384,43 @@ pub struct Snapshot {
     pub season_pilots: Vec<SeasonPilot>,
     /// W875: the war sums of every war (hidden players left out).
     pub war_pilots: Vec<WarEntry>,
+    /// W880: number of the running operation over the whole campaign
+    /// instance (`operation::Operations`; also the landing counter). None
+    /// without the meta campaign.
+    pub operation: Option<i32>,
+    /// W880: island memory, the 24 sectors over all operations
+    /// (`meta_store::island`).
+    pub island: Vec<super::meta_store::SectorMemory>,
+}
+
+/// W880 (KRIEG_UND_KAMPAGNE.md 8.5/8.7): the island memory. `landings`:
+/// operations so far, the running one included ("the 9th landing on Hai
+/// Shi Dao"); per sector over all operations: fights, wins per side, the
+/// latest winner and its streak (`id` = `sectors[].index`, the name is
+/// there). Null without the meta campaign.
+fn island_json(snap: &Snapshot) -> Value {
+    let Some(landings) = snap.operation else { return Value::Null };
+    let sectors: Vec<Value> = snap
+        .island
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.sector,
+                "fought": m.fought,
+                "wins": {"hsd": m.wins[0], "prf": m.wins[1], "rb": m.wins[2]},
+                "last": m.last.map(|s| SIDES[s]),
+                "streak": m.streak,
+            })
+        })
+        .collect();
+    json!({"landings": landings, "sectors": sectors})
+}
+
+fn meta_err(e: super::meta_store::MetaError) -> sqlx::Error {
+    match e {
+        super::meta_store::MetaError::Db(e) => e,
+        super::meta_store::MetaError::Rule(m) => sqlx::Error::Protocol(m),
+    }
 }
 
 /// Players that never appear: banned accounts and players with a suspended identity.
@@ -705,8 +742,14 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
             name_held,
         })
         .collect();
+    // W880: operation number and island memory (meta campaign, read only).
+    let (ops, season) = super::meta_store::operations(&mut tx, period.round, period.turn).await.map_err(meta_err)?;
+    let operation = ops.number(season, period.round);
+    let island = super::meta_store::island(&mut tx).await.map_err(meta_err)?;
     tx.rollback().await?;
     Ok(Snapshot {
+        operation,
+        island,
         now,
         period,
         standings,
@@ -1686,8 +1729,9 @@ fn build_doc(
         "campaign": {"id": cfg.campaign, "name": cfg.name, "season": cfg.season},
         "period": {
             "round": period.round,
-            // W880: every round is an operation ("Operation Ashfall", ...).
-            "operation": super::operation::operation_name(period.round),
+            // W880: every round is an operation; the code word only ("Ashfall"),
+            // counted over all rounds of the campaign instance.
+            "operation": snap.operation.and_then(super::operation::code_word),
             "turn": period.turn,
             "turns_per_round": TURNS_PER_ROUND,
             "turn_minutes": turn_minutes,
@@ -1696,6 +1740,7 @@ fn build_doc(
         },
         "sides": sides,
         "sectors": sectors,
+        "island": island_json(snap),
         "leaderboards": boards,
         "pilots": pilots,
         // W875: profiles of pilots outside `pilots[]` (season, war leaderboards).
