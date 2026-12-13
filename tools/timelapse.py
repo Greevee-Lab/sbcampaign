@@ -82,6 +82,12 @@ US, RS = "\x1f", "\x1e"
 UNDERDOG_MAX = 1.2
 
 
+
+# W880: operation code words (src/campaign_core/operation.rs), for the export check (first pass only).
+CODE_WORDS = ["Ashfall", "Basalt", "Cobalt", "Drumfire", "Emberline", "Foxglove", "Graphite", "Halyard", "Ironbark",
+              "Jadeite", "Kittiwake", "Lodestone", "Meridian", "Nightjar", "Obsidian", "Pumice", "Quarry", "Rimfrost",
+              "Saltmarsh", "Tamarack", "Ullage", "Verdigris", "Wolfram", "Xenolith", "Yardarm", "Zephyr"]
+
 class SetupError(Exception):
     pass
 
@@ -742,7 +748,7 @@ class Run:
                        "bot_plans": 0, "bot_results": {}, "carry_chosen": 0, "award_claims": 0,
                        "award_claim_failed": 0, "cheater_battles": 0, "farmer_bot_battles": 0,
                        "api_errors": 0, "proto_errors": 0, "captures": 0, "captures_refused": 0}
-        self.war_state = None       # W880 replay of the war: (war, sim Board, decided side or None)
+        self.war_state = None       # W880 replay of the war: (war, sim Board, decided side or None, orders of the round)
         self.abs_turn = 0
         self.played_turns = 0
         self.change_stats = []
@@ -1557,6 +1563,7 @@ class Run:
         # Recount the sector wins from the war tide (strict leader; RB not before turn 3).
         tides = self.pg.q("SELECT map, hsd, prf, rb FROM wartide WHERE round = %s", rnd)
         mywon, mypts = [0, 0, 0], [0, 0, 0]
+        myleaders = []
         for m, h, pf, rb in tides:
             idx = int(m) - 1
             if not ((turn - 1) * 3 <= idx < turn * 3):
@@ -1567,18 +1574,29 @@ class Run:
             for i in range(3):
                 if p[i] is not None:
                     mypts[i] += p[i]
-            vals = [x for x in p if x is not None]
+            lead = None
             for i in range(3):
                 if p[i] is not None and all(p[i] > p[j] for j in range(3) if j != i and p[j] is not None):
                     mywon[i] += 1
+                    lead = SIDES[i]
+            myleaders.append((idx, lead))
         mypossible = [3, 3, 3 if turn >= 3 else 0]
+        # W880 island memory: the stored sectors of the turn are the recount's leaders.
+        stored = [(int(a), b or None) for a, b in self.pg.q(
+            "SELECT s.sector, s.winner FROM meta.turn_sector s WHERE s.turn_end = (SELECT max(turn_end) FROM meta.turn "
+            "WHERE round = %s AND turn = %s) ORDER BY s.sector", rnd, turn)]
+        self.check("war r%dt%d island memory (meta.turn_sector)" % (rnd, turn), stored == sorted(myleaders),
+                   "server %s, recount %s" % (stored, sorted(myleaders)))
         self.check("war r%dt%d sector wins" % (rnd, turn), mywon == won and mypts == points and mypossible == possible,
                    "server won %s possible %s points %s, recount %s %s %s" % (won, possible, points, mywon,
                                                                             mypossible, mypts))
         # W880: replay with meta_karte_hex_sim.step (fields, k, front, rule b).
         if self.war_state is None or self.war_state[0] != war:
-            self.war_state = (war, self.sim.Board(3), None)
-        _, board, decided = self.war_state
+            self.war_state = (war, self.sim.Board(3), None, None)
+        _, board, decided, ords = self.war_state
+        if not decided and (turn == 1 or ords is None):
+            # W880 §8.2: the orders of the round from the board at its start.
+            ords = self.sim.orders(board)
         server_rank = (r[11] or "").split(",") if r[11] else []
         ex = self.pg.q("SELECT fields_due, frozen, war_ended FROM meta.turn WHERE round = %s AND turn = %s "
                        "ORDER BY turn_end DESC LIMIT 1", rnd, turn)[0]
@@ -1595,7 +1613,7 @@ class Run:
             k, log_ = 0, []
             newly = None
         else:
-            rank, k, log_ = self.sim.step(board, turn, wonmap, points=ptsmap)
+            rank, k, log_ = self.sim.step(board, turn, wonmap, points=ptsmap, ords=ords)
             newly = self.sim.holder(board)
             decided = newly
         ended = decided is not None and turn == TURNS_PER_ROUND
@@ -1613,7 +1631,7 @@ class Run:
         mine = {reg: (board.own[reg], [board.hexes[reg][f] for f in SIDES + ["neu"]]) for reg in board.hexes}
         self.check("war r%dt%d board (fields and owners)" % (rnd, turn), db == mine, "differ: %s" % {
             k2: (db.get(k2), mine.get(k2)) for k2 in mine if db.get(k2) != mine.get(k2)})
-        self.war_state = (war, board, decided)
+        self.war_state = (war, board, decided, ords)
         if newly:
             self.events["wars_decided"] = self.events.get("wars_decided", 0) + 1
             log("war %d decided by %s in round %d turn %d" % (war, newly, rnd, turn))
@@ -1622,6 +1640,52 @@ class Run:
             log("war %d won by %s, ends with round %d" % (war, decided, rnd))
             self.war_state = None
         self.last_war = (war, {s2: board.total(s2) for s2 in SIDES + ["neu"]}, rank, takes)
+
+    def w880_export_problems(self, w, top):
+        """W880 addenda: operation (code word, orders), live stakes and the island memory against the replay
+        (meta_karte_hex_sim.orders / stakes) and meta.turn_sector."""
+        out = []
+        sim = self.sim
+        live = w.get("live")
+        op = w.get("operation")
+        if live and op:
+            word = op.get("name")
+            if not (isinstance(word, str) and 1 <= len(word) <= 24 and not word.startswith("Operation")):
+                out.append("operation name %r is not a code word" % word)
+            if live.get("operation") != word:
+                out.append("live.operation %r != operation.name %r" % (live.get("operation"), word))
+            if self.war_state and self.war_state[0] == w["war"]["number"]:
+                _, board, decided, ords = self.war_state
+            else:
+                board, decided, ords = sim.Board(3), None, None
+            if live["turn"] == 1 or ords is None:
+                ords = {} if decided else sim.orders(board)
+            want = sorted((f, z, t) for f, (z, t) in ords.items())
+            got = sorted((o["side"], self.region_code[o["zone"]], o["from_turn"]) for o in op.get("orders", [])
+                         if o["kind"] == "attack")
+            if not decided and want != got:
+                out.append("orders %s != replay %s" % (got, want))
+            st = [] if decided else sim.stakes(ords, board, live["turn"])
+            got_st = [s2["attacker"] for s2 in live.get("stakes", [])]
+            if got_st != st:
+                out.append("live.stakes %s != replay %s" % (got_st, st))
+            for s2 in live.get("stakes", []):
+                if self.region_code[s2["zone"]] != ords[s2["attacker"]][0]:
+                    out.append("stake zone %s is not the order of %s" % (s2["zone"], s2["attacker"]))
+        if os.path.exists(top):
+            j = json.load(open(top, encoding="utf-8"))
+            isl = j.get("island") or {}
+            rounds = {int(x[0]) for x in self.pg.q("SELECT DISTINCT round FROM meta.turn")}
+            rounds.add(int(j["period"]["round"]))
+            if isl.get("landings") != len(rounds):
+                out.append("island.landings %s != %d operations" % (isl.get("landings"), len(rounds)))
+            fought = sum(x["fought"] for x in isl.get("sectors", []))
+            n = int(self.pg.q("SELECT count(*) FROM meta.turn_sector")[0][0])
+            if fought != n or len(isl.get("sectors", [])) != 24:
+                out.append("island fought %d != %d stored sectors" % (fought, n))
+            if j["period"].get("operation") != CODE_WORDS[(len(rounds) - 1) % 26]:
+                out.append("period.operation %r" % j["period"].get("operation"))
+        return out
 
     def check_purchases(self, rnd, turn):
         rows = self.pg.q(
@@ -1767,6 +1831,10 @@ class Run:
             self.check("export r%dt%d" % (rnd, turn), False, out)
             return
         base = os.path.join(self.a.workdir, "public")
+        if self.a.snapshots:
+            # W880: the export as it stands after this turn (website preview).
+            import shutil
+            shutil.copytree(base, os.path.join(self.a.snapshots, "r%dt%d" % (rnd, turn)), dirs_exist_ok=True)
         problems = []
         files = 0
         biggest = 0
@@ -1819,6 +1887,7 @@ class Run:
                     "SELECT region, hsd, prf, rb, neutral FROM meta.region WHERE war = %s", cur)}
                 if w.get("fields") != dbf:
                     problems.append("war %s fields differ from meta.region" % cur)
+                problems.extend(self.w880_export_problems(w, top))
             else:
                 problems.append("war/%s/war.json missing" % cur)
         if turn == TURNS_PER_ROUND:
@@ -2010,6 +2079,7 @@ def main():
     ap.add_argument("--workdir", help="work directory (default: a new temporary directory, deleted at the end)")
     ap.add_argument("--keep", action="store_true", help="keep the work directory and the database")
     ap.add_argument("--report", help="write the report (JSON) to this file")
+    ap.add_argument("--snapshots", help="W880: copy the public export after every turn to <dir>/r<round>t<turn>")
     a = ap.parse_args()
     if not 20 <= a.pilots <= 40:
         ap.error("--pilots must be 20..40")
