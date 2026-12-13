@@ -309,6 +309,104 @@ async fn db_market_withdraw_and_board() {
     tx.rollback().await.unwrap();
 }
 
+/// A core identity of the pilot, inside the test's transaction.
+async fn identity_of(c: &mut PgConnection, p: Uuid, suspended: bool) {
+    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(p).execute(&mut *c).await.unwrap();
+    sqlx::query(
+        "INSERT INTO core.identity (provider_id, external_id, player_id, verified_by, suspended)
+         VALUES ('steelbound', $1, $2, 'admin', $3)",
+    )
+    .bind((100_000_000 + (p.as_u64_pair().1 % 800_000_000)).to_string())
+    .bind(p)
+    .bind(suspended)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+}
+
+/// Security review 13.12.2026, N1: the acceptance checks the offerer too. An
+/// offer of a banned pilot, of a pilot with a suspended identity or of a
+/// pilot who left the offer's side is closed as failed (reason `suspended` /
+/// `wrong_side`), nothing moves, the acceptor gets `no_offer`; the board does
+/// not show such offers. A side change closes the pilot's offers of the old
+/// side (`close_off_side`, called by SetUserFaction / DelUserInfo).
+#[tokio::test]
+async fn db_market_offerer_banned_suspended_or_moved() {
+    let Some(pool) = test_pool().await else { return };
+    values();
+    let _g = W821_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    setup(c).await;
+    let now = base();
+
+    let b = pilot(c, "hsd").await;
+    let mut b15 = Vec::new();
+    for _ in 0..4 {
+        b15.push(own(c, b, Faction::Hsd, 15).await);
+    }
+    identity_of(c, b, false).await;
+    // Four offerers, each with one offer of a Gen 2 strong (60) for a Gen 3 (85).
+    async fn offer(c: &mut PgConnection, now: DateTime<Utc>) -> (Uuid, i64, Uuid) {
+        let p = pilot(c, "hsd").await;
+        identity_of(c, p, false).await;
+        let s = own(c, p, Faction::Hsd, 11).await;
+        let h = create(c, p, (11, s), 15, now).await.unwrap().unwrap();
+        (p, s, h)
+    }
+    let (banned, ban11, hban) = offer(c, now).await;
+    let (sus, sus11, hsus) = offer(c, now).await;
+    let (moved, mov11, hmov) = offer(c, now).await;
+    let (honest, hon11, hhon) = offer(c, now).await;
+    sqlx::query("UPDATE accounts SET banned = true WHERE xuid = $1").bind(banned).execute(&mut *c).await.unwrap();
+    sqlx::query("UPDATE core.identity SET suspended = true WHERE player_id = $1").bind(sus).execute(&mut *c).await.unwrap();
+    // Moved by a way that does not close the offers (an admin's SQL): the check holds anyway.
+    sqlx::query("UPDATE accounts SET faction = 'prf' WHERE xuid = $1").bind(moved).execute(&mut *c).await.unwrap();
+
+    // The board of b shows only the honest offer.
+    let shown: Vec<Uuid> = board(c, b, now).await.unwrap().offers.iter().map(|o| o.handle).collect();
+    assert_eq!(shown, vec![hhon], "no offer of a banned, suspended or moved pilot");
+
+    // The handles are known (the offerer's answer of `create`): an acceptance fails.
+    for (h, from, vt, why, serial) in [
+        (hban, banned, ban11, "suspended", b15[0]),
+        (hsus, sus, sus11, "suspended", b15[1]),
+        (hmov, moved, mov11, "wrong_side", b15[2]),
+    ] {
+        assert_eq!(accept(c, b, h, serial, now).await.unwrap(), Err(R::NoOffer), "{why}");
+        assert_eq!(offer_state(c, h).await, ("failed".into(), Some(why.into())));
+        assert_eq!((owner(c, 11, vt).await, owner(c, 15, serial).await), (Some(from), Some(b)), "nothing moved ({why})");
+        assert_eq!(accept(c, b, h, serial, now).await.unwrap(), Err(R::NoOffer), "closed for good");
+    }
+    // The honest offer still works.
+    assert_eq!(accept(c, b, hhon, b15[3], now).await.unwrap(), Ok(()));
+    assert_eq!((owner(c, 11, hon11).await, owner(c, 15, b15[3]).await), (Some(b), Some(honest)));
+
+    // A side change closes the offers of the old side, and only those.
+    let sw = pilot(c, "hsd").await;
+    let mut hs = Vec::new();
+    for _ in 0..2 {
+        let s = own(c, sw, Faction::Hsd, 11).await;
+        hs.push(create(c, sw, (11, s), 15, now).await.unwrap().unwrap());
+    }
+    assert_eq!(trade_market::close_off_side(c, sw, now).await.unwrap(), 0, "still on hsd: nothing closed");
+    assert_eq!(offer_state(c, hs[0]).await.0, "open");
+    sqlx::query("UPDATE accounts SET faction = 'prf' WHERE xuid = $1").bind(sw).execute(&mut *c).await.unwrap();
+    let p11 = own(c, sw, Faction::Prf, 11).await;
+    let hp = create(c, sw, (11, p11), 15, now).await.unwrap().unwrap();
+    assert_eq!(trade_market::close_off_side(c, sw, now).await.unwrap(), 2);
+    for h in &hs {
+        assert_eq!(offer_state(c, *h).await, ("failed".into(), Some("wrong_side".into())));
+    }
+    assert_eq!(offer_state(c, hp).await.0, "open", "the offer of the new side stays");
+    // Without a side (DelUserInfo): all of them.
+    sqlx::query("UPDATE accounts SET faction = 'none' WHERE xuid = $1").bind(sw).execute(&mut *c).await.unwrap();
+    assert_eq!(trade_market::close_off_side(c, sw, now).await.unwrap(), 1);
+    assert_eq!(offer_state(c, hp).await, ("failed".into(), Some("wrong_side".into())));
+    tx.rollback().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Races (committed rows, separate connections)
 

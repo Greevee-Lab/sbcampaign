@@ -717,6 +717,11 @@ pub async fn del_user_info(client: &mut Client) -> CommandResult {
         .execute(&mut *transaction)
         .await?;
 
+    // Fork: no side any more, so no open trade offer of his holds (security review 13.12.2026, N1)
+    if get_config().steelbound_rules.enabled {
+        crate::campaign_core::trade_market::close_off_side(&mut transaction, client.xuid, chrono::Utc::now()).await?;
+    }
+
     transaction.commit().await?;
 
     client.faction = Faction::None;
@@ -727,11 +732,20 @@ pub async fn del_user_info(client: &mut Client) -> CommandResult {
 pub async fn set_user_faction(client: &mut Client, faction: Faction) -> CommandResult {
     let pg = get_pool();
 
+    let mut transaction = pg.begin().await?;
+
     sqlx::query("UPDATE accounts SET faction = $2 WHERE xuid = $1")
         .bind(client.xuid)
         .bind(faction)
-        .execute(pg)
+        .execute(&mut *transaction)
         .await?;
+
+    // Fork: an open trade offer holds only on the offerer's current side (security review 13.12.2026, N1)
+    if get_config().steelbound_rules.enabled {
+        crate::campaign_core::trade_market::close_off_side(&mut transaction, client.xuid, chrono::Utc::now()).await?;
+    }
+
+    transaction.commit().await?;
 
     client.faction = faction;
 

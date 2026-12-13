@@ -13,7 +13,11 @@
 //! - **Hangar:** both hangars of the side within 600 after the swap.
 //! - **Side:** offer and acceptance only on the pilot's current side
 //!   (`accounts.faction`), only with VTs in the garage of that side, not
-//!   sortied.
+//!   sortied. Security review 13.12.2026 (N1): the acceptance also checks the
+//!   **offerer** under his lock (not banned, no suspended identity, still on
+//!   the offer's side); a side change closes his offers of the old side
+//!   ([`close_off_side`]), and the board leaves out offers of banned,
+//!   suspended or moved pilots.
 //! - **Turn:** only while the turn of the offer's round runs (`settings`, now
 //!   before the end of the latest turn). An offer is open 7 days at most and
 //!   only in its round.
@@ -110,6 +114,51 @@ async fn side_of(c: &mut PgConnection, player: Uuid) -> Result<Option<String>, s
         .fetch_optional(c)
         .await?;
     Ok(s.filter(|s| s != "none"))
+}
+
+/// May the pilot's open offers still be taken (security review 13.12.2026,
+/// N1)? Not with a campaign ban (`accounts.banned`) or a suspended identity
+/// (the rule of the public export, `public::HIDDEN`), and only on the side
+/// he is on now. Read under his pilot lock. Returns why not (the reason the
+/// offer is closed with: `suspended` or `wrong_side`), `None` when it may.
+async fn offerer_blocked(c: &mut PgConnection, player: Uuid, side: &str) -> Result<Option<&'static str>, sqlx::Error> {
+    let (banned, suspended): (bool, bool) = sqlx::query_as(
+        "SELECT COALESCE((SELECT banned FROM public.accounts WHERE xuid = $1), false),
+                EXISTS (SELECT 1 FROM core.identity WHERE player_id = $1 AND suspended)",
+    )
+    .bind(player)
+    .fetch_one(&mut *c)
+    .await?;
+    if banned || suspended {
+        return Ok(Some("suspended"));
+    }
+    if side_of(c, player).await?.as_deref() != Some(side) {
+        return Ok(Some(MarketRefusal::Side.as_str()));
+    }
+    Ok(None)
+}
+
+/// Close the pilot's open offers that are not on his current side
+/// (`accounts.faction`; without a side all of them) as `failed` /
+/// `wrong_side`: an offer holds only on the offerer's current side. Called
+/// where the side changes (the game's SetUserFaction and DelUserInfo,
+/// `command.rs`), after the change in the same transaction. An acceptance
+/// holds the offer row (`FOR UPDATE`) while it checks the offerer: either it
+/// finishes first (the swap happened before the side change) or it waits
+/// for this transaction and finds the offer closed. Returns the number of
+/// offers closed.
+pub async fn close_off_side(c: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE trade_market m SET state = 'failed', reason = $2, closed_at = $3
+         WHERE m.from_player = $1 AND m.state = 'open'
+           AND m.side IS DISTINCT FROM (SELECT a.faction FROM accounts a WHERE a.xuid = $1)",
+    )
+    .bind(player)
+    .bind(MarketRefusal::Side.as_str())
+    .bind(now)
+    .execute(c)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 /// A garage row, locked.
@@ -291,8 +340,9 @@ async fn fail(c: &mut PgConnection, id: i64, state: &str, reason: Option<&str>, 
 ///
 /// A refusal on the acceptor's side (wrong side, VT not owned, wrong type,
 /// own hangar) changes nothing. When the offer cannot work any more (the
-/// offered VT is gone, values, the offerer's hangar) it is closed as failed
-/// and the acceptor gets `no_offer`; an expired one is closed as expired.
+/// offerer banned, suspended or no longer on the offer's side, the offered VT
+/// is gone, values, the offerer's hangar) it is closed as failed and the
+/// acceptor gets `no_offer`; an expired one is closed as expired.
 pub async fn accept(c: &mut PgConnection, player: Uuid, handle: Uuid, serial: i64, now: DateTime<Utc>) -> Refused<()> {
     let turn = running_turn(c, now).await?;
     accept_in(c, turn, player, handle, serial, now).await
@@ -334,6 +384,15 @@ pub async fn accept_in(
         fail(&mut tx, o.offer_id, "expired", None, now).await?;
         tx.commit().await?;
         return Ok(Err(MarketRefusal::Expired));
+    }
+    // N1 (security review 13.12.2026): the offerer, under his pilot lock: not
+    // banned or suspended, still on the offer's side. Otherwise the offer is
+    // dead: closed as failed, the acceptor gets `no_offer` ("this offer is no
+    // longer available"; why is the offerer's business, not the acceptor's).
+    if let Some(why) = offerer_blocked(&mut tx, o.from_player, &o.side).await? {
+        fail(&mut tx, o.offer_id, "failed", Some(why), now).await?;
+        tx.commit().await?;
+        return Ok(Err(MarketRefusal::NoOffer));
     }
     // The acceptor's side and VT.
     if side_of(&mut tx, player).await?.as_deref() != Some(o.side.as_str()) {
@@ -495,15 +554,17 @@ pub async fn board(c: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Re
 
     if out.open {
         // Others' open offers of the side in this round whose VT is still
-        // there; banned pilots are left out.
+        // there; banned or suspended pilots and pilots who left the side
+        // are left out (N1).
         out.offers = sqlx::query_as(
             "SELECT m.handle, m.side::text AS side, m.from_player, m.give_type, m.want_type, m.created_at, m.expires_at,
                     m.state, m.reason
              FROM trade_market m
              JOIN garage g ON g.\"type\" = m.give_type AND g.\"serial\" = m.give_serial
                           AND g.xuid = m.from_player AND g.faction = m.side
-             JOIN accounts a ON a.xuid = m.from_player AND NOT a.banned
-             WHERE m.state = 'open' AND m.side = $1::faction AND m.round = $2 AND m.expires_at > $3
+             JOIN accounts a ON a.xuid = m.from_player AND NOT a.banned AND a.faction = m.side
+             WHERE m.state = 'open'
+               AND NOT EXISTS (SELECT 1 FROM core.identity i WHERE i.player_id = m.from_player AND i.suspended) AND m.side = $1::faction AND m.round = $2 AND m.expires_at > $3
                AND m.from_player <> $4
              ORDER BY m.created_at, m.offer_id LIMIT $5",
         )
