@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Public export schema 2 (W822, K21): the war map (open war, KONZEPT
-//! section 11.5) as static JSON.
+//! Public export schema 2 (W822, K21; fields, rule b and operation names
+//! W880): the war on the strategic board as static JSON.
 //!
 //! `--public-export` (`public::run`) calls [`run`] after the schema 1 file:
 //!
@@ -17,9 +17,11 @@
 //! left out.
 
 use super::meta_map::{
-    Change, MetaMap, Owner, SIDES, apply_rank, play_turn, possible_in_turn, rank_by, regions_per_side, turn_options,
+    Board, Change, FIELDS_PER_REGION, Fields, MetaBoard, MetaMap, Owner, SIDES, Take, play_turn, possible_in_turn,
+    rank_by, turn_options,
 };
-use super::meta_store::{DecidedTurn, LiveTurn, WarRow, alive_of};
+use super::meta_store::{DecidedTurn, LiveTurn, WarRow, boards_after};
+use super::operation::operation_name;
 use super::public::{self, Placeholders, PublicConfig, TURNS_PER_ROUND};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
@@ -57,6 +59,44 @@ fn change_json(map: &MetaMap, c: &Option<Change>) -> Value {
     }
 }
 
+/// Fields of every region: `{region: {"hsd", "prf", "rb", "neutral"}}`.
+fn fields_json(map: &MetaMap, board: &Board) -> Value {
+    Value::Object(
+        map.regions
+            .iter()
+            .zip(&board.fields)
+            .map(|(r, f): (_, &Fields)| {
+                (r.id.clone(), json!({"hsd": f.sides[0], "prf": f.sides[1], "rb": f.sides[2], "neutral": f.neutral}))
+            })
+            .collect(),
+    )
+}
+
+/// The fields of a turn in order, from the board before it: zone, from, to,
+/// whether it was a field of the source's HQ, and the change of the zone's
+/// owner it caused.
+fn takes_json(map: &MetaMap, before: &Board, takes: &[Take]) -> Value {
+    let mut b = before.clone();
+    takes
+        .iter()
+        .map(|t| {
+            let hq = t.from.is_some() && map.regions[t.region].hq == t.from;
+            let flip = b.apply(t);
+            json!({
+                "zone": map.regions[t.region].id,
+                "from": owner(t.from),
+                "to": side(t.to),
+                "hq": hq,
+                "owner_change": flip.map(|(a, z)| json!({"from": owner(a), "to": owner(z)})),
+            })
+        })
+        .collect()
+}
+
+fn operation(round: i16) -> Value {
+    operation_name(round).map_or(Value::Null, Value::from)
+}
+
 fn placement_json(rank: &[usize]) -> Value {
     rank.iter().map(|&s| side(s)).collect()
 }
@@ -64,6 +104,24 @@ fn placement_json(rank: &[usize]) -> Value {
 /// Per side in the order of the sides: `[hsd, prf, rb]`.
 fn trio<T: Into<Value> + Copy>(v: [T; 3]) -> Value {
     Value::Array(v.iter().map(|&x| x.into()).collect())
+}
+
+/// The strategic board: the zones in map order (region id, name, lore, kind,
+/// HQ, start owner, neighbours) and the fields per zone.
+pub fn board_json(map: &MetaMap, board: &MetaBoard) -> Value {
+    json!({
+        "name": board.name,
+        "fields_per_zone": FIELDS_PER_REGION,
+        "zones": map.regions.iter().zip(&board.zones).map(|(r, z)| json!({
+            "id": r.id,
+            "name": z.name,
+            "lore": z.lore,
+            "kind": z.kind,
+            "hq": r.hq.map(side),
+            "start": owner(r.start),
+            "neighbours": r.neighbours.iter().map(|&n| map.regions[n].id.clone()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The map: regions in the fixed order with name, HQ, start owner, neighbours, lore.
@@ -85,26 +143,40 @@ pub fn map_json(map: &MetaMap) -> Value {
 
 /// Ownership after each decided turn of one war, starting from the map's start.
 pub fn owners_after_turns(map: &MetaMap, turns: &[DecidedTurn]) -> Vec<Vec<Owner>> {
-    let mut o = map.start_owners();
-    turns
-        .iter()
-        .map(|t| {
-            if let Some(c) = t.change {
-                o[c.region] = Some(c.to);
-            }
-            o.clone()
-        })
-        .collect()
+    boards_after(map, turns).into_iter().map(|b| b.owners).collect()
 }
 
-/// What happened in a turn, in one word.
-fn event(t: &DecidedTurn) -> &'static str {
-    match t.change {
-        None => "no_change",
-        Some(_) if t.war_won => "war_won",
-        Some(c) if c.hq => "hq_fallen",
-        Some(c) if c.from.is_none() => "neutral_taken",
-        Some(_) => "region_taken",
+/// What happened in a turn, in one word, from the board before and after it.
+/// Region model: `war_won`, `hq_fallen`, `neutral_taken`, `region_taken`,
+/// `no_change`. Field model: `war_decided`, `hq_fallen` (a side lost its
+/// last field), `neutral_taken` / `region_taken` (a zone changed owner),
+/// `fields_taken`, `frozen` (decided before: nothing moves), `no_change`.
+fn event(t: &DecidedTurn, before: &Board, after: &Board) -> &'static str {
+    if let Some(c) = t.change {
+        return match c {
+            _ if t.war_won => "war_won",
+            c if c.hq => "hq_fallen",
+            c if c.from.is_none() => "neutral_taken",
+            _ => "region_taken",
+        };
+    }
+    if t.frozen {
+        return "frozen";
+    }
+    if t.takes.is_empty() {
+        return "no_change";
+    }
+    if t.war_won {
+        return "war_decided";
+    }
+    if (0..3).any(|s| before.total(s) > 0 && after.total(s) == 0) {
+        return "hq_fallen";
+    }
+    let flips: Vec<usize> = (0..before.owners.len()).filter(|&r| before.owners[r] != after.owners[r]).collect();
+    match flips.first() {
+        None => "fields_taken",
+        Some(_) if flips.iter().any(|&r| before.owners[r].is_some()) => "region_taken",
+        Some(_) => "neutral_taken",
     }
 }
 
@@ -136,6 +208,9 @@ pub struct Header<'a> {
     pub name: &'a str,
     pub side_names: &'a [String; 3],
     pub now: DateTime<Utc>,
+    /// Length of a turn (`[public] turn_length`), for the end of a decided
+    /// war's round; None: not shown.
+    pub turn_secs: Option<i64>,
 }
 
 fn head(h: &Header, kind: &str) -> Map<String, Value> {
@@ -226,16 +301,24 @@ pub fn round_file_name(season: i16, round: i16) -> String {
 }
 
 /// One turn of the chronicle (compact: per side as `[hsd, prf, rb]`).
-fn chronicle_entry(map: &MetaMap, t: &DecidedTurn) -> Value {
+fn chronicle_entry(map: &MetaMap, t: &DecidedTurn, before: &Board, after: &Board) -> Value {
     json!({
         "week": t.week,
+        "season": t.season,
         "round": t.round,
+        "operation": operation(t.round),
         "turn": t.turn,
         "placement": placement_json(&t.rank),
         "won": trio(t.score.quotas.map(|q| q.won)),
         "possible": trio(t.score.quotas.map(|q| q.possible)),
-        "event": event(t),
+        "event": event(t, before, after),
         "change": change_json(map, &t.change),
+        "k": t.k,
+        "takes": takes_json(map, before, &t.takes),
+        "fields": trio(after.totals()),
+        "decided": t.war_won && t.change.is_none(),
+        "frozen": t.frozen,
+        "war_ended": t.war_ended,
     })
 }
 
@@ -251,29 +334,45 @@ fn round_sections(turns: &[DecidedTurn]) -> Vec<(i16, i16, i32, i32)> {
     out
 }
 
-/// The live state: the running turn as it stands, and every placement it can still end with.
-fn live_json(map: &MetaMap, owners: &[Owner], alive: [bool; 3], l: &LiveTurn) -> Value {
-    let out = play_turn(map, owners, alive, &l.score);
+/// The live state: the running turn as it stands, and every placement it can
+/// still end with. While the war is decided the board is frozen: no fields,
+/// no options.
+fn live_json(map: &MetaMap, board: &Board, decided: Option<usize>, l: &LiveTurn) -> Value {
+    let out = play_turn(map, board, decided, l.turn, &l.score);
+    let alive = board.alive();
     let compared: Vec<usize> = (0..3).filter(|&s| alive[s] && possible_in_turn(s, l.turn) > 0).collect();
-    let options: Vec<Value> = turn_options(map, owners, &compared)
-        .into_iter()
-        .map(|(p, c)| {
-            let o = apply_rank(map, owners, p.clone());
-            json!({"placement": placement_json(&p), "change": change_json(map, &c), "war_won": o.war_won.map(side)})
-        })
-        .collect();
+    let options: Vec<Value> = if decided.is_some() {
+        Vec::new()
+    } else {
+        turn_options(map, board, &compared)
+            .into_iter()
+            .map(|o| {
+                json!({
+                    "placement": placement_json(&o.rank),
+                    "takes": takes_json(map, board, &o.takes),
+                    "decides_with": o.decides_with,
+                })
+            })
+            .collect()
+    };
     json!({
         "week": l.week,
         "round": l.round,
+        "operation": operation(l.round),
         "turn": l.turn,
         "ends_at": ts(l.ends_at),
         "placement": placement_json(&out.rank),
         "won": trio(l.score.quotas.map(|q| q.won)),
         "possible": trio(l.score.quotas.map(|q| q.possible)),
         "points": trio(l.score.points),
-        "change": change_json(map, &out.change),
-        "war_won": out.war_won.map(side),
-        "owners": owners_json(map, &out.owners_after),
+        "k": out.k,
+        "takes": takes_json(map, board, &out.takes),
+        "frozen": out.frozen,
+        "decides": out.decided.map(side),
+        "war_won": out.decided.map(side),
+        "ends_war": out.ends_war,
+        "owners": owners_json(map, &out.board_after.owners),
+        "fields": fields_json(map, &out.board_after),
         "options": options,
     })
 }
@@ -293,56 +392,115 @@ pub fn build_war(
 ) -> Value {
     // Placeholder numbers for every pilot first (the order of calls does not matter).
     names.assign(&stats.pilots.iter().map(|p| p.player).collect::<Vec<_>>());
-    let after = owners_after_turns(map, turns);
-    let owners = after.last().cloned().unwrap_or_else(|| map.start_owners());
+    let boards = boards_after(map, turns);
+    let start = Board::start(map);
+    let board = boards.last().cloned().unwrap_or_else(|| start.clone());
+    let before = |i: usize| if i == 0 { &start } else { &boards[i - 1] };
     let ended = war.winner.is_some();
     let live = live.filter(|l| !ended && l.war == war.war);
-    let alive = alive_of(turns);
-    let regions = regions_per_side(&owners);
-    let out_week = |s: usize| turns.iter().find(|t| t.change.is_some_and(|c| c.hq && c.from == Some(s))).map(|t| t.week);
+    let alive = board.alive();
+    let regions = board.regions_per_side();
+    let fields = board.totals();
+    let out_week = |s: usize| {
+        turns.iter().enumerate().find(|(i, t)| {
+            t.change.is_some_and(|c| c.hq && c.from == Some(s)) || (before(*i).total(s) > 0 && boards[*i].total(s) == 0)
+        })
+    };
+    // A turn won: place 1 got a region (region model) or at least one field.
+    let turn_wins = |s: usize| {
+        turns.iter().filter(|t| t.change.is_some_and(|c| c.to == s) || t.takes.first().is_some_and(|k| k.to == s)).count()
+    };
     let sides: Vec<Value> = (0..3)
         .map(|s| {
             json!({
                 "id": side(s),
                 "name": h.side_names[s],
                 "regions": regions[s],
-                "hq": owners[map.hq_of(s)] == Some(s),
+                "fields": fields[s],
+                "hq": board.owners[map.hq_of(s)] == Some(s),
                 "in_war": alive[s],
-                "out_week": out_week(s),
-                "turn_wins": turns.iter().filter(|t| t.change.is_some_and(|c| c.to == s)).count(),
+                "out_week": out_week(s).map(|(_, t)| t.week),
+                "turn_wins": turn_wins(s),
             })
         })
         .collect();
-    // Order of the sides on the map now: regions, then turns won, then the order of the sides.
-    let keys = [0, 1, 2].map(|s| (regions[s], turns.iter().filter(|t| t.change.is_some_and(|c| c.to == s)).count()));
+    // Order of the sides on the board now: fields, then regions, then turns won, then the order of the sides.
+    let keys = [0, 1, 2].map(|s| (fields[s], regions[s], turn_wins(s)));
     let order = rank_by(&[0, 1, 2], &keys, |a, b| a.cmp(b));
     let sections: Vec<Value> = round_sections(turns)
         .into_iter()
-        .map(|(s, r, a, b)| json!({"season": s, "round": r, "first_week": a, "last_week": b,
+        .map(|(s, r, a, b)| json!({"season": s, "round": r, "operation": operation(r), "first_week": a, "last_week": b,
             "archive": format!("rounds/{}", round_file_name(s, r))}))
         .collect();
     let first = turns.first();
+    let last = turns.last();
+    // Rule b: decided, ends with the round of the decision.
+    let decided = war.decided.map(|d| {
+        let (cur_round, cur_turn, cur_end) = match live {
+            Some(l) => (l.round, l.turn, Some(l.ends_at)),
+            None => last.map_or((d.round, d.turn, None), |t| (t.round, t.turn, None)),
+        };
+        let left = if cur_round == d.round { (TURNS_PER_ROUND - cur_turn).max(0) } else { 0 };
+        let ends_at = match (cur_end, h.turn_secs) {
+            (Some(e), Some(secs)) if !ended => Some(ts(e + chrono::Duration::seconds(secs * i64::from(left)))),
+            _ => None,
+        };
+        json!({
+            "side": side(d.side),
+            "week": d.week,
+            "season": d.season,
+            "round": d.round,
+            "turn": d.turn,
+            "operation": operation(d.round),
+            "ends_with": {"season": d.season, "round": d.round, "operation": operation(d.round), "turn": TURNS_PER_ROUND},
+            "turns_left": if ended { 0 } else { left },
+            "ends_at": ends_at,
+        })
+    });
+    let last_week = last.map(|t| {
+        let i = turns.len() - 1;
+        json!({
+            "week": t.week,
+            "season": t.season,
+            "round": t.round,
+            "operation": operation(t.round),
+            "turn": t.turn,
+            "event": event(t, before(i), &boards[i]),
+            "k": t.k,
+            "takes": takes_json(map, before(i), &t.takes),
+            "change": change_json(map, &t.change),
+        })
+    });
     let mut m = head(h, "war");
     m.insert(
         "war".into(),
         json!({
             "number": war.war,
             "status": if ended { "ended" } else { "running" },
+            "model": war.model.as_str(),
             "started_at": ts(war.started_at),
             "ended_at": war.ended_at.map(ts),
             "winner": war.winner.map(side),
+            "decided": decided,
             "weeks": turns.len(),
-            "first": first.map(|t| json!({"season": t.season, "round": t.round, "turn": t.turn})),
-            "current": live.map(|l| json!({"week": l.week, "round": l.round, "turn": l.turn})),
+            "week": live.map_or(turns.len() as i32, |l| l.week),
+            "first": first.map(|t| json!({"season": t.season, "round": t.round, "turn": t.turn, "operation": operation(t.round)})),
+            "current": live.map(|l| json!({"week": l.week, "round": l.round, "turn": l.turn, "operation": operation(l.round)})),
         }),
     );
     m.insert("sides".into(), Value::Array(sides));
     m.insert("order".into(), placement_json(&order));
     m.insert("map".into(), map_json(map));
-    m.insert("owners".into(), owners_json(map, &owners));
-    m.insert("live".into(), live.map_or(Value::Null, |l| live_json(map, &owners, alive, l)));
+    m.insert("board".into(), board_json(map, MetaBoard::get()));
+    m.insert("owners".into(), owners_json(map, &board.owners));
+    m.insert("fields".into(), fields_json(map, &board));
+    m.insert("last_week".into(), last_week.unwrap_or(Value::Null));
+    m.insert("live".into(), live.map_or(Value::Null, |l| live_json(map, &board, war.decided.map(|d| d.side), l)));
     m.insert("rounds".into(), Value::Array(sections));
-    m.insert("chronicle".into(), turns.iter().map(|t| chronicle_entry(map, t)).collect());
+    m.insert(
+        "chronicle".into(),
+        turns.iter().enumerate().map(|(i, t)| chronicle_entry(map, t, before(i), &boards[i])).collect(),
+    );
     m.insert("leaderboards".into(), leaderboards(stats, &*names, leaderboard_size));
     m.insert("vt_mix".into(), vt_mix(&stats.vts));
     m.insert("totals".into(), json!({"battles": stats.battles, "pilots": stats.pilots.len()}));
@@ -371,7 +529,7 @@ pub fn build_round(
     map: &MetaMap,
     season: i16,
     round: i16,
-    turns: &[(DecidedTurn, Vec<Owner>, Vec<Owner>)],
+    turns: &[(DecidedTurn, Board, Board)],
     doc: &Value,
     vts: &[(String, String, i64)],
 ) -> Value {
@@ -397,10 +555,17 @@ pub fn build_round(
                     "won": trio(d.score.quotas.map(|q| q.won)),
                     "possible": trio(d.score.quotas.map(|q| q.possible)),
                     "points": trio(d.score.points),
-                    "event": event(d),
+                    "event": event(d, before, after),
                     "change": change_json(map, &d.change),
-                    "owners_before": owners_json(map, before),
-                    "owners_after": owners_json(map, after),
+                    "k": d.k,
+                    "takes": takes_json(map, before, &d.takes),
+                    "decided": d.war_won && d.change.is_none(),
+                    "frozen": d.frozen,
+                    "war_ended": d.war_ended,
+                    "owners_before": owners_json(map, &before.owners),
+                    "owners_after": owners_json(map, &after.owners),
+                    "fields_before": fields_json(map, before),
+                    "fields_after": fields_json(map, after),
                 })),
             })
         })
@@ -420,6 +585,7 @@ pub fn build_round(
     let mut m = head(h, "round");
     m.insert("season".into(), season.into());
     m.insert("round".into(), round.into());
+    m.insert("operation".into(), operation(round));
     m.insert("wars".into(), {
         let mut w: Vec<i32> = turns.iter().map(|(d, _, _)| d.war).collect();
         w.dedup();
@@ -452,6 +618,9 @@ pub fn build_index(h: &Header, wars: &[(WarRow, Vec<DecidedTurn>)]) -> Value {
                 "ended_at": w.ended_at.map(ts),
                 "weeks": turns.len(),
                 "winner": w.winner.map(side),
+                "model": w.model.as_str(),
+                "decided": w.decided.map(|d| json!({"side": side(d.side), "week": d.week, "season": d.season,
+                    "round": d.round, "turn": d.turn, "operation": operation(d.round)})),
                 "path": format!("{}/war.json", w.war),
             })
         })
@@ -540,22 +709,31 @@ pub async fn export(
     if wars.is_empty() {
         return Ok(stats);
     }
-    let h = Header { campaign: &cfg.campaign, name: &cfg.name, side_names: &cfg.side_names, now };
+    let h = Header {
+        campaign: &cfg.campaign,
+        name: &cfg.name,
+        side_names: &cfg.side_names,
+        now,
+        turn_secs: Some(cfg.turn_length.as_secs() as i64),
+    };
     let dir = war_dir(cfg);
     let live = meta_store::live_turn(pool, period, cfg.map_base).await?;
     let vt_names = meta_store::vt_names(pool).await?;
     let all = meta_store::all_turns(pool).await?;
 
-    // Ownership before and after every decided turn (per war, from its start).
-    let mut before_after: Vec<(Vec<Owner>, Vec<Owner>)> = Vec::with_capacity(all.len());
-    let mut owners_by_war: std::collections::HashMap<i32, Vec<Owner>> = Default::default();
+    // The board before and after every decided turn (per war, from its start).
+    let mut before_after: Vec<(Board, Board)> = Vec::with_capacity(all.len());
+    let mut board_by_war: std::collections::HashMap<i32, Board> = Default::default();
     for t in &all {
-        let o = owners_by_war.entry(t.war).or_insert_with(|| map.start_owners());
-        let before = o.clone();
-        if let Some(c) = t.change {
-            o[c.region] = Some(c.to);
+        let b = board_by_war.entry(t.war).or_insert_with(|| Board::start(map));
+        let before = b.clone();
+        if let Some(c) = &t.change {
+            b.apply_change(c);
         }
-        before_after.push((before, o.clone()));
+        for tk in &t.takes {
+            b.apply(tk);
+        }
+        before_after.push((before, b.clone()));
     }
     // Archives of finished rounds that have none yet; an existing one is never touched.
     let current_season = all.last().map(|t| t.season);
@@ -564,7 +742,7 @@ pub async fn export(
         if path.try_exists()? {
             continue;
         }
-        let turns: Vec<(DecidedTurn, Vec<Owner>, Vec<Owner>)> = all
+        let turns: Vec<(DecidedTurn, Board, Board)> = all
             .iter()
             .zip(&before_after)
             .filter(|(t, _)| (t.season, t.round) == (season, round))

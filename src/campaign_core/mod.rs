@@ -23,6 +23,7 @@ pub mod identity;
 pub mod meta_export;
 pub mod meta_map;
 pub mod meta_store;
+pub mod operation;
 pub mod profile;
 pub mod public;
 pub mod rating;
@@ -89,6 +90,7 @@ mod w862_fix_tests;
 mod w852_tests;
 #[cfg(test)]
 mod w865_tests;
+#[cfg(test)]
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;

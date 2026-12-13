@@ -1,0 +1,28 @@
+{
+  "name": "Strategic board",
+  "_note": "Zones of the strategic board (W880, KRIEG_UND_KAMPAGNE.md 3.2 variant A): display name, one lore line and the kind (symbol) per region id of meta_hai_shi_dao.json. The board is abstract, no place on the island. Placeholder names from 3.2; replace this file with better ones (W881) without touching the code.",
+  "zones": {
+    "xin-feng-tian":     {"name": "HSD High Command", "kind": "hq",
+                          "lore": "Headquarters of the Hai Shi Dao government forces. It cannot be taken while the HSD hold any other position."},
+    "jian-da":           {"name": "Coastal Shipping", "kind": "sea",
+                          "lore": "Harbours and coastal convoys that bring fuel and spare parts to the western front."},
+    "wei-gu-pass":       {"name": "Rail Network", "kind": "rail",
+                          "lore": "Rail lines that move armour and ammunition between the lowlands and the mountains."},
+    "com-dang":          {"name": "Strategic Reserve", "kind": "reserve",
+                          "lore": "Depots of vehicles and munitions held back for the decisive weeks."},
+    "zhong-huan-plains": {"name": "Contested Airspace", "kind": "air",
+                          "lore": "Airspace that no side controls. Whoever holds it sees the movements of the others first."},
+    "hong-shan":         {"name": "Open Sea", "kind": "sea",
+                          "lore": "Sea lanes beyond the coast, open to the side that can patrol them."},
+    "er-ting-highlands": {"name": "RB High Command", "kind": "hq",
+                          "lore": "Headquarters of the Resistance Brigade. It cannot be taken while the RB hold any other position."},
+    "tisho-rin":         {"name": "Signals Network", "kind": "signals",
+                          "lore": "Relay stations and radio links that keep the units in contact with their command."},
+    "ji-feng-basin":     {"name": "Air Corridor", "kind": "air",
+                          "lore": "Air routes for transport and reconnaissance flights behind the front."},
+    "sha-wan-hills":     {"name": "Fuel Reserves", "kind": "fuel",
+                          "lore": "Storage tanks and pipelines that keep the vertical tanks moving."},
+    "lo-gui":            {"name": "PRF High Command", "kind": "hq",
+                          "lore": "Headquarters of the Pacific Rim Forces. It cannot be taken while the PRF hold any other position."}
+  }
+}

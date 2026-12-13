@@ -1686,6 +1686,8 @@ fn build_doc(
         "campaign": {"id": cfg.campaign, "name": cfg.name, "season": cfg.season},
         "period": {
             "round": period.round,
+            // W880: every round is an operation ("Operation Ashfall", ...).
+            "operation": super::operation::operation_name(period.round),
             "turn": period.turn,
             "turns_per_round": TURNS_PER_ROUND,
             "turn_minutes": turn_minutes,

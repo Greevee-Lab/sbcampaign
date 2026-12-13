@@ -9,7 +9,7 @@ use super::bot_plan::{self, CatalogEntry, PlanHuman, PlanInput, PlanSide, PlanSi
 use super::bot_result::{self, BattleBots, BotRow, BotRules, HumanFacts, PendingBots, PlanFacts, check_report, settle_decision};
 use super::checks::{self, ServerChecks};
 use super::economy::SteelboundRules;
-use super::meta_map::{MetaMap, Owner, alive_after, play_turn, rank_turn};
+use super::meta_map::{Board, MetaMap, play_turn, rank_turn};
 use super::meta_store;
 use super::rating::{self, PlayerRating};
 use super::takt::{self, ChangeOutcome, ServerHooks};
@@ -900,8 +900,8 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     let t0 = utc(2027, 6, 7, 6, 0);
     set_turn(c, r0, 1, t0).await;
     let map = MetaMap::hai_shi_dao();
-    let mut owners: Vec<Owner> = map.start_owners();
-    let mut outs: Vec<usize> = Vec::new();
+    let mut board = Board::start(map);
+    let mut decided: Option<usize> = None;
     let base = meta_store::map_base();
     let mut bot_wins = [0usize; 3];
     let mut wars_won: Vec<(i32, usize, i32)> = Vec::new();
@@ -978,26 +978,22 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
             w
         };
         assert_eq!(d.score.quotas.map(|q| q.won), want_won, "turn {k}: bots win sectors");
-        let alive = alive_after(outs.iter().copied());
-        assert_eq!(d.rank, rank_turn(&d.score, alive), "turn {k}");
-        let out = play_turn(map, &owners, alive, &d.score);
-        assert_eq!(d.change, out.change, "turn {k}: the war decided like take_open");
-        if let Some(ch) = out.change {
-            owners[ch.region] = Some(ch.to);
-            if ch.hq
-                && let Some(f) = ch.from
-            {
-                outs.push(f);
-            }
-        }
-        assert_eq!(meta_store::owners(c, war_no).await.unwrap(), owners, "turn {k}");
-        assert_eq!(d.war_won, out.war_won.is_some());
-        if let Some(w) = out.war_won {
-            // The war is over: the next one starts with the next turn on the start map.
-            wars_won.push((war_no, w, d.week));
-            owners = map.start_owners();
-            outs.clear();
-            assert_eq!(meta_store::owners(c, war_no + 1).await.unwrap(), owners);
+        assert_eq!(d.rank, rank_turn(&d.score, board.alive()), "turn {k}");
+        // W880: fields and rule b, exactly like the rule on the stored score.
+        let out = play_turn(map, &board, decided, d.turn, &d.score);
+        assert_eq!((d.k, &d.takes, d.frozen, d.war_ended), (out.k, &out.takes, out.frozen, out.ends_war), "turn {k}");
+        assert_eq!(d.change, None);
+        assert_eq!(d.war_won, out.decided.is_some());
+        decided = decided.or(out.decided);
+        board = out.board_after.clone();
+        assert_eq!(meta_store::board(c, war_no).await.unwrap(), board, "turn {k}");
+        if out.ends_war {
+            // Decided, and the round is over: the next war starts with the next round on the start board.
+            wars_won.push((war_no, decided.unwrap(), d.week));
+            assert_eq!(d.turn, 8);
+            board = Board::start(map);
+            decided = None;
+            assert_eq!(meta_store::board(c, war_no + 1).await.unwrap(), board);
         }
         // Turn awards from the scored battles (with bots).
         let awarded: i64 = sqlx::query_scalar("SELECT count(DISTINCT player_id) FROM award_place WHERE round = $1 AND turn = $2")
@@ -1022,7 +1018,8 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     let all = meta_store::turns_of(c, 2).await.unwrap();
     assert_eq!(first.len() + all.len(), 16);
     assert_eq!(all.iter().map(|t| t.week).collect::<Vec<_>>(), (1..=all.len() as i32).collect::<Vec<_>>());
-    let war1 = meta_store::WarRow { war: 1, started_at: t0, ended_at: Some(first.last().unwrap().turn_end), winner: Some(1) };
+    let war1 = meta_store::war_row(c, 1).await.unwrap().unwrap();
+    assert_eq!((war1.ended_at, war1.winner), (Some(first.last().unwrap().turn_end), Some(winner)));
     let p = takt::latest_period(c).await.unwrap().unwrap();
     assert_eq!((p.round, p.turn), (r0 + 2, 1));
     let seasons: Vec<String> = sqlx::query_scalar("SELECT s.status FROM season s JOIN \"round\" r USING (season_id) WHERE r.round = $1")
@@ -1042,7 +1039,7 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     assert!(carried > 0);
     // The export files of the war from the stored turns (schema 2).
     let names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
-    let h = super::meta_export::Header { campaign: "test", name: "Test", side_names: &names, now: p.period };
+    let h = super::meta_export::Header { campaign: "test", name: "Test", side_names: &names, now: p.period, turn_secs: None };
     let index = super::meta_export::build_index(&h, &[(war1.clone(), first.clone()), (war.clone(), all.clone())]);
     assert_eq!((index["wars"][0]["war"].clone(), index["wars"][1]["war"].clone()), (1.into(), 2.into()), "{index}");
     let stats = super::meta_export::WarStats { pilots: vec![], vts: vec![], battles: 0 };
@@ -1050,8 +1047,8 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
     let doc = super::meta_export::build_war(&h, map, &war1, &first, None, &stats, &mut ph, 10);
     let chronicle = doc.to_string();
     assert!(super::meta_export::render(&doc).is_ok());
-    let changes = first.iter().filter(|t| t.change.is_some()).count();
-    assert!(changes > 0 && chronicle.contains(&map.regions[first.iter().find_map(|t| t.change).unwrap().region].id));
+    let taken = first.iter().find_map(|t| t.takes.first()).expect("fields changed hands");
+    assert!(chronicle.contains(&map.regions[taken.region].id));
     tx.rollback().await.unwrap();
 }
 

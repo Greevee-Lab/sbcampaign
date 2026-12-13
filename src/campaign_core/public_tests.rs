@@ -54,6 +54,8 @@ pub(super) const KEYS: &[&str] = &[
     "unrated",
     // W875: profiles outside the full ranking list (name and slug only).
     "profiles",
+    // W880: operation name of the round.
+    "operation",
 ];
 
 /// Keys of a pilot file (W527).
@@ -1639,8 +1641,8 @@ fn war_board_names(c: &PublicConfig, snap: &Snapshot, war: i32, names: &mut Plac
         battles: 0,
     };
     let side_names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
-    let h = Header { campaign: &c.campaign, name: &c.name, side_names: &side_names, now: snap.now };
-    let row = WarRow { war, started_at: snap.now, ended_at: None, winner: None };
+    let h = Header { campaign: &c.campaign, name: &c.name, side_names: &side_names, now: snap.now, turn_secs: None };
+    let row = WarRow::new(war, snap.now);
     let map = super::meta_map::MetaMap::hai_shi_dao();
     let doc = build_war(&h, map, &row, &[], None, &stats, names, c.leaderboard_size);
     let mut out = HashSet::new();
@@ -1785,7 +1787,7 @@ async fn db_public_profiles_after_the_round_change() {
     let Some(pool) = test_pool().await else { return };
     // Schema meta is global: hold the lock of the meta tests and empty it.
     let _m = super::meta_export_tests::META_DB.lock().await;
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
     let round = 2000 + (fresh() % 28000) as i16;
     let tag = fresh() % 100_000;
     let ace = format!("Prof Ace {tag}");
@@ -1851,7 +1853,7 @@ async fn db_public_profiles_after_the_round_change() {
     let mut want = vec![ace.clone(), wolf.clone()];
     want.sort();
     assert_eq!(on_board, want);
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }
 
 // ---- Security review W875 ------------------------------------------------
@@ -1934,7 +1936,13 @@ fn secrev_round_archive_keeps_its_matches() {
     assert!(bytes.len() <= MATCH_FIT_BYTES, "{} bytes", bytes.len());
     // The archive itself (meta_export::build_round) carries every one of them.
     let side_names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
-    let h = super::meta_export::Header { campaign: &max.campaign, name: &max.name, side_names: &side_names, now: snap.now };
+    let h = super::meta_export::Header {
+        campaign: &max.campaign,
+        name: &max.name,
+        side_names: &side_names,
+        now: snap.now,
+        turn_secs: None,
+    };
     let mut round = super::meta_export::build_round(&h, super::meta_map::MetaMap::hai_shi_dao(), 1, 1, &[], &arch, &[]);
     super::meta_export::render_round(&mut round).unwrap();
     assert_eq!(round["matches"].as_array().unwrap().len(), arch_kept);
@@ -1976,7 +1984,7 @@ fn secrev_publish_removes_old_pilot_files_last() {
 async fn db_secrev_war_rows_names_held_and_board_places() {
     let Some(pool) = test_pool().await else { return };
     let _m = super::meta_export_tests::META_DB.lock().await;
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
     let tag = fresh() % 100_000;
     let named = |s: &str| format!("Sr {s} {tag}");
     let old = player(&pool, "hsd", Some(&named("Old")), false, false).await;
@@ -2052,5 +2060,5 @@ async fn db_secrev_war_rows_names_held_and_board_places() {
     let on_board: HashSet<Uuid> =
         super::meta_export::board_players(&all, &names, c.leaderboard_size).into_iter().map(|(p, _)| p).collect();
     assert!(on_board.is_subset(&war2), "the prefilter keeps every pilot of the leaderboards");
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }
