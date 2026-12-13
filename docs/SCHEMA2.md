@@ -60,7 +60,11 @@ Common values:
 | zone | W880: a region of the map shown as a zone of the strategic board; the id is the region id (`"jian-da"`), name, lore line and kind come from `board.zones[]` |
 | fields | W880: `{"hsd": 3, "prf": 0, "rb": 0, "neutral": 0}`, the fields of one zone (3 in all) |
 | take | W880, verbose (live, `last_week`, archive): `{"zone": "jian-da", "from": "hsd", "to": "prf", "hq": false, "owner_change": {"from": "hsd", "to": "prf"}}`; one field that changed hands, in order. `from` is `null` for a neutral field; `hq: true` = a field of the HQ of `from`; `owner_change` = the zone changed owner with this field, else `null`. Compact in `chronicle[]`: `["jian-da", "hsd", "prf"]` |
-| operation | W880: `"Operation Ashfall"` for round 1, `"Operation Basalt"` for round 2, ... alphabetical over the code words, after Z again with a numeral (`"Operation Ashfall II"` for round 27). Follows from the round number alone |
+| operation | W880 (addendum 1): the **code word only**, 1-24 characters: `"Ashfall"` for the first operation of the campaign instance, `"Basalt"` for the second, ... alphabetical (KRIEG_UND_KAMPAGNE.md 2.2: Kittiwake, Ullage and Yardarm instead of Kestrel, Umber and Yarrow), after Z again with a numeral (`"Ashfall II"` for the 27th). Shown as "Operation Ashfall". Counted over **all rounds of the instance across seasons** (addendum 3): the n-th distinct (season, round) of the decided turns, the running round included; the rounds decided before W880 count. Not the round number |
+| number | W880: the operation's number in that count (1, 2, ...); also the landing counter of the island memory |
+| order | W880 (KRIEG_UND_KAMPAGNE.md 8.2): `{"side": "prf", "kind": "attack", "zone": "tisho-rin", "from_turn": 1, "until_turn": 8}` or `{"side": "hsd", "kind": "consolidate", "zone": null, "from_turn": 6, "until_turn": 8}`. At the start of every round each side with fields gets one attack order on a zone at its front, from the board alone: fields of the leading opponent first (most fields; equal: order of the sides), then of the other, then neutral; within those the target rule of the front (zones where it stands first, then most of its fields there, then most neighbours it owns, then the map order). RB's order counts from turn 3. `until_turn`: 8, or the turn that decided the war; after a decision the deciding side has `consolidate` from the next turn (none when turn 8 decided). "Hold <zone>" for the owner is derived from the attacks |
+| stake | W880 (8.3): `{"sector": 9, "zone": "com-dang", "attacker": "hsd", "defender": "rb"}`. What one sector of a turn is fought for: `sector` = sector index of the round as in schema 1 `sectors[].index` (3 x (turn - 1) + slot); sector slot j of turn t -> active order (j + t) mod n of the n active orders (side still has fields, turn >= `from_turn`; order of the sides). `defender`: the other side with the most fields in the zone (equal: its owner, then the order of the sides), `null` for neutral fields only. Display only: the effect is the order of place 1 (below) |
+| move | W880 (8.7): `{"zone": "com-dang", "from": "rb", "to": "hsd", "n": 2}`: the fields of a week per (zone, from, to) in the order they fell; a region of the region model moved with `n: 3` |
 
 ## W880 in short: fields, rule b, operations (KRIEG_UND_KAMPAGNE.md 2.4, 7.1)
 
@@ -69,12 +73,19 @@ Common values:
   its owner is the side (or neutral) with the most fields, on a tie the old
   owner stays.
 - After every turn place 1 takes **k fields** from the last place: k = 1,
-  +1 at a quota ratio first/last of at least 1.15, +1 at 1.35 (a last place
-  with quota 0 gives 3). With 3 sectors per turn the ratio is 1 or at least
-  1.5, so k is 1 or 3 in practice. Fields are taken at the front (a zone
-  where place 1 already stands or which borders a zone of place 1); when the
-  last place has none: neutral fields, then fields of place 2. A single
-  compared side takes one neutral field.
+  +1 at a quota ratio first/last of at least 1.5, +1 at 2.5 (a last place
+  with quota 0 gives 3; addendum 3, before: 1.15/1.35). With 3 sectors per
+  turn: 1:1 gives 1, 2:1 gives 2, a last place without a sector 3. Fields
+  are taken at the front (a zone where place 1 already stands or which
+  borders a zone of place 1), **in the order zone of place 1 first** while
+  it holds fields of the source (KRIEG_UND_KAMPAGNE.md 8.3); when the last
+  place has none: neutral fields, then fields of place 2. A single compared
+  side takes one neutral field.
+- Every round is an **operation** (`operation`, `number`) with one attack
+  **order** per side (`operation.orders`, `rounds[].orders`) and a **stake**
+  per sector (`live.stakes`, `rounds[].turns[].stakes`); all derived from the
+  board and the stored results, nothing is entered and the server writes no
+  text (briefings come from these fields in website and launcher).
 - HQ fields are protected while their side has fields elsewhere; a side
   without fields is out of the war (`in_war: false`).
 - **Rule b:** when one side holds all 33 fields the war is **decided**
@@ -129,17 +140,18 @@ first turn (for war 1 the start of the campaign).
 | Field | Content |
 |---|---|
 | `schema`, `kind` (`"war"`), `generated_at`, `campaign` | header |
-| `war` | `number`, `status` (`"running"`/`"ended"`; a decided war is `"running"` until its round ends), `started_at`, `ended_at`, `winner` (side or `null`), `weeks` (decided turns), `first` (`{season, round, turn, operation}` of week 1 or `null`), `current` (`{week, round, turn, operation}` of the live turn or `null`). W880: `model`, `week` (the live week, else `weeks`), `decided` (see below) |
+| `war` | `number`, `status` (`"running"`/`"ended"`; a decided war is `"running"` until its round ends), `started_at`, `ended_at`, `winner` (side or `null`), `weeks` (decided turns), `first` (`{season, round, turn, operation}` of week 1 or `null`), `current` (`{week, season, round, turn, operation}` of the live turn or `null`). W880: `model`, `week` (the live week, else `weeks`), `decided` (see below) |
+| `operation` | W880 (8.7), the running operation (the live round, else the round of the latest decided week; `null` without either): `name` (code word), `number`, `season`, `round`, `orders[]` |
 | `war.decided` | W880, rule b, `null` until a side holds every field: `side`, `week`, `season`, `round`, `turn`, `operation` of the deciding turn; `ends_with` `{season, round, operation, turn: 8}` (the war ends with that turn); `turns_left` (turns of the round after the live one; 0 once ended); `ends_at` (end of the round = end of the live turn + `turns_left` turns, `null` without a live turn) |
 | `sides[]` | per side: `id`, `name`, `regions` (zones held now), `fields` (W880, fields held now, 0..33), `hq` (holds its own HQ), `in_war`, `out_week` (week it lost its last field / its HQ fell, or `null`), `turn_wins` (turns in which it took a region or a field) |
 | `order` | the sides by fields, then regions, then `turn_wins`, then the order of the sides |
-| `board` | W880, the strategic board: `name`, `fields_per_zone` (3), `zones[]` in map order: `id` (region id), `name`, `lore`, `kind` (symbol: `hq`, `sea`, `air`, `fuel`, `rail`, `signals`, `reserve`, ...), `hq`, `start`, `neighbours` |
+| `board` | W880, the strategic board: `name`, `fields_per_zone` (3), `zones[]` in map order: `id` (region id), `zone` (display slug of the website, e.g. `capital-command`), `name`, `lore`, `kind` (symbol: `hq`, `sea`, `rail`, `reserve`, `air`, `fuel`, `industry`, `contested`, `opensea`), `hq`, `start`, `neighbours`. Names from `src/campaign_core/meta_board.json` (W881, after the lore) |
 | `fields` | W880, `{zone id: fields}` now |
 | `last_week` | W880, the latest decided week or `null`: `week`, `season`, `round`, `operation`, `turn`, `event`, `k`, `takes[]` (verbose), `change` |
 | `map` | `id`, `name`, `regions[]`: `id`, `name`, `hq` (side or `null`), `start` (owner), `neighbours` (region ids), `missions` (LoC missions of the lore), `lore` |
 | `owners` | `{region id: owner}` now |
 | `live` | the running turn as it stands, see below; `null` when the war has ended or no turn runs |
-| `rounds[]` | rounds as sections of the chronicle: `season`, `round`, `operation` (W880), `first_week`, `last_week`, `archive` (path relative to `war/`; exists once the round is finished) |
+| `rounds[]` | rounds as sections of the chronicle: `season`, `round`, `operation` (W880), `first_week`, `last_week`, `archive` (path relative to `war/`; exists once the round is finished). W880 addendum 2: `number`, `orders[]` of the round, `turns[]` = per decided week of this war in the round `{turn, week, stakes[], moves[]}` (`stakes` empty for frozen weeks and weeks of the region model). Only when `war.json` would exceed the size limit (a war of years) the oldest sections give way first: `turns` and `orders` become `null` (the round archive keeps them) |
 | `chronicle[]` | one entry per decided turn, oldest first, see below |
 | `leaderboards` | `overall`, `hsd`, `prf`, `rb`: `rank`, `pilot`, `side`, `points`, `kills`, `deaths`, `wins`, `sorties`; sums over the war's decided turns (side = the pilot's latest side) |
 | `vt_mix` | per side `[{"vt": "Vitzh", "battles": 140}]`, most driven first, at most 12 |
@@ -177,7 +189,8 @@ first turn (for war 1 the start of the campaign).
 ### `live`
 
 ```json
-{"week": 14, "round": 4, "operation": "Operation Drumfire", "turn": 5, "ends_at": "2027-07-26T06:00:00Z",
+{"week": 14, "season": 1, "round": 4, "operation": "Drumfire", "turn": 5, "ends_at": "2027-07-26T06:00:00Z",
+ "stakes": [{"sector": 12, "zone": "com-dang", "attacker": "prf", "defender": "hsd"}, "..."],
  "placement": ["hsd", "prf", "rb"], "won": [1, 0, 0], "possible": [3, 3, 3], "points": [158, 0, 74],
  "k": 3, "takes": [{"zone": "wei-gu-pass", "from": "rb", "to": "hsd", "hq": false, "owner_change": null}, "..."],
  "frozen": false, "decides": null, "war_won": null, "ends_war": false,
@@ -192,8 +205,16 @@ its old name) and `ends_war` (decided and this is turn 8). `options` lists
 every placement of the compared sides (1, 2 or 6) with the fields place 1
 would take with k = 3 (with k fields it takes the first k of them) and
 `decides_with` (the smallest k that would decide the war, or `null`): who can
-take what in this turn. While the war is decided: `frozen: true`, `k` 0, no
-takes, no options.
+take what in this turn (both with place 1's order zone first). `stakes`
+(W880): what the 3 sectors of the live turn are fought for (empty while
+decided). While the war is decided: `frozen: true`, `k` 0, no takes, no
+options.
+
+**Removed with W880 (no longer exported):** `live.change` and
+`options[].change` (the whole region a turn would move in the region model).
+In the field model a turn moves single fields: use `live.takes` /
+`options[].takes` (with `owner_change`) instead. `change` stays only in the
+`chronicle[]`, `last_week` and archive entries of region-model weeks.
 
 ## `war/rounds/season-<s>-round-<r>.json` (archive)
 
@@ -201,9 +222,9 @@ takes, no options.
 |---|---|
 | `schema`, `kind` (`"round"`), `generated_at`, `campaign` | header |
 | `season`, `round` | see above |
-| `operation` | W880, the operation name of the round |
+| `operation` | W880, the code word of the round's operation; `number` its number; `orders[]` the round's orders (see above; empty without a decided week) |
 | `wars` | the wars the round's turns belong to (two when a war ended in the round) |
-| `turns[]` | 8 entries: `turn`, `sector_wins` (trio, from the sectors), `battles`, `war_points`, `pilot` (best pilot of the turn: `pilot`, `side`, `points`, `kills`), `meta` (the decided turn or `null`): `war`, `week`, `decided_at`, `placement`, `won`, `possible`, `points`, `event`, `change`, `owners_before`, `owners_after`; W880: `k`, `takes` (verbose), `decided` (this turn decided the war), `frozen`, `war_ended`, `fields_before`, `fields_after` |
+| `turns[]` | 8 entries: `turn`, `sector_wins` (trio, from the sectors), `battles`, `war_points`, `pilot` (best pilot of the turn: `pilot`, `side`, `points`, `kills`), `meta` (the decided turn or `null`): `war`, `week`, `decided_at`, `placement`, `won`, `possible`, `points`, `event`, `change`, `owners_before`, `owners_after`; W880: `k`, `takes` (verbose), `decided` (this turn decided the war), `frozen`, `war_ended`, `fields_before`, `fields_after`; addendum 2: `stakes[]`, `moves[]` |
 | `sectors[]` | the 24 sectors as in schema 1: `index`, `turn`, `slot`, `name`, `played`, `points`, `share`, `leader`, `battles` |
 | `leaderboards` | the round's leaderboards from schema 1 |
 | `vt_mix` | VTs of the round per side |
@@ -225,5 +246,22 @@ files today. The war files need a route of their own
 
 ## Schema 1 (W880)
 
-`<campaign>.json` gets `period.operation`, the operation name of the current
-round (`"Operation Ashfall"`, ...), the same name the war files show.
+`<campaign>.json` gets `period.operation`, the code word of the running
+operation (`"Ashfall"`, ...; counted over the campaign instance, see
+`operation` above), the same word the war files show, and the **island
+memory** (KRIEG_UND_KAMPAGNE.md 8.5/8.7):
+
+```json
+"island": {"landings": 9, "sectors": [{"id": 0, "fought": 7, "wins": {"hsd": 4, "prf": 3, "rb": 0}, "last": "prf", "streak": 2}, "..."]}
+```
+
+`landings`: operations so far, the running one included ("the 9th landing
+on Hai Shi Dao"). `sectors`: all 24 sectors of a round (`id` =
+`sectors[].index`, the name is there) over every operation, war and season:
+`fought` (decided weeks in which the sector was played), `wins` (strict
+leader of the sector, as the game counts a won map), `last` (winner of the
+latest fight, `null` when it had no strict leader or never), `streak`
+(fights in a row `last` won). From `meta.turn_sector`, stored at every turn
+change; the weeks of the season running at the W880 deploy are filled in
+from `wartide`, earlier seasons are not known. `island` is `null` without
+the meta campaign.

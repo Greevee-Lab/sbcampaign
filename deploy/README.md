@@ -712,7 +712,11 @@ python3 tools/timelapse.py --binary target/release/sbcampaign \
   side, so the war is usually decided in round 2 and, rule b, ends with it),
   30 pilots, seed 843. `--stop-after-war` (W880) ends the run after the first
   turn of the round that follows a war's end, so `--rounds 4
-  --stop-after-war` covers a whole decided war without playing on. `--rounds`,
+  --stop-after-war` covers a whole decided war without playing on.
+  `--snapshots <dir>` (W880) copies the public export after every turn to
+  `<dir>/r<round>t<turn>` (website preview). The replay also checks the
+  orders, the stakes of the live turn, the stored sectors of every turn and
+  the island memory (W880 addenda). `--rounds`,
   `--turn-minutes` (at least 10, the server minimum), `--pilots`,
   `--start-turn` (shorter runs), `--keep` (keep the work directory and the
   database for a look afterwards).
