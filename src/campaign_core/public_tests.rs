@@ -203,6 +203,28 @@ fn public_config_template_has_sector_names() {
     assert_eq!(doc["sectors"][10]["name"], "San Kuchen Subterranean Fortress");
 }
 
+/// W880: the operation of the period (code word only, counted over the
+/// campaign instance) and the island memory (KRIEG_UND_KAMPAGNE.md 8.5/8.7).
+#[test]
+fn public_operation_and_island_memory() {
+    let c = cfg();
+    let doc = build(&c, &snapshot(), &mut Placeholders::new(&[7u8; 32], &c.season));
+    assert_eq!(doc["period"]["operation"], "Cobalt");
+    let island = &doc["island"];
+    assert_eq!(island["landings"], 3);
+    let sectors = island["sectors"].as_array().unwrap();
+    assert_eq!(sectors.len(), 24);
+    assert_eq!(sectors[0], serde_json::json!({"id": 0, "fought": 2, "wins": {"hsd": 2, "prf": 0, "rb": 0}, "last": "hsd", "streak": 2}));
+    assert_eq!(sectors[1]["last"], "prf");
+    assert_eq!((sectors[2]["fought"].as_i64(), sectors[2]["last"].is_null(), sectors[2]["streak"].as_i64()), (Some(1), true, Some(0)));
+    assert_eq!(sectors[23]["fought"], 0);
+    // Without the meta campaign: no operation, no island.
+    let mut snap = snapshot();
+    snap.operation = None;
+    let doc = build(&c, &snap, &mut Placeholders::new(&[7u8; 32], &c.season));
+    assert!(doc["period"]["operation"].is_null() && doc["island"].is_null());
+}
+
 /// Live data of 26.11.2026: turn 1 had war tide rows and battles on maps 1, 2
 /// and 3. With the default map base every one of them lands in a turn-1
 /// sector, no battle is "unknown" and no turn-2 sector shows points.

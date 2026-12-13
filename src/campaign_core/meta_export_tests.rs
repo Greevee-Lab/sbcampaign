@@ -705,14 +705,15 @@ async fn db_meta_turn_end_rules() {
     let map = MetaMap::hai_shi_dao();
     // No war yet: the first decided turn opens war 1.
     assert_eq!(meta_store::live_turn(&pool, (base, 1, at(t, 1)), 0).await.unwrap(), None);
-    // Turn 1: HSD 2, PRF 1 and RB tide that does not count (RB is not in the war yet).
-    tides(&pool, base, 1, [2, 1, 0], [200, 100, 0]).await;
+    // Turn 1: HSD 3, PRF 0 and RB tide that does not count (RB is not in the war yet).
+    tides(&pool, base, 1, [3, 0, 0], [300, 0, 0]).await;
     tide(&pool, base, 2, RB, 500).await;
     let d1 = meta_store::turn_end(&mut *conn(&pool).await, base, 1, at(t, 1), 0).await.unwrap();
     assert_eq!((d1.war, d1.week, d1.season), (1, 1, 1));
-    assert_eq!(d1.score.quotas.map(|q| (q.won, q.possible)), [(2, 3), (1, 3), (0, 0)]);
+    assert_eq!(d1.score.quotas.map(|q| (q.won, q.possible)), [(3, 3), (0, 3), (0, 0)]);
     assert_eq!(d1.rank, [HSD, PRF]);
-    // 2/3 against 1/3: k = 3. HSD and PRF do not border: HSD takes 3 neutral fields of Zhong Huan Plains.
+    // 3/3 against 0/3: k = 3. HSD and PRF do not border: HSD takes 3 neutral fields of Zhong Huan
+    // Plains (HSD's order is Com D'Ang of RB, which holds no neutral field).
     assert_eq!(d1.k, 3);
     let zhp = map.index("zhong-huan-plains").unwrap();
     assert_eq!(d1.takes, vec![Take { region: zhp, from: None, to: HSD }; 3]);
@@ -860,10 +861,10 @@ async fn db_meta_side_out_decided_frozen_ends_with_the_round() {
     assert_eq!((wars[0].winner, wars[0].ended_at), (Some(HSD), Some(at(t, 6))));
     assert_eq!((wars[1].war, wars[1].started_at, wars[1].winner, wars[1].decided), (2, at(t, 6), None, None));
     assert_eq!(meta_store::board(&mut *conn(&pool).await, 2).await.unwrap(), Board::start(map));
-    // The next round is week 1 of war 2: PRF 2/3 against HSD 1/3, they do not border -> 3 fields of Zhong Huan Plains.
+    // The next round is week 1 of war 2: PRF 3/3 against HSD 0/3, they do not border -> 3 fields of Zhong Huan Plains.
     let live = meta_store::live_turn(&pool, (base + 1, 1, at(t, 7)), 0).await.unwrap().unwrap();
     assert_eq!((live.war, live.week), (2, 1));
-    tides(&pool, base + 1, 1, [1, 2, 0], [100, 200, 0]).await;
+    tides(&pool, base + 1, 1, [0, 3, 0], [0, 300, 0]).await;
     let d = meta_store::turn_end(&mut *conn(&pool).await, base + 1, 1, at(t, 7), 0).await.unwrap();
     assert_eq!((d.war, d.week, d.rank.clone()), (2, 1, vec![PRF, HSD]));
     let zhp = map.index("zhong-huan-plains").unwrap();
@@ -891,6 +892,68 @@ async fn db_meta_rule_b_round_counter_starts_over() {
     let wars = meta_store::wars(&pool).await.unwrap();
     assert_eq!((wars[0].winner, wars[0].ended_at), (Some(HSD), Some(at(t, 1))));
     assert_eq!(wars[1].started_at, at(t, 1));
+}
+
+/// W880 addenda: the played sectors of every decided turn are stored
+/// (island memory), turns of the running season without them are filled in
+/// from `wartide`, earlier seasons are not; operation numbers count over the
+/// season reset.
+#[tokio::test]
+async fn db_meta_w880_sectors_island_and_operations() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let t = t0();
+    let sectors = |end: DateTime<Utc>| {
+        let pool = pool.clone();
+        async move {
+            let v: Vec<(i16, Option<String>)> =
+                sqlx::query_as("SELECT sector, winner FROM meta.turn_sector WHERE turn_end = $1 ORDER BY sector")
+                    .bind(end)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            v
+        }
+    };
+    // Turn 1: sector 0 HSD, sector 1 PRF, sector 2 only RB points (RB is not in the war yet: no leader).
+    tide(&pool, base, 0, HSD, 100).await;
+    tide(&pool, base, 1, PRF, 100).await;
+    tide(&pool, base, 2, RB, 500).await;
+    meta_store::turn_end(&mut *conn(&pool).await, base, 1, at(t, 1), 0).await.unwrap();
+    let want1 = vec![(0, Some("hsd".to_owned())), (1, Some("prf".to_owned())), (2, None)];
+    assert_eq!(sectors(at(t, 1)).await, want1);
+    // A turn decided before W880 (no sectors stored): the next turn change fills it in.
+    sqlx::query("DELETE FROM meta.turn_sector WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE meta.turn SET sectors = false WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    tides(&pool, base, 2, [0, 2, 0], [0, 200, 0]).await;
+    meta_store::turn_end(&mut *conn(&pool).await, base, 2, at(t, 2), 0).await.unwrap();
+    assert_eq!(sectors(at(t, 1)).await, want1);
+    assert_eq!(sectors(at(t, 2)).await, vec![(3, Some("prf".to_owned())), (4, Some("prf".to_owned()))]);
+    let island = meta_store::island(&mut *conn(&pool).await).await.unwrap();
+    assert_eq!((island[0].fought, island[0].wins, island[0].last), (1, [1, 0, 0], Some(HSD)));
+    assert_eq!((island[2].fought, island[2].last, island[2].streak), (1, None, 0));
+    assert_eq!(island[5].fought, 0, "sector 5 was not played");
+    // Season reset: the round counter starts over. Sector 0 goes to HSD again (memory over
+    // seasons); turn 2 of season 1 marked unknown again stays unknown (its season is over).
+    sqlx::query("DELETE FROM meta.turn_sector WHERE turn_end = $1").bind(at(t, 2)).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE meta.turn SET sectors = false WHERE turn_end = $1").bind(at(t, 2)).execute(&pool).await.unwrap();
+    let low = base - 5_000;
+    tide(&pool, low, 0, HSD, 100).await;
+    let d = meta_store::turn_end(&mut *conn(&pool).await, low, 1, at(t, 3), 0).await.unwrap();
+    assert_eq!(d.season, 2);
+    assert!(sectors(at(t, 2)).await.is_empty());
+    let island = meta_store::island(&mut *conn(&pool).await).await.unwrap();
+    assert_eq!((island[0].fought, island[0].wins, island[0].streak), (2, [2, 0, 0], 2));
+    // Operations: (1, base) and (2, low) so far; the next round is the third (Cobalt).
+    let (ops, season) = meta_store::operations(&mut *conn(&pool).await, low, 2).await.unwrap();
+    assert_eq!((season, ops.number(1, base), ops.number(2, low), ops.count()), (2, Some(1), Some(2), 2));
+    let (ops, season) = meta_store::operations(&mut *conn(&pool).await, low + 1, 1).await.unwrap();
+    assert_eq!((season, ops.number(2, low + 1), ops.word(2, low + 1).as_deref()), (2, Some(3), Some("Cobalt")));
+    // The live turn knows its season.
+    let live = meta_store::live_turn(&pool, (low, 2, at(t, 4)), 0).await.unwrap().unwrap();
+    assert_eq!((live.season, live.round, live.week), (2, low, 4));
 }
 
 /// W880 migration (`sql/fork/w880_war_fields.sql`) on a database of W822:
@@ -995,6 +1058,16 @@ async fn db_meta_w880_migration_of_a_region_war() {
     let d = meta_store::turn_end(&mut tx, base, 4, at(t, 4), 0).await.unwrap();
     assert_eq!((d.war, d.week, d.rank.clone(), d.k), (2, 3, vec![RB, PRF, HSD], 3));
     assert!(d.takes.iter().all(|x| x.to == RB && x.from == Some(HSD)), "{:?}", d.takes);
+    // Island memory after the migration: the new turn's sectors are stored; the migrated turns of
+    // the running season were looked up in wartide too (marked, nothing played in their rounds).
+    let s: Vec<(i16, Option<String>)> = sqlx::query_as("SELECT sector, winner FROM meta.turn_sector WHERE turn_end = $1 ORDER BY sector")
+        .bind(at(t, 4))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(s, [(9, Some("rb".to_owned())), (10, Some("rb".to_owned())), (11, Some("prf".to_owned()))]);
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn WHERE NOT sectors AND war = 2").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(open, 0);
     tx.rollback().await.unwrap();
 }
 
