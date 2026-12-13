@@ -421,6 +421,43 @@ Core API audit rows are in `core.audit_log`, game audit rows stay in
   `deploy/deploy.sh --rollback <release before the split>`. Everything since
   the backup is lost.
 
+## War on fields (W880)
+
+`sql/fork/w880_war_fields.sql` (a `once` migration) moves the open war from
+whole regions to fields: new columns in `meta.war`, `meta.region` and
+`meta.turn` (the region fields without defaults, `NOT NULL`, with a check
+that owner and fields agree), new tables `meta.turn_take` and
+`meta.turn_sector`, the running war gets 3 fields of its owner per region. It
+writes only schema `meta` (it reads `public.wartide`).
+
+**Not backwards compatible.** A release from before W880 cannot run on the
+migrated schema: it opens new wars without fields (refused by `NOT NULL`) and
+moves whole regions without their fields (refused by the check), so
+`deploy/deploy.sh --rollback` alone does not lead back. No defaults are added
+to make that work: they would let owners and fields drift apart.
+
+Before the deploy, on the server, back up schema `meta` of each database
+(`steelcore` and `steelcore_test`):
+
+```sh
+pg_dump --format=custom -n meta -f meta-before-w880-<db>.dump <db>
+```
+
+The daily backup contains `meta` too, but `steelcore-restore` restores only
+`public` (and `core`), so keep this dump until the W880 release has run
+for a while.
+
+**Way back** only with this dump (everything in `meta` since the deploy is
+lost; campaign and core are not affected): stop the instance, then
+
+```sh
+psql -d <db> -c 'DROP SCHEMA meta CASCADE'   -c "DELETE FROM fork_migrations WHERE name = 'fork/w880_war_fields.sql'"
+pg_restore -d <db> meta-before-w880-<db>.dump
+```
+
+and `deploy/deploy.sh --rollback <release before W880>` (starts it again).
+Deleting the `fork_migrations` row makes a later W880 deploy migrate again.
+
 ## Annul results
 
 Takes back the results an identity reported through the gateway (leaderboard

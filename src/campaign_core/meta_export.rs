@@ -527,7 +527,7 @@ pub fn build_war(
         };
         let left = if cur_round == d.round { (TURNS_PER_ROUND - cur_turn).max(0) } else { 0 };
         let ends_at = match (cur_end, h.turn_secs) {
-            (Some(e), Some(secs)) if !ended => Some(ts(e + chrono::Duration::seconds(secs * i64::from(left)))),
+            (Some(e), Some(secs)) if !ended => decided_ends_at(e, secs, left).map(ts),
             _ => None,
         };
         json!({
@@ -633,9 +633,11 @@ pub fn build_round(
     // Orders of the operation from the board before its first decided turn;
     // the decision of a war in this round (field model).
     let ords = turns.first().map(|(_, b, _)| orders(map, b)).unwrap_or_default();
-    let decided = turns.iter().find(|(d, _, _)| d.war_won && d.change.is_none()).map(|(d, _, a)| {
-        (a.holder().unwrap_or(d.rank[0]), d.turn)
-    });
+    // Review 13.12. (W880): no index into `rank` (an empty placement must not panic).
+    let decided = turns
+        .iter()
+        .find(|(d, _, _)| d.war_won && d.change.is_none())
+        .and_then(|(d, _, a)| a.holder().or_else(|| d.rank.first().copied()).map(|s| (s, d.turn)));
     let turn_docs = doc["turns"].as_array().cloned().unwrap_or_default();
     let turns_json: Vec<Value> = (1..=TURNS_PER_ROUND)
         .map(|t| {
@@ -738,6 +740,14 @@ pub fn build_index(h: &Header, wars: &[(WarRow, Vec<DecidedTurn>)], ops: &Operat
     Value::Object(m)
 }
 
+/// End of a decided war: the end of the running turn plus `left` turns of
+/// `turn_secs` each. None when that does not fit (absurd admin values; review
+/// 13.12., W880) instead of an overflow panic.
+pub fn decided_ends_at(turn_end: DateTime<Utc>, turn_secs: i64, left: i16) -> Option<DateTime<Utc>> {
+    let secs = turn_secs.checked_mul(i64::from(left))?;
+    turn_end.checked_add_signed(chrono::TimeDelta::try_seconds(secs)?)
+}
+
 /// Serialize with the size limit.
 pub fn render(doc: &Value) -> Result<Vec<u8>, String> {
     let mut out = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
@@ -750,18 +760,37 @@ pub fn render(doc: &Value) -> Result<Vec<u8>, String> {
 
 /// Render `war.json`; when it is too large the details of the oldest round
 /// sections (`rounds[].turns` and `rounds[].orders`, both also in the round
-/// archives) give way first (`null`).
+/// archives) give way first (`null`), then the oldest entries of
+/// `chronicle[]` (review 13.12., W880; their number in `chronicle_omitted`,
+/// the weeks stay in the round archives).
 pub fn render_war(doc: &mut Value) -> Result<Vec<u8>, String> {
     loop {
         let out = render(doc);
-        if out.is_ok() {
+        let excess = match &out {
+            Ok(_) => return out,
+            Err(_) => serde_json::to_vec(doc).map_or(0, |b| (b.len() + 1).saturating_sub(MAX_BYTES)),
+        };
+        if excess == 0 {
             return out;
         }
-        let Some(sec) = doc["rounds"].as_array_mut().and_then(|v| v.iter_mut().find(|s| !s["turns"].is_null())) else {
+        if let Some(sec) = doc["rounds"].as_array_mut().and_then(|v| v.iter_mut().find(|s| !s["turns"].is_null())) {
+            sec["turns"] = Value::Null;
+            sec["orders"] = Value::Null;
+            continue;
+        }
+        // Drop the oldest chronicle entries that cover the excess (plus the hint).
+        let Some(ch) = doc["chronicle"].as_array_mut().filter(|c| !c.is_empty()) else {
             return out;
         };
-        sec["turns"] = Value::Null;
-        sec["orders"] = Value::Null;
+        let need = excess + 32;
+        let (mut n, mut freed) = (0usize, 0usize);
+        while n < ch.len() && freed < need {
+            freed += serde_json::to_vec(&ch[n]).map_or(1, |b| b.len() + 1);
+            n += 1;
+        }
+        ch.drain(..n);
+        let before = doc["chronicle_omitted"].as_u64().unwrap_or(0);
+        doc["chronicle_omitted"] = json!(before + n as u64);
     }
 }
 
@@ -792,6 +821,8 @@ pub struct ExportStats {
     pub wars: usize,
     pub archives_written: usize,
     pub war_bytes: usize,
+    /// Wars whose `war.json` could not be written (logged; review 13.12., W880).
+    pub war_errors: usize,
 }
 
 /// The schema 2 part of `--public-export`. Without a war nothing is written.
@@ -837,7 +868,8 @@ pub async fn export(
         name: &cfg.name,
         side_names: &cfg.side_names,
         now,
-        turn_secs: Some(cfg.turn_length.as_secs() as i64),
+        // Review 13.12. (W880): an absurd turn length gives no end time, never a wrap.
+        turn_secs: i64::try_from(cfg.turn_length.as_secs()).ok(),
     };
     let dir = war_dir(cfg);
     let live = meta_store::live_turn(pool, period, cfg.map_base).await?;
@@ -901,16 +933,30 @@ pub async fn export(
         let path = dir.join(w.war.to_string()).join("war.json");
         let ended_file = || {
             std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| {
-                v["war"]["status"] == "ended" && v["chronicle"].as_array().map(Vec::len) == Some(turns.len())
+                let omitted = v["chronicle_omitted"].as_u64().unwrap_or(0) as usize;
+                v["war"]["status"] == "ended"
+                    && v["chronicle"].as_array().map(|c| c.len() + omitted) == Some(turns.len())
             })
         };
         if !(w.winner.is_some() && ended_file()) {
             // An ended war is written one last time, then it does not change any more.
-            let st = meta_store::war_stats(pool, w.war, &vt_names).await?;
-            let mut doc = build_war(&h, map, w, &turns, live.as_ref(), &st, names, cfg.leaderboard_size, &ops);
-            let bytes = render_war(&mut doc)?;
-            public::write_atomic(&path, &bytes)?;
-            stats.war_bytes = stats.war_bytes.max(bytes.len());
+            // Review 13.12. (W880): a failure of one war is logged and counted;
+            // the other wars and `index.json` are still written.
+            let written: Result<usize, Box<dyn std::error::Error>> = async {
+                let st = meta_store::war_stats(pool, w.war, &vt_names).await?;
+                let mut doc = build_war(&h, map, w, &turns, live.as_ref(), &st, names, cfg.leaderboard_size, &ops);
+                let bytes = render_war(&mut doc)?;
+                public::write_atomic(&path, &bytes)?;
+                Ok(bytes.len())
+            }
+            .await;
+            match written {
+                Ok(n) => stats.war_bytes = stats.war_bytes.max(n),
+                Err(e) => {
+                    eprintln!("public export: war.json of war {} not written: {e}", w.war);
+                    stats.war_errors += 1;
+                }
+            }
         }
         listed.push((w.clone(), turns));
     }

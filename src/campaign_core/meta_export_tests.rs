@@ -176,7 +176,7 @@ const KEYS2: &[&str] = &[
     // W880 addenda: orders, stakes, moves (KRIEG_UND_KAMPAGNE.md 8.7), operation numbers.
     "orders", "kind", "from_turn", "until_turn", "stakes", "sector", "attacker", "defender", "moves", "n", "number",
     "season",
-    "first_week", "last_week", "archive", "chronicle", "event", "leaderboards", "overall", "hsd", "prf", "rb",
+    "first_week", "last_week", "archive", "chronicle", "chronicle_omitted", "event", "leaderboards", "overall", "hsd", "prf", "rb",
     "rank", "pilot", "side", "kills", "deaths", "wins", "sorties", "vt_mix", "vt", "battles", "totals", "pilots",
     "wars", "path", "turns", "sector_wins", "war_points", "meta", "decided_at", "owners_before", "owners_after",
     "sectors", "matches",
@@ -547,6 +547,23 @@ fn meta_export_round_example_matches_testdata() {
 }
 
 #[test]
+fn meta_export_round_decided_with_empty_placement() {
+    // Review 13.12. (W880): a decided turn without placement and without a
+    // holder on the board must not panic (no index into `rank`).
+    let map = MetaMap::hai_shi_dao();
+    let ex = example();
+    let mut t = ex.turns[0].clone();
+    t.rank = Vec::new();
+    t.war_won = true;
+    t.change = None;
+    let (c, n, s, now) = header(ex.now);
+    let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: None };
+    let doc = build_round(&h, map, 1, 1, &[(t, Board::start(map), Board::start(map))], &Value::Null, &[], &Operations::from_turns([(1, 1)]));
+    assert_keys(&doc);
+    assert_eq!(doc["turns"][0]["meta"]["decided"], true);
+}
+
+#[test]
 fn meta_export_round_archive_without_campaign_data() {
     // After a season reset the round's campaign data is gone: the archive keeps the meta part.
     let map = MetaMap::hai_shi_dao();
@@ -618,6 +635,70 @@ fn meta_export_long_war_stays_under_the_limit() {
     // The chronicle stays whole.
     assert_eq!(doc["chronicle"].as_array().unwrap().len(), 780);
     assert_eq!(doc["fields"]["wei-gu-pass"], json!({"hsd": 3, "prf": 0, "rb": 0, "neutral": 0}));
+}
+
+#[test]
+fn meta_export_war_chronicle_gives_way_when_too_long() {
+    // Review 13.12. (W880): a war of 120 years (6240 weeks) exceeds the limit with
+    // the chronicle alone; its oldest entries give way, the newest stay.
+    let map = MetaMap::hai_shi_dao();
+    let start = Utc.with_ymd_and_hms(2027, 1, 4, 6, 0, 0).unwrap();
+    let region = map.index("wei-gu-pass").unwrap();
+    let n = 6240usize;
+    let turns: Vec<DecidedTurn> = (0..n as i64)
+        .map(|i| {
+            let (to, from) = if i % 2 == 0 { (RB, HSD) } else { (HSD, RB) };
+            DecidedTurn {
+                turn_end: start + Duration::weeks(i + 1),
+                war: 1,
+                week: i as i32 + 1,
+                season: 1 + (i / 40) as i16,
+                round: 1 + ((i / 8) % 5) as i16,
+                turn: (i % 8) as i16 + 1,
+                score: TurnScore::new(3, [1, 0, 2], [100, 50, 200]).unwrap(),
+                rank: vec![to, PRF, from],
+                change: None,
+                k: 3,
+                takes: vec![Take { region, from: Some(from), to }; 3],
+                war_won: false,
+                frozen: false,
+                war_ended: false,
+                battles: 40,
+                decided_at: start,
+            }
+        })
+        .collect();
+    let stats = WarStats::default();
+    let (c, nm, s, now) = header(start);
+    let h = Header { campaign: &c, name: &nm, side_names: &s, now, turn_secs: Some(7 * 86_400) };
+    let war = WarRow::new(1, start);
+    let mut doc = build_war(&h, map, &war, &turns, None, &stats, &mut names(), 25, &ops(&turns, None));
+    let newest = doc["chronicle"].as_array().unwrap().last().cloned().unwrap();
+    assert!(render(&doc).is_err());
+    let bytes = render_war(&mut doc).unwrap();
+    assert!(bytes.len() <= MAX_BYTES, "{} bytes", bytes.len());
+    assert_keys(&doc);
+    let kept = doc["chronicle"].as_array().unwrap();
+    let omitted = doc["chronicle_omitted"].as_u64().unwrap() as usize;
+    assert!(omitted > 0 && !kept.is_empty());
+    assert_eq!(kept.len() + omitted, n, "every week is either kept or counted");
+    assert_eq!(kept.last().unwrap(), &newest, "the newest week stays");
+    assert!(doc["rounds"].as_array().unwrap().iter().all(|r| r["turns"].is_null()), "round details went first");
+    // A document that fits has no hint.
+    let mut small = json!({"rounds": [], "chronicle": [[1]]});
+    render_war(&mut small).unwrap();
+    assert!(small.get("chronicle_omitted").is_none());
+}
+
+#[test]
+fn meta_export_decided_end_time_never_overflows() {
+    // Review 13.12. (W880): absurd turn lengths give no end time instead of a panic.
+    let e = Utc.with_ymd_and_hms(2027, 1, 4, 6, 0, 0).unwrap();
+    assert_eq!(decided_ends_at(e, 7 * 86_400, 2), Some(e + Duration::weeks(2)));
+    assert_eq!(decided_ends_at(e, 7 * 86_400, 0), Some(e));
+    assert_eq!(decided_ends_at(e, i64::MAX, 7), None);
+    assert_eq!(decided_ends_at(e, i64::MAX / 8, 7), None);
+    assert_eq!(decided_ends_at(e, 100_000 * 365 * 86_400, 7), None, "far beyond the chrono range");
 }
 
 #[test]
@@ -1075,6 +1156,27 @@ async fn db_meta_w880_migration_of_a_region_war() {
 /// turn end, the export during every turn, a war that ends and the next one,
 /// then a season reset (the round counter starts over) in the middle of war 2.
 #[tokio::test]
+async fn db_meta_extras_failure_leaves_operation_and_island_empty() {
+    // Review 13.12. (W880): a failure of the meta level must not fail the
+    // schema 1 snapshot: operation/island stay empty, the transaction goes on.
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    let mut tx = pool.begin().await.unwrap();
+    let (op, _) = super::public::meta_extras(&mut tx, 1, 1).await;
+    assert!(op.is_some(), "a readable meta level always numbers the running round");
+    // Break the island query inside this transaction only (rolled back below).
+    sqlx::query("ALTER TABLE meta.turn_sector RENAME TO turn_sector_w880_broken").execute(&mut *tx).await.unwrap();
+    let (op, island) = super::public::meta_extras(&mut tx, 1, 1).await;
+    assert_eq!((op, island.len()), (None, 0));
+    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(one, 1, "the snapshot transaction is still usable");
+    tx.rollback().await.unwrap();
+    let mut c = conn(&pool).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn_sector").fetch_one(&mut *c).await.unwrap();
+    assert!(n >= 0);
+}
+
+#[tokio::test]
 async fn db_meta_time_lapse() {
     let Some(pool) = test_pool().await else { return };
     let _g = META_DB.lock().await;
@@ -1211,6 +1313,18 @@ async fn db_meta_time_lapse() {
     }
     // The ended war's file no longer changes.
     export(&pool, &c, &mut names, Utc::now() + Duration::hours(1), (low + 1, 2, at(t, 50))).await.unwrap();
+    assert_eq!(std::fs::read(&w1).unwrap(), bytes);
+
+    // Review 13.12. (W880): a war whose war.json cannot be written (here a
+    // directory in its place) is logged and counted; index.json is still written.
+    let cur = dir.join(want_wars.last().unwrap().war.to_string()).join("war.json");
+    std::fs::remove_file(&cur).unwrap();
+    std::fs::create_dir(&cur).unwrap();
+    std::fs::remove_file(dir.join("index.json")).unwrap();
+    let st = export(&pool, &c, &mut names, Utc::now() + Duration::hours(2), (low + 1, 2, at(t, 50))).await.unwrap();
+    assert_eq!(st.war_errors, 1);
+    let idx: Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
+    assert_eq!(idx["current"], want_wars.last().unwrap().war);
     assert_eq!(std::fs::read(&w1).unwrap(), bytes);
     std::fs::remove_dir_all(&out).unwrap();
 }

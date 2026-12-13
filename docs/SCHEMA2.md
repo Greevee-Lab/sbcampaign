@@ -152,7 +152,8 @@ first turn (for war 1 the start of the campaign).
 | `owners` | `{region id: owner}` now |
 | `live` | the running turn as it stands, see below; `null` when the war has ended or no turn runs |
 | `rounds[]` | rounds as sections of the chronicle: `season`, `round`, `operation` (W880), `first_week`, `last_week`, `archive` (path relative to `war/`; exists once the round is finished). W880 addendum 2: `number`, `orders[]` of the round, `turns[]` = per decided week of this war in the round `{turn, week, stakes[], moves[]}` (`stakes` empty for frozen weeks and weeks of the region model). Only when `war.json` would exceed the size limit (a war of years) the oldest sections give way first: `turns` and `orders` become `null` (the round archive keeps them) |
-| `chronicle[]` | one entry per decided turn, oldest first, see below |
+| `chronicle[]` | one entry per decided turn, oldest first, see below. Only when `war.json` would still exceed the size limit after the round details gave way (a war of decades), the oldest entries give way too (review 13.12.2026); the round archives keep those weeks |
+| `chronicle_omitted` | only present when entries gave way: the number of oldest weeks missing at the start of `chronicle[]` (so `chronicle[0]` is week `chronicle_omitted + 1`) |
 | `leaderboards` | `overall`, `hsd`, `prf`, `rb`: `rank`, `pilot`, `side`, `points`, `kills`, `deaths`, `wins`, `sorties`; sums over the war's decided turns (side = the pilot's latest side) |
 | `vt_mix` | per side `[{"vt": "Vitzh", "battles": 140}]`, most driven first, at most 12 |
 | `totals` | `battles` (counted battles of the war's decided turns), `pilots` |
@@ -249,7 +250,9 @@ files today. The war files need a route of their own
 `<campaign>.json` gets `period.operation`, the code word of the running
 operation (`"Ashfall"`, ...; counted over the campaign instance, see
 `operation` above), the same word the war files show, and the **island
-memory** (KRIEG_UND_KAMPAGNE.md 8.5/8.7):
+memory** (KRIEG_UND_KAMPAGNE.md 8.5/8.7). If the meta level cannot be read,
+the server logs it and writes `period.operation` and `island` as `null`;
+the rest of the file is unaffected (review 13.12.2026):
 
 ```json
 "island": {"landings": 9, "sectors": [{"id": 0, "fought": 7, "wins": {"hsd": 4, "prf": 3, "rb": 0}, "last": "prf", "streak": 2}, "..."]}

@@ -385,8 +385,10 @@ pub struct Snapshot {
     /// W875: the war sums of every war (hidden players left out).
     pub war_pilots: Vec<WarEntry>,
     /// W880: number of the running operation over the whole campaign
-    /// instance (`operation::Operations`; also the landing counter). None
-    /// without the meta campaign.
+    /// instance (`operation::Operations`; also the landing counter). Always
+    /// set when the meta level could be read (the running round counts even
+    /// before its first decided turn); None only when reading it failed
+    /// (`meta_extras`, logged), then `period.operation` and `island` are null.
     pub operation: Option<i32>,
     /// W880: island memory, the 24 sectors over all operations
     /// (`meta_store::island`).
@@ -397,7 +399,7 @@ pub struct Snapshot {
 /// operations so far, the running one included ("the 9th landing on Hai
 /// Shi Dao"); per sector over all operations: fights, wins per side, the
 /// latest winner and its streak (`id` = `sectors[].index`, the name is
-/// there). Null without the meta campaign.
+/// there). Null when the meta level could not be read (`meta_extras`).
 fn island_json(snap: &Snapshot) -> Value {
     let Some(landings) = snap.operation else { return Value::Null };
     let sectors: Vec<Value> = snap
@@ -416,10 +418,40 @@ fn island_json(snap: &Snapshot) -> Value {
     json!({"landings": landings, "sectors": sectors})
 }
 
-fn meta_err(e: super::meta_store::MetaError) -> sqlx::Error {
-    match e {
-        super::meta_store::MetaError::Db(e) => e,
-        super::meta_store::MetaError::Rule(m) => sqlx::Error::Protocol(m),
+/// W880: number of the running operation and the island memory of the meta
+/// campaign for the snapshot. Review 13.12.: a failure of the meta level is
+/// logged and leaves both empty (`operation` null, `island` empty) instead of
+/// failing the whole schema 1 export; a savepoint keeps the snapshot
+/// transaction usable afterwards.
+pub(super) async fn meta_extras(
+    c: &mut sqlx::PgConnection,
+    round: i16,
+    turn: i16,
+) -> (Option<i32>, Vec<super::meta_store::SectorMemory>) {
+    if let Err(e) = sqlx::query("SAVEPOINT meta_extras").execute(&mut *c).await {
+        eprintln!("public export: operation and island left empty (savepoint: {e})");
+        return (None, Vec::new());
+    }
+    let got = async {
+        let (ops, season) = super::meta_store::operations(&mut *c, round, turn).await?;
+        let island = super::meta_store::island(&mut *c).await?;
+        Ok::<_, super::meta_store::MetaError>((ops.number(season, round), island))
+    }
+    .await;
+    match got {
+        Ok(v) => {
+            if let Err(e) = sqlx::query("RELEASE SAVEPOINT meta_extras").execute(&mut *c).await {
+                eprintln!("public export: release of the meta savepoint failed: {e}");
+            }
+            v
+        }
+        Err(e) => {
+            eprintln!("public export: operation and island left empty (meta level: {e})");
+            if let Err(e) = sqlx::query("ROLLBACK TO SAVEPOINT meta_extras").execute(&mut *c).await {
+                eprintln!("public export: rollback to the meta savepoint failed: {e}");
+            }
+            (None, Vec::new())
+        }
     }
 }
 
@@ -743,9 +775,7 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
         })
         .collect();
     // W880: operation number and island memory (meta campaign, read only).
-    let (ops, season) = super::meta_store::operations(&mut tx, period.round, period.turn).await.map_err(meta_err)?;
-    let operation = ops.number(season, period.round);
-    let island = super::meta_store::island(&mut tx).await.map_err(meta_err)?;
+    let (operation, island) = meta_extras(&mut tx, period.round, period.turn).await;
     tx.rollback().await?;
     Ok(Snapshot {
         operation,
