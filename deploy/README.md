@@ -681,18 +681,21 @@ purchases without voucher or over the limit, a round prize, captures outside
 a battle, forged, early, duplicate and wrong bot results).
 
 Checks after every turn: the turn-change steps, every battle settled and
-rated, the open war recounted from `wartide` and replayed with `take_open`
-of `meta_karte_sim.py` (placement, change, owners, war end), purchase limits,
+rated, the open war recounted from `wartide` and replayed with `step` of
+`meta_karte_hex_sim.py` (W880: placement, k, every field taken, the board
+with fields and owners, decision, frozen turns and the end with the round,
+rule b), purchase limits,
 weak Gen 2 per garage, round prizes, vouchers (validity, tier, side, one
 used voucher per bought tier VT), circulation (no tier VT without voucher,
 award, capture or carry-over; top-ups within the limit), claims (+1 x
 underdog at most, only pilots with a counted battle: scored or a bot battle
 up to the cap, W852/W865), turn awards (scored battles only),
 bot-only cap per host, export schema 1 and 2 (valid JSON, < 256 KiB, no key
-material, player ids or private fields, war owners = `meta.region`, round
-archive). At the end: the cheater's results without effect, honest bot
-results counted, Elo finite and following the hidden skill, at least one war
-won, carry-over and award claims, no protocol errors, a clean server log.
+material, player ids or private fields, war owners and fields =
+`meta.region`, round archive). At the end: the cheater's results without
+effect, honest bot results counted, Elo finite and following the hidden
+skill, at least one war decided and every decided war ended with its round,
+carry-over and award claims, no protocol errors, a clean server log.
 Report: per turn battles, purchases, vouchers, Elo spread, war state, and
 the database statements and duration of every turn change
 (`pg_stat_statements`).
@@ -701,12 +704,15 @@ the database statements and duration of every turn change
 cargo build --release --no-default-features
 python3 tools/timelapse.py --binary target/release/sbcampaign \
     --pg-bin /usr/lib/postgresql/16/bin \
-    --meta-sim <steelbound>/orchestra/kampagne/werkzeuge/meta_karte_sim.py \
+    --meta-sim <steelbound>/orchestra/kampagne/werkzeuge/meta_karte_hex_sim.py \
     --report /tmp/timelapse.json
 ```
 
-- Defaults: 2 rounds of 12-minute turns (about 3 h 20 min; the war ends in
-  round 1 because HSD is the strong side), 30 pilots, seed 843. `--rounds`,
+- Defaults: 2 rounds of 12-minute turns (about 3 h 20 min; HSD is the strong
+  side, so the war is usually decided in round 2 and, rule b, ends with it),
+  30 pilots, seed 843. `--stop-after-war` (W880) ends the run after the first
+  turn of the round that follows a war's end, so `--rounds 4
+  --stop-after-war` covers a whole decided war without playing on. `--rounds`,
   `--turn-minutes` (at least 10, the server minimum), `--pilots`,
   `--start-turn` (shorter runs), `--keep` (keep the work directory and the
   database for a look afterwards).
