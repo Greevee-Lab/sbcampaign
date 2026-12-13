@@ -21,9 +21,15 @@
 //!   the spread of the types around their generation, `prior_tau`, plus the
 //!   uncertainty of the generation mean), and no value goes beyond +-`cap`
 //!   (600): the measurement resolves no more (see the table's comment).
-//! - **Tracking** like Elo, in every rated battle (in the same transaction
-//!   and order as the players' Elo, [`super::rating::apply_rated_battle`]):
-//!   side i moves by (result - expectation); each VT type of the side gets
+//! - **Tracking** like Elo, in the same transaction and order as the players'
+//!   Elo ([`super::rating::apply_rated_battle`]), but **only from paired
+//!   battles with humans on both sides** (security review 13.12.2026, M1;
+//!   [`super::rating::RatedBattle::tracks_combat_values`]): a bot battle
+//!   rests on the host's report alone (no counter report), so a single host
+//!   could otherwise move the values every player's bot plan uses. Bot
+//!   battles and unpaired reports never move them (the players' Elo, claims
+//!   and war points of bot battles stay as decided, user 12.12.2026).
+//!   Side i moves by (result - expectation); each VT type of the side gets
 //!   its share (members of that type / members of the side) times its rate.
 //!   The rate is small (the players carry the Elo, the VT values only
 //!   follow); W865: it grows with the uncertainty of the start value
@@ -31,6 +37,11 @@
 //!   the reference Vitzh stays 0. The distance to the start value is bounded
 //!   (`max_drift`, and `cap`). Deterministic: a pure function of the values
 //!   before, the battle and the expectation.
+//! - **Bound per turn** (second barrier, against two humans who arrange
+//!   their results): within one turn (Monday 06:00 UTC to Monday 06:00 UTC,
+//!   [`turn_window`]) a type moves at most `turn_drift` (default
+//!   [`TURN_DRIFT_DEFAULT`] = 10) away from its value at the first tracked
+//!   battle of that turn ([`bound_turn`], [`load_turn_base`]).
 //! - **Never public**: tables `core.vt_rating` / `core.vt_rating_event`, read
 //!   by the bot plan and the Elo only (the public export does not read them).
 
@@ -44,6 +55,17 @@ pub const VT_SLOTS: usize = 32;
 pub const RATE_MAX: f64 = 50.0;
 /// Largest distance to the start value a table may allow.
 pub const MAX_DRIFT_MAX: f64 = 1000.0;
+/// Largest move of a type within one turn when the table names no
+/// `turn_drift` (security review 13.12.2026, M1). Why 10: one battle moves a
+/// type at most by its rate (a whole side of that type, result against an
+/// expectation of 0): 8 at the reference uncertainty, about 13 for the most
+/// uncertain types (`rate` 8 x sd 502 / 300). So one turn takes at most about
+/// one such battle's worth; 10 Elo of a type move the win chance of a side
+/// made of it by at most 1.4 percentage points. Two humans who arrange their
+/// results need 40 turns (40 weeks) for the full `max_drift` of 400, in plain
+/// sight of `core.vt_rating_event`; honest values still follow (they move
+/// both ways and slowly anyway).
+pub const TURN_DRIFT_DEFAULT: f64 = 10.0;
 
 /// Class of a VT type, the same as `sql/fork/k06_economy.sql` (a test
 /// compares both).
@@ -78,6 +100,9 @@ pub struct VtCombatConfig {
     pub rate_sd_ref: Option<f64>,
     /// Largest distance of a tracked value from its start value.
     pub max_drift: f64,
+    /// Largest move of a type within one turn ([`bound_turn`]; table key
+    /// `turn_drift`, default [`TURN_DRIFT_DEFAULT`]).
+    pub turn_drift: f64,
     /// W865: no start value and no tracked value beyond +-`cap`
     /// ([`VALUE_MAX`] when the table names none).
     pub cap: f64,
@@ -117,7 +142,8 @@ impl VtCombatConfig {
     /// Parse the section: `version`, `rate`, `max_drift`, one start value per
     /// class (`gen1`, `gen2_weak`, `gen2_strong`, `gen3`, `jar_n`,
     /// `jar_claim`, `prize`) and optional `types = [[type, value], ...]` for
-    /// single types.
+    /// single types. Optional `turn_drift` (0..[`MAX_DRIFT_MAX`], default
+    /// [`TURN_DRIFT_DEFAULT`]): the bound per turn ([`bound_turn`]).
     ///
     /// W865 (measured values, W853), all optional: `prior_tau` (spread of the
     /// types around their class), `<class>_sd` (uncertainty of the class
@@ -147,6 +173,10 @@ impl VtCombatConfig {
         let max_drift = num("max_drift")?;
         if !(0.0..=MAX_DRIFT_MAX).contains(&max_drift) {
             return Err(format!("vt_combat.max_drift must be in 0..{MAX_DRIFT_MAX}"));
+        }
+        let turn_drift = get_num("turn_drift")?.unwrap_or(TURN_DRIFT_DEFAULT);
+        if !(0.0..=MAX_DRIFT_MAX).contains(&turn_drift) {
+            return Err(format!("vt_combat.turn_drift must be in 0..{MAX_DRIFT_MAX}"));
         }
         let class_value = |c: VtClass| -> Result<f64, String> {
             let x = num(c.as_db())?;
@@ -225,7 +255,7 @@ impl VtCombatConfig {
         for s in &mut seeds {
             *s = s.clamp(-cap, cap);
         }
-        Ok(Self { version, rate, rate_sd_ref, max_drift, cap, seeds, sds })
+        Ok(Self { version, rate, rate_sd_ref, max_drift, turn_drift, cap, seeds, sds })
     }
 }
 
@@ -310,6 +340,32 @@ pub fn track(
         .collect()
 }
 
+/// The turn that holds `t` under the Steelbound rules: from the turn change
+/// (Monday 06:00 UTC) at or before `t` to the next one. The core serves every
+/// campaign of the instance and does not know a campaign's short test turns
+/// (`turn_minutes`); there the window stays the calendar turn (stricter).
+pub fn turn_window(t: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let end = super::takt::next_change_after(t);
+    (end - chrono::Duration::days(7), end)
+}
+
+/// The second barrier (security review 13.12.2026, M1), pure: no step ends
+/// more than `turn_drift` away from `turn_base`, the value of its type at the
+/// first tracked battle of the turn ([`load_turn_base`]). A value that is
+/// already outside that band (a late battle of an earlier turn) is never
+/// pushed further out; it may only move back towards the band.
+pub fn bound_turn(cfg: &VtCombatConfig, turn_base: &CombatValues, steps: Vec<VtStep>) -> Vec<VtStep> {
+    steps
+        .into_iter()
+        .map(|s| {
+            let base = turn_base.get(s.vt_type);
+            let lo = (base - cfg.turn_drift).min(s.before);
+            let hi = (base + cfg.turn_drift).max(s.before);
+            VtStep { after: s.after.clamp(lo, hi), ..s }
+        })
+        .collect()
+}
+
 // ---- Database (core) ----------------------------------------------------------
 
 /// The values in use (on a core connection): the start values of `cfg`,
@@ -327,6 +383,38 @@ pub async fn load_values(core: &mut PgConnection, cfg: &VtCombatConfig) -> Resul
         }
     }
     Ok(v)
+}
+
+/// The base of the per-turn bound for a battle fought at `fought_at` (on a
+/// core connection, under the Elo lock): per type the value before its first
+/// tracked battle of that turn ([`turn_window`], in the order the battles
+/// were applied), else the value in use (`current`). Read from
+/// `core.vt_rating_event`, so it needs no table of its own and is the same
+/// whatever process applies the battle.
+pub async fn load_turn_base(
+    core: &mut PgConnection,
+    cfg: &VtCombatConfig,
+    current: &CombatValues,
+    fought_at: DateTime<Utc>,
+) -> Result<CombatValues, sqlx::Error> {
+    let (from, to) = turn_window(fought_at);
+    let rows: Vec<(i16, f64)> = sqlx::query_as(
+        "SELECT DISTINCT ON (vt_type) vt_type, rating_before FROM vt_rating_event
+         WHERE seed_version = $1 AND fought_at >= $2 AND fought_at < $3
+         ORDER BY vt_type, vt_rating_event_id",
+    )
+    .bind(&cfg.version)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *core)
+    .await?;
+    let mut base = current.clone();
+    for (t, r) in rows {
+        if let Some(slot) = usize::try_from(t).ok().and_then(|t| base.values.get_mut(t)) {
+            *slot = r;
+        }
+    }
+    Ok(base)
 }
 
 /// Write the steps of one battle (inside the Elo transaction).

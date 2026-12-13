@@ -389,8 +389,10 @@ pub struct ScoredPilot {
 /// pilot without a known side is left out. W835: the bots of a counted bot
 /// result are fixed anchors with the strength of their plan (§12.1), their
 /// VT values count in the side's VT sum, and the plan id is kept.
-/// `fought_at` = the battle's first report. Err: why the battle cannot be
-/// rated.
+/// `fought_at` = the battle's first report. `human_paired` (M1, security
+/// review 13.12.2026): no bot party and humans on both sides; only then the
+/// battle moves the combat values of the VT types. Err: why the battle cannot
+/// be rated.
 pub fn rated_battle(
     battle_id: i64,
     fought_at: DateTime<Utc>,
@@ -447,7 +449,11 @@ pub fn rated_battle(
         (false, Some(w)) => EloOutcome::Won(present.iter().position(|s| *s == w).ok_or("winner_not_a_side")?),
         (false, None) => return Err("no_winner"),
     };
-    Ok(RatedBattle { battle_id, fought_at, plan_id: bots.map(|b| b.plan_id), sides, outcome })
+    // M1 (security review 13.12.2026): paired between humans = scored from
+    // two parties' reports (the caller rates scored battles only), no bot
+    // party, humans on both sides.
+    let human_paired = bots.is_none_or(|b| !b.bot_only) && sides.iter().all(|s| !s.humans.is_empty());
+    Ok(RatedBattle { battle_id, fought_at, plan_id: bots.map(|b| b.plan_id), sides, outcome, human_paired })
 }
 
 /// Apply the Elo of every battle marked 'due' (see `w829_battle_elo.sql`), in

@@ -96,6 +96,8 @@ mod meta_export_tests;
 mod pilot_view_tests;
 #[cfg(test)]
 mod trade_market_tests;
+#[cfg(test)]
+mod secrev_1213_tests;
 
 use crate::{
     client::{Client, ClientError, Faction, Language},

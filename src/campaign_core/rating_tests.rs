@@ -27,7 +27,7 @@ fn side(humans: &[Uuid], bots: u8, strength: Option<u16>) -> RatedSide {
 }
 
 fn battle(id: i64, at: DateTime<Utc>, a: RatedSide, b: RatedSide, outcome: Outcome) -> RatedBattle {
-    RatedBattle { battle_id: id, fought_at: at, plan_id: None, sides: [a, b], outcome }
+    RatedBattle { battle_id: id, fought_at: at, plan_id: None, sides: [a, b], outcome, human_paired: true }
 }
 
 fn established(rating: f64) -> PlayerRating {

@@ -730,6 +730,7 @@ async fn db_calibration_report_is_written_for_admins() {
             super::rating::RatedSide { humans: vec![], bots: 3, bot_strength: plan.sides[1].bot_strength, vt_sum: plan.sides[1].vt_sum, vt_types: Vec::new() },
         ],
         outcome: super::rating::Outcome::Won(0),
+        human_paired: false,
     };
     super::rating::apply_rated_battle(&core, table(), &battle).await.unwrap();
 

@@ -724,18 +724,22 @@ pub struct BattleBots {
     pub vt_sum: [i32; 2],
     /// W852: VT types of the bots per side (sorted), for the combat values.
     pub vt_types: [Vec<u16>; 2],
+    /// The bots were a party of the battle (`bot_result.bot_only`: no human
+    /// opponent; the result rests on the host's report alone). Such a battle
+    /// never moves the combat values (M1, security review 13.12.2026).
+    pub bot_only: bool,
 }
 
 /// The counted bot result of a battle.
 pub async fn counted_for(c: &mut PgConnection, battle_id: i64) -> Result<Option<BattleBots>, sqlx::Error> {
-    let row: Option<(i64, Uuid, String, String, Option<i16>, Option<i16>)> = sqlx::query_as(
-        "SELECT result_id, plan_id, side0::text, side1::text, strength0, strength1 FROM bot_result
+    let row: Option<(i64, Uuid, String, String, Option<i16>, Option<i16>, bool)> = sqlx::query_as(
+        "SELECT result_id, plan_id, side0::text, side1::text, strength0, strength1, bot_only FROM bot_result
          WHERE battle_id = $1 AND status = 'counted' LIMIT 1",
     )
     .bind(battle_id)
     .fetch_optional(&mut *c)
     .await?;
-    let Some((result_id, plan_id, s0, s1, st0, st1)) = row else { return Ok(None) };
+    let Some((result_id, plan_id, s0, s1, st0, st1, bot_only)) = row else { return Ok(None) };
     let bots: Vec<(i16, i16)> = sqlx::query_as("SELECT side, vt_type FROM bot_result_bot WHERE result_id = $1 ORDER BY side, vt_type")
         .bind(result_id)
         .fetch_all(&mut *c)
@@ -759,5 +763,6 @@ pub async fn counted_for(c: &mut PgConnection, battle_id: i64) -> Result<Option<
         strength: [0, 1].map(|i| if count[i] > 0 { strength[i] } else { None }),
         vt_sum,
         vt_types,
+        bot_only,
     }))
 }

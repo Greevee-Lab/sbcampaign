@@ -92,6 +92,23 @@ pub struct RatedBattle {
     pub plan_id: Option<Uuid>,
     pub sides: [RatedSide; 2],
     pub outcome: Outcome,
+    /// The result is paired between humans (security review 13.12.2026, M1):
+    /// scored from the reports of two parties, no bot party (the bots of a
+    /// counted bot result fought beside humans, `bot_result.bot_only` false).
+    /// Set by the source ([`super::battle::rated_battle`]); only such a
+    /// battle with humans on both sides moves the combat values
+    /// ([`Self::tracks_combat_values`]).
+    pub human_paired: bool,
+}
+
+impl RatedBattle {
+    /// Does this battle move the combat values of the VT types? Only a paired
+    /// battle with humans on both sides: a bot battle rests on the host's
+    /// report alone, and the values are global (every player's bot plan and
+    /// expectation use them). The players' Elo counts every rated battle.
+    pub fn tracks_combat_values(&self) -> bool {
+        self.human_paired && self.sides.iter().all(|s| !s.humans.is_empty())
+    }
 }
 
 /// Rating of one player.
@@ -327,11 +344,16 @@ pub async fn apply_rated_battle(core: &PgPool, table: &StrengthTable, battle: &R
         None => None,
     };
     let updates = rate_battle(table, battle, &before, values.as_ref())?;
-    if let (Some(cfg), Some(v)) = (&table.vt_combat, &values) {
+    // Security review 13.12.2026 (M1): the combat values follow only paired
+    // battles with humans on both sides, and at most `turn_drift` per turn.
+    if let (Some(cfg), Some(v)) = (&table.vt_combat, &values)
+        && battle.tracks_combat_values()
+    {
         let e0 = battle_expectation(table, battle, &before, Some(v));
         let types = [battle.sides[0].vt_types.as_slice(), battle.sides[1].vt_types.as_slice()];
         let members = [0, 1].map(|i| battle.sides[i].humans.len() + usize::from(battle.sides[i].bots));
-        let steps = vt_combat::track(cfg, v, types, members, e0, battle.outcome);
+        let base = vt_combat::load_turn_base(&mut *tx, cfg, v, battle.fought_at).await?;
+        let steps = vt_combat::bound_turn(cfg, &base, vt_combat::track(cfg, v, types, members, e0, battle.outcome));
         vt_combat::apply_steps(&mut *tx, cfg, battle.battle_id, battle.fought_at, e0, &steps).await?;
     }
     for u in &updates {

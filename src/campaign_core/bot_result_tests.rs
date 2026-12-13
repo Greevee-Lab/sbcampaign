@@ -265,9 +265,11 @@ fn bot_result_elo_with_bot_anchors() {
         strength: [Some(100), Some(100)],
         vt_sum: [60, 20],
         vt_types: [vec![7, 7, 7], vec![0, 0]],
+        bot_only: true,
     };
     let b = battle::rated_battle(1, at, Some("hsd"), false, &pilots, Some(&bots)).unwrap();
     assert_eq!(b.plan_id, Some(Uuid::from_u128(42)));
+    assert!(!b.human_paired && !b.tracks_combat_values(), "M1: a bot party never moves the combat values");
     // Sides in the order HSD, PRF whatever the plan's order.
     assert_eq!((b.sides[0].humans.clone(), b.sides[0].bots, b.sides[0].bot_strength), (vec![HOST], 2, Some(100)));
     assert_eq!((b.sides[1].humans.len(), b.sides[1].bots, b.sides[1].bot_strength), (0, 3, Some(100)));
@@ -603,6 +605,22 @@ async fn db_bot_result_single_host_cannot_farm() {
         .await
         .unwrap();
     assert_eq!(events, 7);
+    // M1 (security review 13.12.2026): the bots had VT types, yet no battle of
+    // the farm (neither under nor over the cap) moved the combat values.
+    let bot_vts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bot_result_bot b JOIN bot_result r ON r.result_id = b.result_id WHERE r.battle_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_one(&mut *c)
+    .await
+    .unwrap();
+    assert!(bot_vts > 0, "the farm's bots have VT types");
+    let moved: i64 = sqlx::query_scalar("SELECT count(*) FROM vt_rating_event WHERE battle_id = ANY($1)")
+        .bind(&ids)
+        .fetch_one(&core)
+        .await
+        .unwrap();
+    assert_eq!(moved, 0, "bot battles never move the combat values");
     tx.rollback().await.unwrap();
 }
 

@@ -50,11 +50,18 @@ points = [
 # Nachfuehrung je gewertetem Gefecht: Seite i um (Ergebnis - Erwartung), je Typ anteilig (Mitglieder des Typs /
 # Mitglieder der Seite) mal Rate des Typs = rate x Unsicherheit / rate_sd_ref (unsichere Typen folgen schneller,
 # Vitzh bleibt 0), hoechstens max_drift vom Startwert und cap von 0 entfernt. Werte in core.vt_rating, nie oeffentlich.
+# Sicherheitspruefung 13.12. (M1): nachgefuehrt wird nur aus gepaarten Gefechten mit Menschen auf beiden Seiten (Bot-
+# Gefechte beruhen allein auf der Meldung des Hosts), und je Turn (Mo 06:00 UTC bis Mo 06:00 UTC) und Typ hoechstens
+# turn_drift vom Wert vor dem ersten Gefecht des Turns (zweite Schranke gegen Absprachen zweier Menschen): ein Gefecht
+# bewegt einen Typ hoechstens um seine Rate (8 bei Referenz-Unsicherheit, rund 13 bei den unsichersten Typen), 10 Elo
+# eines Typs verschieben die Siegchance einer Seite aus ihm um hoechstens 1,4 Prozentpunkte; max_drift 400 braucht so
+# mindestens 40 Turns. Fehlt der Schluessel, gilt 10.
 [vt_combat]
 version = "w853-w865-2026-12-12"
 rate = 8
 rate_sd_ref = 300
 max_drift = 400
+turn_drift = 10
 cap = 600
 prior_tau = 420
 gen1 = 11

@@ -119,6 +119,7 @@ fn expectation_uses_combat_values() {
         plan_id: None,
         sides: [side(vec![me], 2, vec![0, 6, 6]), side(vec![], 3, vec![0, 0, 0])],
         outcome: Outcome::Won(0),
+        human_paired: false,
     };
     let e = rating::battle_expectation(t, &b, &HashMap::new(), None);
     assert!((e - win_chance(x)).abs() < 1e-12, "{e}");
@@ -185,7 +186,9 @@ fn tracking_is_damped_zero_sum_and_deterministic() {
     assert!(a.values.iter().zip(c.seeds.iter()).all(|(x, s)| (x - s).abs() <= 400.0));
 }
 
-/// The Elo transaction tracks the combat values once per battle, by version.
+/// The Elo transaction tracks the combat values once per battle, by version
+/// (M1, security review 13.12.2026: a paired battle with humans on both
+/// sides, bounded per turn).
 #[tokio::test]
 async fn db_combat_values_tracked_with_the_elo() {
     let Some(pool) = test_pool().await else { return };
@@ -196,7 +199,10 @@ async fn db_combat_values_tracked_with_the_elo() {
     t.vt_combat.as_mut().unwrap().version = version.clone();
     let cfgv = t.vt_combat.clone().unwrap();
     let me = uid();
-    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(me).execute(&core).await.unwrap();
+    let you = uid();
+    for p in [me, you] {
+        sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(p).execute(&core).await.unwrap();
+    }
     let side = |humans: Vec<Uuid>, bots: u8, types: Vec<u16>| RatedSide { humans, bots, bot_strength: (bots > 0).then_some(100), vt_sum: 0, vt_types: types };
     // Own battle ids too: the core is not rolled back between runs.
     let (hi, lo) = me.as_u64_pair();
@@ -205,8 +211,9 @@ async fn db_combat_values_tracked_with_the_elo() {
         battle_id: base + id,
         fought_at: utc(2027, 1, 4, 12, 0) + Duration::minutes(id),
         plan_id: None,
-        sides: [side(vec![me], 2, vec![0, 0, 7]), side(vec![], 3, vec![15, 15, 15])],
+        sides: [side(vec![me], 2, vec![0, 0, 7]), side(vec![you], 2, vec![15, 15, 15])],
         outcome: o,
+        human_paired: true,
     };
     let mut conn = core.acquire().await.unwrap();
     let before = vt_combat::load_values(&mut conn, &cfgv).await.unwrap();
@@ -214,7 +221,8 @@ async fn db_combat_values_tracked_with_the_elo() {
     let b1 = battle(1, Outcome::Won(0));
     let e0 = rating::battle_expectation(&t, &b1, &HashMap::new(), None);
     assert!(matches!(rating::apply_rated_battle(&core, &t, &b1).await.unwrap(), rating::Applied::Rated(_)));
-    let want = track(&cfgv, &before, [&[0, 0, 7], &[15, 15, 15]], [3, 3], e0, Outcome::Won(0));
+    // Both battles are in one turn: the bound per turn starts from `before`.
+    let want = vt_combat::bound_turn(&cfgv, &before, track(&cfgv, &before, [&[0, 0, 7], &[15, 15, 15]], [3, 3], e0, Outcome::Won(0)));
     let after = vt_combat::load_values(&mut conn, &cfgv).await.unwrap();
     for s in &want {
         assert_eq!(after.get(s.vt_type), s.after, "type {}", s.vt_type);
@@ -231,9 +239,14 @@ async fn db_combat_values_tracked_with_the_elo() {
     assert_eq!(vt_combat::load_values(&mut conn, &cfgv).await.unwrap(), after);
     // The next battle starts from the tracked values.
     let b2 = battle(2, Outcome::Won(1));
-    let e1 = rating::battle_expectation(&t, &b2, &HashMap::from([(me, rating_of(&core, me).await)]), Some(&after));
+    let e1 = rating::battle_expectation(
+        &t,
+        &b2,
+        &HashMap::from([(me, rating_of(&core, me).await), (you, rating_of(&core, you).await)]),
+        Some(&after),
+    );
     rating::apply_rated_battle(&core, &t, &b2).await.unwrap();
-    let want = track(&cfgv, &after, [&[0, 0, 7], &[15, 15, 15]], [3, 3], e1, Outcome::Won(1));
+    let want = vt_combat::bound_turn(&cfgv, &before, track(&cfgv, &after, [&[0, 0, 7], &[15, 15, 15]], [3, 3], e1, Outcome::Won(1)));
     let again = vt_combat::load_values(&mut conn, &cfgv).await.unwrap();
     for s in &want {
         assert_eq!(again.get(s.vt_type), s.after, "type {}", s.vt_type);

@@ -253,7 +253,10 @@ async fn db_w865_tracking_with_the_elo() {
     t.vt_combat.as_mut().unwrap().version = version.clone();
     let cfgv = t.vt_combat.clone().unwrap();
     let me = uid();
-    sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(me).execute(&core).await.unwrap();
+    let you = uid();
+    for p in [me, you] {
+        sqlx::query("INSERT INTO core.player (player_id) VALUES ($1)").bind(p).execute(&core).await.unwrap();
+    }
     let (hi, lo) = me.as_u64_pair();
     let battle_id = (((hi & 0xFFFF_FFFF) << 12) | ((lo & 0xFF) << 4)) as i64 + 1;
     let side = |humans: Vec<Uuid>, bots: u8, types: Vec<u16>| RatedSide { humans, bots, bot_strength: (bots > 0).then_some(100), vt_sum: 0, vt_types: types };
@@ -261,12 +264,14 @@ async fn db_w865_tracking_with_the_elo() {
         battle_id,
         fought_at: t0(),
         plan_id: None,
-        sides: [side(vec![me], 2, vec![0, 27, 27]), side(vec![], 3, vec![15, 15, 7])],
+        sides: [side(vec![me], 2, vec![0, 27, 27]), side(vec![you], 2, vec![15, 15, 7])],
         outcome: Outcome::Won(0),
+        human_paired: true,
     };
     let e0 = rating::battle_expectation(&t, &b, &HashMap::new(), None);
     assert!(matches!(rating::apply_rated_battle(&core, &t, &b).await.unwrap(), rating::Applied::Rated(_)));
-    let want = track(&cfgv, &CombatValues::seeds(&cfgv), [&[0, 27, 27], &[7, 15, 15]], [3, 3], e0, Outcome::Won(0));
+    let seeds = CombatValues::seeds(&cfgv);
+    let want = vt_combat::bound_turn(&cfgv, &seeds, track(&cfgv, &seeds, [&[0, 27, 27], &[7, 15, 15]], [3, 3], e0, Outcome::Won(0)));
     let mut conn = core.acquire().await.unwrap();
     let after = vt_combat::load_values(&mut conn, &cfgv).await.unwrap();
     for s in &want {
