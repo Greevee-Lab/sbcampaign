@@ -665,7 +665,10 @@ Check locally: `curl -s http://127.0.0.1:47104/v1/campaigns` on the server.
 `tools/timelapse.py` plays a whole season in time lapse against a server of
 its own and ends with GREEN (exit 0) or RED (exit 1; exit 2 = could not be
 set up). It never touches a running instance: it creates a throw-away
-PostgreSQL cluster on 127.0.0.1 (`initdb`, `pg_ctl`, deleted at the end),
+PostgreSQL cluster on 127.0.0.1 (`initdb`, `pg_ctl`, deleted at the end;
+no connection before that cluster runs, so a failed start, e.g. the port
+taken by another server, creates or drops nothing there; `--db` only
+`[a-z0-9_]{1,40}`),
 applies `sql/fork/migrations.list`, writes test keys and a configuration with
 every campaign rule into a temporary directory, starts the release binary on
 loopback ports and drives it with 20 to 40 synthetic pilots ("TL...", account

@@ -99,15 +99,31 @@ def log(msg):
 
 
 # ============================================================ PostgreSQL
-class Pg:
-    """Throw-away PostgreSQL cluster on 127.0.0.1 (initdb + pg_ctl) or an existing server."""
+DB_NAME = re.compile(r"^[a-z0-9_]{1,40}$")
 
-    def __init__(self, bin_dir, workdir, port, db, own_cluster):
+
+def db_name(s):
+    """argparse type of --db: only [a-z0-9_], 1..40 characters (security review 13.12.2026, H1)."""
+    if not DB_NAME.match(s):
+        raise argparse.ArgumentTypeError("database name must match ^[a-z0-9_]{1,40}$")
+    return s
+
+
+class Pg:
+    """Throw-away PostgreSQL cluster on 127.0.0.1 (initdb + pg_ctl) in the work directory.
+
+    Security review 13.12.2026 (H1): every connection goes to this cluster only. Before
+    `start` succeeded (and after `stop`) no psql runs, so a failed start (port taken by
+    another server) never creates, migrates or drops anything on a foreign PostgreSQL.
+    """
+
+    def __init__(self, bin_dir, workdir, port, db):
+        if not DB_NAME.match(db):
+            raise SetupError("invalid database name: %r" % db)
         self.bin = bin_dir
         self.dir = os.path.join(workdir, "pgdata")
         self.port = port
         self.db = db
-        self.own = own_cluster
         self.user = "sbcampaign"
         self.started = False
         self.lock = threading.Lock()
@@ -125,8 +141,6 @@ class Pg:
         return e
 
     def start(self):
-        if not self.own:
-            return
         out = subprocess.run([self.exe("initdb"), "-D", self.dir, "-U", self.user, "-A", "trust", "-E", "UTF8",
                               "--no-locale"], capture_output=True, text=True)
         if out.returncode != 0:
@@ -144,12 +158,14 @@ class Pg:
         self.started = True
 
     def stop(self):
-        if self.own and self.started:
+        if self.started:
             subprocess.run([self.exe("pg_ctl"), "-D", self.dir, "-m", "fast", "-w", "stop"], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
             self.started = False
 
     def psql(self, args, stdin=None, db=None):
+        if not self.started:
+            raise SetupError("the throw-away cluster is not running: no connection to 127.0.0.1:%d" % self.port)
         cmd = [self.exe("psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", str(self.port),
                "-U", self.user, "-d", db or self.db] + args
         with self.lock:
@@ -176,10 +192,13 @@ class Pg:
         return r[0][0] if r and r[0] else None
 
     def createdb(self):
-        self.psql(["-c", "CREATE DATABASE %s" % self.db], db="postgres")
+        self.psql(["-c", 'CREATE DATABASE "%s"' % self.db], db="postgres")
 
     def dropdb(self):
-        self.psql(["-c", "DROP DATABASE IF EXISTS %s" % self.db], db="postgres")
+        """Drop the run's database, only on the own cluster while it runs."""
+        if not self.started:
+            return
+        self.psql(["-c", 'DROP DATABASE IF EXISTS "%s"' % self.db], db="postgres")
 
     def migrate(self, sql_dir):
         """Apply sql/fork/migrations.list like deploy/server/migrate.sh (same table fork_migrations)."""
@@ -1947,7 +1966,7 @@ def main():
     ap.add_argument("--pg-bin", default=os.environ.get("PG_BIN", "/usr/lib/postgresql/16/bin"),
                     help="directory of initdb, pg_ctl and psql")
     ap.add_argument("--pg-port", type=int, default=55843, help="port of the throw-away cluster (127.0.0.1)")
-    ap.add_argument("--db", default="core_test_w843")
+    ap.add_argument("--db", default="core_test_w843", type=db_name, help="database name, [a-z0-9_]{1,40}")
     ap.add_argument("--base-port", type=int, default=55850, help="original protocol; +1 gateway, +2 Core API (127.0.0.1)")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--start-turn", type=int, default=1, help="first turn of round 1 (shorter test runs)")
@@ -1976,7 +1995,7 @@ def main():
     own_workdir = a.workdir is None
     a.workdir = a.workdir or tempfile.mkdtemp(prefix="sbc-timelapse-")
     os.makedirs(a.workdir, exist_ok=True)
-    pg = Pg(a.pg_bin, a.workdir, a.pg_port, a.db, own_cluster=True)
+    pg = Pg(a.pg_bin, a.workdir, a.pg_port, a.db)
     server = None
     run = None
     code = 2
@@ -2045,7 +2064,9 @@ def main():
             server.stop()
         if run is not None:
             summary(run, usage, now() - t_start, code, a)
-        if not a.keep:
+        # Only the own cluster, and only when it was started (H1): pg_ctl start fails when
+        # another server holds the port, and that server must never be touched.
+        if not a.keep and pg.started:
             try:
                 pg.dropdb()
             except Exception:
