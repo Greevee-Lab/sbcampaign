@@ -9,7 +9,7 @@ matches) and the pilot files stay as they are. `sbcampaign <config>
 
 ```
 <out_dir>/<campaign>.json                                   schema 1, current round (unchanged)
-<out_dir>/<campaign>/pilots/<slug>.json                     schema 1, pilot files (unchanged)
+<out_dir>/<campaign>/pilots/<slug>.json                     schema 1, pilot files (W875: also for the pilots the war leaderboards name)
 <out_dir>/<campaign>/war/index.json                         schema 2, list of the wars
 <out_dir>/<campaign>/war/<n>/war.json                       schema 2, war n, rewritten on every export while it runs
 <out_dir>/<campaign>/war/rounds/season-<s>-round-<r>.json   schema 2, one finished round, written once
