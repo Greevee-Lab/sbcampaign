@@ -52,6 +52,8 @@ pub(super) const KEYS: &[&str] = &[
     "vt", "top_vts", "vts_since",
     // W835: a battle whose stats were not booked (unpaired, annulled, bots only).
     "unrated",
+    // W875: profiles outside the full ranking list (name and slug only).
+    "profiles",
 ];
 
 /// Keys of a pilot file (W527).
@@ -148,6 +150,8 @@ pub(super) fn snapshot() -> Snapshot {
         side_vts: Vec::new(),
         vt_rows: Vec::new(),
         vt_rows_complete: true,
+        season_pilots: Vec::new(),
+        war_pilots: Vec::new(),
     }
 }
 
@@ -465,7 +469,11 @@ fn public_document_size_is_bounded() {
         .collect();
     let doc = build(&c, &snap, &mut Placeholders::new(&[1u8; 32], ""));
     let bytes = render(&doc).unwrap();
-    assert!(bytes.len() < MAX_BYTES / 2, "{} bytes", bytes.len());
+    // W875: the profiles outside the list (name and slug) come on top, at most MAX_PROFILES.
+    assert_eq!(doc["profiles"].as_array().unwrap().len(), MAX_PROFILES);
+    let extra = serde_json::to_vec(&doc["profiles"]).unwrap().len();
+    assert!(extra < MAX_PROFILES * 64, "{extra} bytes");
+    assert!(bytes.len() - extra < MAX_BYTES / 2, "{} bytes", bytes.len());
 
     // Worst case of every list at its upper bound: longest names, large values, both periods.
     let root: toml::Table = r#"
@@ -576,6 +584,15 @@ fn public_document_size_is_bounded() {
     // stay in this extreme case (W529 without VTs: 8); matches give way first.
     assert!(kept >= 5, "the largest configuration still shows {kept} matches");
     eprintln!("worst case: {kept} of 50 matches kept");
+    // W875: 750 pilots of the round beyond the list: profiles as far as they
+    // fit next to the first matches, each with its file.
+    let prof = doc["profiles"].as_array().unwrap().len();
+    eprintln!("worst case: {prof} of {MAX_PROFILES} profiles outside the list kept");
+    assert_eq!(files.len(), 250 + prof);
+    let both = doc["pilots"].as_array().unwrap().iter().chain(doc["profiles"].as_array().unwrap());
+    let slugs: HashSet<&str> = both.map(|p| p["slug"].as_str().unwrap()).collect();
+    assert_eq!(slugs.len(), files.len(), "slugs unique over both lists");
+    assert!(files.iter().all(|(s, _)| slugs.contains(s.as_str())), "a file only for an indexed profile");
     assert_eq!(doc["pilots"].as_array().unwrap().len(), 250);
     assert_eq!(doc["turns"].as_array().unwrap().len(), 8);
     let bytes = render(&doc).expect("the largest configuration fits the size limit");
@@ -588,8 +605,13 @@ fn public_document_size_is_bounded() {
     let (dflt, _) = build_all(&PublicConfig::from_toml(&root).unwrap(), &snap, &mut Placeholders::new(&[1u8; 32], ""));
     assert_eq!(dflt["matches"].as_array().unwrap().len(), 30, "the default list lengths keep every match");
     let n = render(&dflt).unwrap().len();
-    assert!(n < MAX_BYTES * 80 / 100, "{n} bytes");
-    eprintln!("worst case with the default list lengths: {n} bytes");
+    // W875: the profiles outside the list (here 800 pilots of the round beyond
+    // it) use that room; they give way before the document grows too large.
+    let extra = serde_json::to_vec(&dflt["profiles"]).unwrap().len();
+    assert_eq!(dflt["profiles"].as_array().unwrap().len(), MAX_PROFILES);
+    assert!(n - extra < MAX_BYTES * 80 / 100, "{n} bytes");
+    assert!(n < MATCH_FIT_BYTES, "{n} bytes");
+    eprintln!("worst case with the default list lengths: {n} bytes ({extra} bytes profiles)");
     let rendered = render_pilots(&files).expect("every pilot file fits its limit");
     let largest = rendered.iter().map(|(_, b)| b.len()).max().unwrap();
     assert!(largest < MAX_PILOT_BYTES / 4, "{largest} bytes");
@@ -1300,7 +1322,16 @@ async fn db_public_export_hides_banned_suspended_and_annulled() {
     let fav: i64 = snap.sector_counts.iter().filter(|c| c.0 == a.0).map(|c| c.3).sum();
     assert_eq!(fav, 2);
     let (_, files) = build_all(&c, &snap, &mut Placeholders::new(&[3u8; 32], "test"));
-    assert_eq!(files.len(), 2);
+    // W875: a file for both listed pilots; the season profiles of the other
+    // tests on this database come on top, never one of a hidden player.
+    for p in pilots {
+        assert!(files.iter().any(|(s, _)| p["slug"] == s.as_str()), "{p}");
+    }
+    let season: HashSet<Uuid> = snap.season_pilots.iter().map(|p| p.player).collect();
+    assert!(season.contains(&a.0) && season.contains(&n.0));
+    for h in [b.0, s.0, x.0] {
+        assert!(!season.contains(&h), "hidden or annulled pilot in the season list");
+    }
     for (_, f) in &files {
         let t = serde_json::to_string(f).unwrap();
         assert_no_ids(&t, &[a.0, a.1, n.0, n.1, b.0, b.1, s.0, s.1, x.0, x.1]);
@@ -1565,4 +1596,243 @@ async fn db_public_trend_bot_results_skip_suspended_identities() {
     let snap = collect(&pool, 10, Some(round)).await.expect("collect");
     let rb = &snap.sides["rb"];
     assert_eq!((rb.last_24h, rb.prev_24h), (60, 0), "only the bot result of the open identity");
+}
+
+// ---- W875: profiles over the change of the round --------------------------
+
+fn war_entry(war: i32, n: u128, name: Option<&str>, side: &str, points: i64) -> WarEntry {
+    WarEntry {
+        war,
+        pilot: super::meta_export::WarPilot {
+            player: uid(n),
+            name: name.map(str::to_owned),
+            side: Some(side.to_owned()),
+            points,
+            kills: points / 100,
+            deaths: 1,
+            wins: 1,
+            sorties: 2,
+        },
+        faction: Some(side.to_owned()),
+    }
+}
+
+/// The war leaderboards of `war.json` for the sums in `snap` (same names object).
+fn war_board_names(c: &PublicConfig, snap: &Snapshot, war: i32, names: &mut Placeholders) -> HashSet<String> {
+    use super::meta_export::{Header, WarStats, build_war};
+    use super::meta_store::WarRow;
+    let stats = WarStats {
+        pilots: snap.war_pilots.iter().filter(|w| w.war == war).map(|w| w.pilot.clone()).collect(),
+        vts: Vec::new(),
+        battles: 0,
+    };
+    let side_names = ["HSD".to_owned(), "PRF".to_owned(), "RB".to_owned()];
+    let h = Header { campaign: &c.campaign, name: &c.name, side_names: &side_names, now: snap.now };
+    let row = WarRow { war, started_at: snap.now, ended_at: None, winner: None };
+    let map = super::meta_map::MetaMap::hai_shi_dao();
+    let doc = build_war(&h, map, &row, &[], None, &stats, names, c.leaderboard_size);
+    let mut out = HashSet::new();
+    for (_, board) in doc["leaderboards"].as_object().unwrap() {
+        for p in board.as_array().unwrap() {
+            out.insert(p["pilot"].as_str().unwrap().to_owned());
+        }
+    }
+    out
+}
+
+/// A new round has begun: nobody has played in it yet. The pilots of the
+/// season and of the war leaderboards keep their profile (same slug as
+/// before), with empty round values; the war values stay in `war.json`, and
+/// every name its leaderboards show has a profile to link to.
+#[test]
+fn public_profiles_survive_the_round_change() {
+    let c = cfg(); // leaderboard_size 3
+    // The last round: Ace One, the unnamed pilot and Dee are listed.
+    let before = snapshot();
+    let (doc0, _) = build_all(&c, &before, &mut Placeholders::new(&[7u8; 32], &c.season));
+    let slug_before = |name: &str| {
+        doc0["pilots"].as_array().unwrap().iter().find(|p| p["pilot"] == name).map(|p| p["slug"].as_str().unwrap().to_owned())
+    };
+
+    let mut snap = snapshot();
+    snap.period = Period { round: 2, turn: 1, ends_at: snap.period.ends_at };
+    snap.standings.clear();
+    snap.battles.clear();
+    snap.season_pilots = vec![
+        SeasonPilot { player: uid(1), name: Some("Ace One".into()), faction: Some("hsd".into()), points: 900 },
+        SeasonPilot { player: uid(2), name: None, faction: Some("prf".into()), points: 800 },
+        SeasonPilot { player: uid(4), name: Some("Dee".into()), faction: Some("hsd".into()), points: 900 },
+    ];
+    // War 1: Ace One and War Wolf lead HSD; Low Rider is fourth in HSD and
+    // outside the overall top 3: on no leaderboard, so no profile.
+    snap.war_pilots = vec![
+        war_entry(1, 1, Some("Ace One"), "hsd", 5000),
+        war_entry(1, 10, Some("War Wolf"), "hsd", 4000),
+        war_entry(1, 4, Some("Dee"), "hsd", 3000),
+        war_entry(1, 11, Some("Low Rider"), "hsd", 10),
+        war_entry(1, 12, None, "prf", 2000),
+        war_entry(1, 13, Some("Rb One"), "rb", 1000),
+    ];
+    let mut names = Placeholders::new(&[7u8; 32], &c.season);
+    let (doc, files) = build_all(&c, &snap, &mut names);
+    let text = String::from_utf8(render(&doc).unwrap()).unwrap();
+    assert_no_ids(&text, &(1..=13u128).map(uid).collect::<Vec<_>>());
+    let mut found = BTreeSet::new();
+    keys(&doc, &mut found);
+    assert!(found.iter().all(|k| KEYS.contains(&k.as_str())), "{found:?}");
+
+    assert!(doc["pilots"].as_array().unwrap().is_empty(), "nobody ranked in the new round");
+    let profiles = doc["profiles"].as_array().unwrap();
+    let shown: Vec<&str> = profiles.iter().map(|p| p["pilot"].as_str().unwrap()).collect();
+    // Season first (kill points, then name), then the war leaderboards.
+    assert_eq!(shown[..2], ["Ace One", "Dee"]);
+    assert!(shown[2].starts_with("Pilot #"), "{shown:?}");
+    let unnamed_war = shown.iter().filter(|n| n.starts_with("Pilot #")).count();
+    assert_eq!(unnamed_war, 2, "the unnamed season pilot and the unnamed PRF war pilot: {shown:?}");
+    for n in ["War Wolf", "Rb One"] {
+        assert!(shown.contains(&n), "{n} is on a war leaderboard: {shown:?}");
+    }
+    assert!(!shown.contains(&"Low Rider"), "no leaderboard, no profile");
+    assert_eq!(profiles.len(), 6);
+    for p in profiles {
+        assert_eq!(p.as_object().unwrap().len(), 2, "name and slug only: {p}");
+    }
+    // The same slug as in the last round's list.
+    for name in ["Ace One", "Dee"] {
+        let now = profiles.iter().find(|p| p["pilot"] == name).unwrap()["slug"].as_str().unwrap();
+        assert_eq!(Some(now.to_owned()), slug_before(name), "{name}");
+    }
+
+    // A file per profile: round values empty, no turn, no history or battles.
+    assert_eq!(files.len(), profiles.len());
+    for (slug, bytes) in render_pilots(&files).unwrap() {
+        let t = String::from_utf8(bytes).unwrap();
+        assert_no_ids(&t, &(1..=13u128).map(uid).collect::<Vec<_>>());
+        let v: Value = serde_json::from_str(&t).unwrap();
+        let mut found = BTreeSet::new();
+        keys(&v, &mut found);
+        assert!(found.iter().all(|k| PILOT_KEYS.contains(&k.as_str())), "{found:?}");
+        assert_eq!(v["slug"], slug.as_str());
+        assert_eq!(v["period"]["round"], 2);
+        assert!(v["round"].as_object().unwrap().values().all(|x| x == 0), "{slug}: {}", v["round"]);
+        assert_eq!(v["turn"], Value::Null);
+        for k in ["history", "battles", "vts", "awards", "killed_by_type"] {
+            assert_eq!(v[k], serde_json::json!([]), "{slug} {k}");
+        }
+        assert!(profiles.iter().any(|p| p["slug"] == slug.as_str() && p["pilot"] == v["pilot"]));
+    }
+    let ace = &files.iter().find(|(s, _)| s == "ace-one").unwrap().1;
+    assert_eq!(ace["side"], "hsd");
+
+    // War values: every name of the war leaderboards (same names object as
+    // the export) has a profile, so the Hall of Fame links all of them.
+    let boards = war_board_names(&c, &snap, 1, &mut names);
+    assert!(!boards.contains("Low Rider"));
+    for n in &boards {
+        assert!(shown.contains(&n.as_str()), "{n} on a war leaderboard without a profile: {shown:?}");
+    }
+}
+
+/// W875: the order when the profiles are cut: pilots of the round beyond the
+/// list, then the season by kill points, then the war leaderboards (latest
+/// war first); at most MAX_PROFILES.
+#[test]
+fn public_profiles_order_and_limit() {
+    let c = PublicConfig { ranking_pilots: 1, ..cfg() };
+    let mut snap = snapshot();
+    snap.season_pilots = (100..100 + MAX_PROFILES as u128 + 50)
+        .map(|n| SeasonPilot { player: uid(n), name: Some(format!("Season {n}")), faction: Some("rb".into()), points: n as i64 })
+        .collect();
+    snap.war_pilots = vec![war_entry(7, 5000, Some("Warrior"), "hsd", 100)];
+    let (doc, files) = build_all(&c, &snap, &mut Placeholders::new(&[7u8; 32], &c.season));
+    assert_eq!(doc["pilots"].as_array().unwrap().len(), 1);
+    let profiles = doc["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), MAX_PROFILES);
+    assert_eq!(files.len(), 1 + MAX_PROFILES);
+    // The five other pilots of the round come first, with their round values.
+    let round_names: Vec<&str> = profiles[..5].iter().map(|p| p["pilot"].as_str().unwrap()).collect();
+    assert!(round_names.contains(&"Dee") && round_names.contains(&"Eve"), "{round_names:?}");
+    let dee = &files.iter().find(|(s, _)| s == "dee").unwrap().1;
+    assert_eq!(dee["round"]["points"], 900, "a pilot of the round keeps the round values");
+    // Then the season, most kill points first; the weakest season pilots and the war-only pilot are cut.
+    assert_eq!(profiles[5]["pilot"], format!("Season {}", 100 + MAX_PROFILES + 49));
+    assert!(!profiles.iter().any(|p| p["pilot"] == "Warrior" || p["pilot"] == "Season 100"));
+}
+
+/// W875 with the database: the profile set of a new round (nothing played in
+/// it yet) holds the pilots of the season and of the war leaderboards, never
+/// a banned or suspended pilot; the war values come out unchanged.
+#[tokio::test]
+async fn db_public_profiles_after_the_round_change() {
+    let Some(pool) = test_pool().await else { return };
+    // Schema meta is global: hold the lock of the meta tests and empty it.
+    let _m = super::meta_export_tests::META_DB.lock().await;
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    let round = 2000 + (fresh() % 28000) as i16;
+    let tag = fresh() % 100_000;
+    let ace = format!("Prof Ace {tag}");
+    let wolf = format!("Prof Wolf {tag}");
+    let ban = format!("Prof Ban {tag}");
+    let sus = format!("Prof Sus {tag}");
+    let a = player(&pool, "hsd", Some(&ace), false, false).await;
+    let w = player(&pool, "prf", Some(&wolf), false, false).await;
+    let b = player(&pool, "hsd", Some(&ban), true, false).await;
+    let s = player(&pool, "prf", Some(&sus), false, true).await;
+    let st = |kp: i64| [10, 20, 3, kp, 1, 1, 1, 0, 0, 0];
+    // The last round: the ace and both hidden pilots played; the wolf only in the war.
+    result(&pool, a, round, 1, 0, "hsd", st(500), 200, false).await;
+    result(&pool, b, round, 1, 0, "hsd", st(900), 900, false).await;
+    result(&pool, s, round, 1, 1, "prf", st(800), 800, false).await;
+    sqlx::query("INSERT INTO meta.war (war) VALUES (1)").execute(&pool).await.unwrap();
+    for (p, side, points) in [(a.0, "hsd", 5000i64), (w.0, "prf", 4000), (b.0, "hsd", 9000), (s.0, "prf", 8000)] {
+        sqlx::query(
+            "INSERT INTO meta.war_pilot (war, player, side, points, kills, deaths, wins, sorties) VALUES (1, $1, $2, $3, 9, 2, 3, 4)",
+        )
+        .bind(p)
+        .bind(side)
+        .bind(points)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // The new round: nothing played yet.
+    let c = cfg();
+    let mut snap = collect(&pool, c.battles, Some(round + 1)).await.expect("collect");
+    assert!(snap.standings.is_empty());
+    let season: HashSet<Uuid> = snap.season_pilots.iter().map(|p| p.player).collect();
+    assert!(season.contains(&a.0) && !season.contains(&w.0));
+    let war: HashSet<Uuid> = snap.war_pilots.iter().map(|e| e.pilot.player).collect();
+    assert_eq!(war, HashSet::from([a.0, w.0]), "hidden pilots are left out of the war sums");
+    for h in [b.0, s.0] {
+        assert!(!season.contains(&h), "hidden pilot in the season list");
+    }
+    let ace_war = snap.war_pilots.iter().find(|e| e.pilot.player == a.0).unwrap();
+    assert_eq!((ace_war.pilot.points, ace_war.pilot.kills, ace_war.pilot.sorties), (5000, 9, 4));
+    assert_eq!(ace_war.faction.as_deref(), Some("hsd"));
+    // Only this test's pilots (other tests share the season of this database).
+    let mine = [a.0, w.0, b.0, s.0];
+    snap.season_pilots.retain(|p| mine.contains(&p.player));
+    let mut names = Placeholders::new(&[3u8; 32], "test");
+    let (doc, files) = build_all(&c, &snap, &mut names);
+    let text = String::from_utf8(render(&doc).unwrap()).unwrap();
+    assert_no_ids(&text, &[a.0, a.1, w.0, w.1, b.0, b.1, s.0, s.1]);
+    for hidden in [&ban, &sus] {
+        assert!(!text.contains(hidden.as_str()), "{hidden} must not appear");
+    }
+    let shown: Vec<&str> = doc["profiles"].as_array().unwrap().iter().map(|p| p["pilot"].as_str().unwrap()).collect();
+    assert_eq!(shown, [ace.as_str(), wolf.as_str()]);
+    assert_eq!(files.len(), 2);
+    for (_, f) in &files {
+        assert_eq!(f["round"]["points"], 0);
+        assert_eq!(f["history"], serde_json::json!([]));
+    }
+    // war.json from the same data lists exactly these two.
+    let stats = super::meta_store::war_stats(&pool, 1, &HashMap::new()).await.unwrap();
+    let mut on_board: Vec<String> = stats.pilots.iter().map(|p| p.name.clone().unwrap_or_default()).collect();
+    on_board.sort();
+    let mut want = vec![ace.clone(), wolf.clone()];
+    want.sort();
+    assert_eq!(on_board, want);
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }

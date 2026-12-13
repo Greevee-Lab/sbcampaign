@@ -18,6 +18,13 @@
 //! - Never: XUIDs, player ids, identity ids, provider ids, account names,
 //!   pilot data, addresses.
 //! - Banned accounts, suspended identities and annulled results are left out.
+//! - W875: pilot files (profiles) exist for the listed pilots (`pilots[]`)
+//!   and, indexed by name and slug in `profiles[]`, for the other pilots of
+//!   the season and the pilots the war leaderboards name (`war.json`), so a
+//!   profile survives the change of the round; same fields, empty round
+//!   values when the pilot has not played in the round. At most
+//!   `MAX_PROFILES`; they give way (least relevant first) before the
+//!   document outgrows its limit.
 //! - One `REPEATABLE READ READ ONLY` transaction: a consistent snapshot that
 //!   cannot write.
 //!
@@ -66,6 +73,8 @@ pub const MATCH_ROWS: usize = 1200;
 pub const MATCH_WINDOW_SECS: i64 = 120;
 /// W529: `matches[]` gives way (oldest first) when the document would grow past this.
 pub const MATCH_FIT_BYTES: usize = MAX_BYTES * 95 / 100;
+/// W875: `matches[]` keeps this many entries before `profiles[]` gives way.
+pub const FIT_MIN_MATCHES: usize = 5;
 /// W531: results read for `killed_by_type` (only since the VT recording began).
 pub const VT_ROWS: usize = 20_000;
 /// W531: VT names longer than this are cut (the longest in the catalog has 17).
@@ -82,6 +91,9 @@ pub const PILOT_BATTLES: usize = 10;
 pub const MAX_SLUG: usize = 40;
 /// Hard size limit of one pilot file.
 pub const MAX_PILOT_BYTES: usize = 64 * 1024;
+/// W875: most profiles outside the full ranking list (`profiles[]`, one
+/// pilot file each): pilots of the season and of the war leaderboards.
+pub const MAX_PROFILES: usize = 500;
 /// Award categories in the order of the `awards` table (`rank1..rank4`,
 /// upstream `give_turn_award.sql`): 1 weapon accuracy (stat1/stat2, at least
 /// 50 shots in the turn), 2 kill points (stat4 > 0; the game files it under
@@ -294,6 +306,27 @@ pub struct TurnRow {
     pub stats: [i64; 10],
 }
 
+/// W875: a pilot with values in the current season (`leaderboard`, any
+/// round of the season). Gets a profile even in a round without missions.
+#[derive(Debug, Clone)]
+pub struct SeasonPilot {
+    pub player: Uuid,
+    pub name: Option<String>,
+    /// The side of the account now (as `Standing::faction`).
+    pub faction: Option<String>,
+    /// Kill points of the season (order of the profiles when they are cut).
+    pub points: i64,
+}
+
+/// W875: the sums of one pilot in one war (`meta.war_pilot`) with the side of
+/// the account now; the pilots the war's leaderboards name get a profile.
+#[derive(Debug, Clone)]
+pub struct WarEntry {
+    pub war: i32,
+    pub pilot: super::meta_export::WarPilot,
+    pub faction: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SideCounts {
     pub enlisted: i64,
@@ -338,6 +371,10 @@ pub struct Snapshot {
     /// at most `VT_ROWS`), grouped like `matches[]` for `killed_by_type`.
     pub vt_rows: Vec<Battle>,
     pub vt_rows_complete: bool,
+    /// W875: every pilot with values in the current season.
+    pub season_pilots: Vec<SeasonPilot>,
+    /// W875: the war sums of every war (hidden players left out).
+    pub war_pilots: Vec<WarEntry>,
 }
 
 /// Players that never appear: banned accounts and players with a suspended identity.
@@ -609,6 +646,41 @@ pub async fn collect(pool: &PgPool, battles: usize, round: Option<i16>) -> Resul
             (rows, complete)
         }
     };
+    // W875: pilots with values in the season (the leaderboard holds the
+    // rounds of the current season) and the war sums, so profiles survive the
+    // change of the round. Hidden players are left out as everywhere.
+    let season_sums = (1..=10).map(|i| format!("SUM(l.stat{i}) <> 0")).collect::<Vec<_>>().join(" OR ");
+    let rows: Vec<(Uuid, Option<String>, Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT l.xuid, d.name, a.faction::text, coalesce(SUM(l.stat4), 0)::bigint
+         FROM public.leaderboard l
+         LEFT JOIN public.accounts a ON a.xuid = l.xuid
+         LEFT JOIN core.display_name d ON d.player_id = l.xuid
+         WHERE l.xuid NOT IN {HIDDEN}
+         GROUP BY l.xuid, d.name, a.faction
+         HAVING {season_sums}"
+    )))
+    .fetch_all(&mut *tx)
+    .await?;
+    let season_pilots =
+        rows.into_iter().map(|(player, name, faction, points)| SeasonPilot { player, name, faction, points }).collect();
+    let rows: Vec<(i32, Uuid, Option<String>, String, i64, i64, i64, i64, i64, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT p.war, p.player, d.name, p.side, p.points, p.kills, p.deaths, p.wins, p.sorties, a.faction::text
+             FROM meta.war_pilot p
+             LEFT JOIN core.display_name d ON d.player_id = p.player
+             LEFT JOIN public.accounts a ON a.xuid = p.player
+             WHERE p.player NOT IN {HIDDEN}"
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+    let war_pilots = rows
+        .into_iter()
+        .map(|(war, player, name, side, points, kills, deaths, wins, sorties, faction)| WarEntry {
+            war,
+            pilot: super::meta_export::WarPilot { player, name, side: Some(side), points, kills, deaths, wins, sorties },
+            faction,
+        })
+        .collect();
     tx.rollback().await?;
     Ok(Snapshot {
         now,
@@ -631,6 +703,8 @@ pub async fn collect(pool: &PgPool, battles: usize, round: Option<i16>) -> Resul
         side_vts,
         vt_rows,
         vt_rows_complete,
+        season_pilots,
+        war_pilots,
     })
 }
 
@@ -996,10 +1070,17 @@ pub fn group_matches(rows: &[Battle], window: chrono::Duration, complete: bool) 
 /// Shorten `matches[]` (oldest first) until the rendered document fits `limit`
 /// bytes; the other lists stay as they are.
 pub fn fit_matches(doc: &mut Value, limit: usize) {
+    fit_list(doc, "matches", limit, 0);
+}
+
+/// Shorten the list `key` from its end (matches: the oldest; W875 profiles:
+/// the least relevant) until the rendered document fits `limit` bytes or the
+/// list is down to `keep` entries.
+pub fn fit_list(doc: &mut Value, key: &str, limit: usize, keep: usize) {
     // Rendered size: compact JSON plus the final newline (`render`).
     let mut size = serde_json::to_vec(doc).map(|v| v.len() + 1).unwrap_or(0);
-    let Some(m) = doc.get_mut("matches").and_then(Value::as_array_mut) else { return };
-    while size > limit {
+    let Some(m) = doc.get_mut(key).and_then(Value::as_array_mut) else { return };
+    while size > limit && m.len() > keep {
         let Some(last) = m.pop() else { return };
         // The entry and the comma before it (none for the only entry).
         size -= serde_json::to_vec(&last).map(|v| v.len()).unwrap_or(0) + usize::from(!m.is_empty());
@@ -1019,6 +1100,8 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     everyone.extend(snap.turn_rows.iter().map(|r| r.player));
     everyone.extend(snap.pilot_battles.iter().map(|b| b.player));
     everyone.extend(snap.match_rows.iter().map(|b| b.player));
+    everyone.extend(snap.season_pilots.iter().map(|p| p.player));
+    everyone.extend(snap.war_pilots.iter().map(|w| w.pilot.player));
     names.assign(&everyone);
     let minute = |t: DateTime<Utc>| ts(t - chrono::Duration::seconds(t.timestamp().rem_euclid(60)));
     // Everyone has a number now: read-only from here on.
@@ -1129,6 +1212,12 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     // Full ranking list: every ranked pilot (up to `ranking_pilots`) with the
     // round and the current turn, so the page can rank any category and side.
     let listed = ranking_selection(&rows.iter().map(|(_, s)| *s).collect::<Vec<_>>(), cfg.ranking_pilots);
+    // W875: profiles also outside the full ranking list, so they survive the
+    // change of the round (the round's list starts empty): pilots of the
+    // round beyond `ranking_pilots`, of the season, and the pilots the war
+    // leaderboards name (the Hall of Fame links them). Most relevant first,
+    // at most `MAX_PROFILES`.
+    let profile_only = profile_selection(cfg, snap, &rows, &listed, names);
     // W527: slugs (profile links) for the listed pilots, unique in the document.
     let slugs: HashMap<Uuid, String> = assign_slugs(
         &rows
@@ -1136,6 +1225,7 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
             .enumerate()
             .filter(|(i, _)| listed.contains(i))
             .map(|(_, (n, s))| (s.player, n.clone(), clean_name(s.name.as_deref()).is_none()))
+            .chain(profile_only.iter().map(|p| (p.player, p.shown.clone(), p.placeholder)))
             .collect::<Vec<_>>(),
     );
     let mut turn_names: HashMap<Uuid, String> = rows.iter().map(|(n, s)| (s.player, n.clone())).collect();
@@ -1467,12 +1557,12 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     for &(player, t, driven, lost, wins, kills, points) in &snap.pilot_vts {
         own_vts.entry(player).or_default().push((t, driven, lost, wins, kills, points));
     }
-    let mut pilot_docs: Vec<(String, Value)> = Vec::new();
-    for (i, (n, s)) in rows.iter().enumerate() {
-        if !listed.contains(&i) {
-            continue;
-        }
-        let mut hist: Vec<&TurnRow> = snap.turn_rows.iter().filter(|r| r.player == s.player).collect();
+    // One pilot file. W875: `standing` None = no missions in this round yet
+    // (a profile of the season or a war): empty round values.
+    let pilot_doc = |player: Uuid, n: &str, faction: Option<&str>, standing: Option<&Standing>| -> (String, Value) {
+        let zero = [0i64; 10];
+        let (stats, turn_stats) = standing.map_or((&zero, &zero), |s| (&s.stats, &s.turn_stats));
+        let mut hist: Vec<&TurnRow> = snap.turn_rows.iter().filter(|r| r.player == player).collect();
         hist.sort_by_key(|r| r.turn);
         let history: Vec<Value> = hist
             .iter()
@@ -1484,14 +1574,14 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
             })
             .collect();
         let battles: Vec<Value> =
-            snap.pilot_battles.iter().filter(|b| b.player == s.player).take(PILOT_BATTLES).map(battle_json).collect();
+            snap.pilot_battles.iter().filter(|b| b.player == player).take(PILOT_BATTLES).map(battle_json).collect();
         let awards: Vec<Value> = awards_of
-            .get(&s.player)
+            .get(&player)
             .map(|a| a.iter().map(|&(t, c, r)| json!({"turn": t, "category": AWARD_CATEGORIES[c], "rank": r})).collect())
             .unwrap_or_default();
         // Most driven first; on a tie more wins, then the name.
         let mut mine: Vec<(String, i64, i64, i64, i64, i64)> = own_vts
-            .get(&s.player)
+            .get(&player)
             .map(|v| v.iter().map(|&(t, d, l, w, k, p)| (vt_name(t), d, l, w, k, p)).collect())
             .unwrap_or_default();
         mine.sort_by(|a, b| b.1.cmp(&a.1).then(b.3.cmp(&a.3)).then(a.0.cmp(&b.0)));
@@ -1501,11 +1591,11 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
             .map(|(n, d, l, w, k, p)| json!({"vt": n, "driven": d, "lost": l, "wins": w, "kills": k, "points": p}))
             .collect();
         let mut kt: Vec<(String, i64)> =
-            killed.get(&s.player).map(|m| m.iter().map(|(&t, &n)| (vt_name(t), n)).collect()).unwrap_or_default();
+            killed.get(&player).map(|m| m.iter().map(|(&t, &n)| (vt_name(t), n)).collect()).unwrap_or_default();
         kt.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let killed_types: Vec<Value> = kt.iter().map(|(n, k)| json!({"vt": n, "kills": k})).collect();
-        let slug = slugs[&s.player].clone();
-        pilot_docs.push((
+        let slug = slugs[&player].clone();
+        (
             slug.clone(),
             json!({
                 "schema": SCHEMA,
@@ -1513,18 +1603,33 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
                 "period": {"round": period.round, "turn": period.turn},
                 "pilot": n,
                 "slug": slug,
-                "side": s.faction.as_deref().filter(|f| side_index(f).is_some()),
-                "round": stat_block(&s.stats),
-                "turn": if s.turn_stats.iter().any(|&v| v != 0) { stat_block(&s.turn_stats) } else { Value::Null },
+                "side": faction.filter(|f| side_index(f).is_some()),
+                "round": stat_block(stats),
+                "turn": if turn_stats.iter().any(|&v| v != 0) { stat_block(turn_stats) } else { Value::Null },
                 "history": history,
-                "favorite_sector": fav.get(&s.player).map(|&(n, i)| json!({"sector": i, "battles": n})),
+                "favorite_sector": fav.get(&player).map(|&(n, i)| json!({"sector": i, "battles": n})),
                 "vts": vts,
                 "favorite_vt": favorite_vt,
                 "killed_by_type": killed_types,
                 "battles": battles,
                 "awards": awards,
             }),
-        ));
+        )
+    };
+    let mut pilot_docs: Vec<(String, Value)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| listed.contains(i))
+        .map(|(_, (n, s))| pilot_doc(s.player, n, s.faction.as_deref(), Some(s)))
+        .collect();
+    // W875: the profiles outside `pilots[]` (a pilot of the round beyond the
+    // list keeps the round values), indexed in `profiles[]`.
+    let standing_of: HashMap<Uuid, &Standing> = rows.iter().map(|(_, s)| (s.player, *s)).collect();
+    let mut profiles: Vec<Value> = Vec::with_capacity(profile_only.len());
+    for p in &profile_only {
+        let doc = pilot_doc(p.player, &p.shown, p.faction.as_deref(), standing_of.get(&p.player).copied());
+        profiles.push(json!({"pilot": p.shown, "slug": doc.0}));
+        pilot_docs.push(doc);
     }
 
     let turn_minutes = cfg.turn_length.as_secs() / 60;
@@ -1545,6 +1650,8 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
         "sectors": sectors,
         "leaderboards": boards,
         "pilots": pilots,
+        // W875: profiles of pilots outside `pilots[]` (season, war leaderboards).
+        "profiles": profiles,
         "battles": battles,
         "matches": matches,
         // W531: the VT of a battle is known from this day on (UTC); null = not yet.
@@ -1558,7 +1665,14 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
         "awards": {"categories": AWARD_CATEGORIES, "per_turn": AWARD_PLACES, "turns": closed},
     });
     let mut doc = doc;
+    // W875: the matches give way first, down to `FIT_MIN_MATCHES`; then the
+    // profiles outside the list (least relevant first, their files with
+    // them); then the rest of the matches.
+    let listed_files = pilot_docs.len() - profile_only.len();
+    fit_list(&mut doc, "matches", MATCH_FIT_BYTES, FIT_MIN_MATCHES);
+    fit_list(&mut doc, "profiles", MATCH_FIT_BYTES, 0);
     fit_matches(&mut doc, MATCH_FIT_BYTES);
+    pilot_docs.truncate(listed_files + doc["profiles"].as_array().map_or(0, Vec::len));
     (doc, pilot_docs)
 }
 
@@ -1600,6 +1714,75 @@ pub fn ranking_selection(standings: &[&Standing], max: usize) -> HashSet<usize> 
     // `standings` comes sorted by kill points: the index breaks ties.
     order.sort_by_key(|&i| (best[i], i));
     order.into_iter().take(max).collect()
+}
+
+/// W875: a profile outside the full ranking list (`profiles[]`).
+#[derive(Debug, Clone)]
+pub struct ProfileOnly {
+    pub player: Uuid,
+    pub shown: String,
+    pub placeholder: bool,
+    pub faction: Option<String>,
+}
+
+/// W875: the pilots that get a profile without a place in `pilots[]`, most
+/// relevant first, at most `MAX_PROFILES`: (1) pilots of the round beyond
+/// `ranking_pilots` (by kill points), (2) the other pilots of the season (by
+/// kill points of the season), (3) pilots the leaderboards of a war name (the
+/// latest war first, then the best place). Hidden players never reach the
+/// snapshot. Ties: the shown name.
+pub fn profile_selection(
+    cfg: &PublicConfig,
+    snap: &Snapshot,
+    rows: &[(String, &Standing)],
+    listed: &HashSet<usize>,
+    names: &Placeholders,
+) -> Vec<ProfileOnly> {
+    let shown = |player: &Uuid, name: Option<&str>| match clean_name(name) {
+        Some(n) => (n, false),
+        None => (names.label(player), true),
+    };
+    let in_list: HashSet<Uuid> = rows.iter().enumerate().filter(|(i, _)| listed.contains(i)).map(|(_, (_, s))| s.player).collect();
+    // player -> (priority, shown name, placeholder, side now)
+    let mut best: HashMap<Uuid, ((u8, i64, i64), String, bool, Option<String>)> = HashMap::new();
+    let mut offer = |player: Uuid, key: (u8, i64, i64), name: Option<&str>, faction: Option<&str>| {
+        if in_list.contains(&player) {
+            return;
+        }
+        match best.get_mut(&player) {
+            Some(e) if e.0 <= key => {}
+            Some(e) => e.0 = key,
+            None => {
+                let (n, ph) = shown(&player, name);
+                best.insert(player, (key, n, ph, faction.map(str::to_owned)));
+            }
+        }
+    };
+    for (i, (_, s)) in rows.iter().enumerate() {
+        offer(s.player, (0, i as i64, 0), s.name.as_deref(), s.faction.as_deref());
+    }
+    for p in &snap.season_pilots {
+        offer(p.player, (1, -p.points, 0), p.name.as_deref(), p.faction.as_deref());
+    }
+    let mut by_war: HashMap<i32, Vec<&WarEntry>> = HashMap::new();
+    for w in &snap.war_pilots {
+        by_war.entry(w.war).or_default().push(w);
+    }
+    for (war, entries) in &by_war {
+        let pilots: Vec<super::meta_export::WarPilot> = entries.iter().map(|w| w.pilot.clone()).collect();
+        let of: HashMap<Uuid, &WarEntry> = entries.iter().map(|w| (w.pilot.player, *w)).collect();
+        for (player, place) in super::meta_export::board_players(&pilots, names, cfg.leaderboard_size) {
+            let w = of[&player];
+            offer(player, (2, -i64::from(*war), place as i64), w.pilot.name.as_deref(), w.faction.as_deref());
+        }
+    }
+    let mut out: Vec<((u8, i64, i64), ProfileOnly)> = best
+        .into_iter()
+        .map(|(player, (key, shown, placeholder, faction))| (key, ProfileOnly { player, shown, placeholder, faction }))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.shown.cmp(&b.1.shown)).then(a.1.player.cmp(&b.1.player)));
+    out.truncate(MAX_PROFILES);
+    out.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Serialize with the size limit (compact: the file is for programs, and the
@@ -1740,11 +1923,12 @@ pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::e
     write_atomic(&path, &bytes)?;
     let (_, removed) = sync_pilot_files(&dir, &pilot_files)?;
     eprintln!(
-        "public export: {} round {} turn {}, {} pilots, {} battles, {} matches, {} bytes; pilot files {} ({} written, {} removed)",
+        "public export: {} round {} turn {}, {} pilots, {} profiles outside the list, {} battles, {} matches, {} bytes; pilot files {} ({} written, {} removed)",
         cfg.campaign,
         snap.period.round,
         snap.period.turn,
         snap.standings.len(),
+        doc["profiles"].as_array().map_or(0, Vec::len),
         snap.battles.len(),
         doc["matches"].as_array().map_or(0, Vec::len),
         bytes.len(),

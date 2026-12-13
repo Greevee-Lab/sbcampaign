@@ -147,14 +147,45 @@ fn head(h: &Header, kind: &str) -> Map<String, Value> {
     m
 }
 
-fn leaderboards(stats: &WarStats, names: &Placeholders, size: usize) -> Value {
+/// War pilots under their shown names in the order of the war leaderboards:
+/// points, then kills, then the name.
+fn ranked<'a>(pilots: &'a [WarPilot], names: &Placeholders) -> Vec<(String, &'a WarPilot)> {
     let shown = |p: &WarPilot| public::clean_name(p.name.as_deref()).unwrap_or_else(|| names.label(&p.player));
-    let mut rows: Vec<(String, &WarPilot)> = stats.pilots.iter().map(|p| (shown(p), p)).collect();
+    let mut rows: Vec<(String, &WarPilot)> = pilots.iter().map(|p| (shown(p), p)).collect();
     rows.sort_by(|a, b| b.1.points.cmp(&a.1.points).then(b.1.kills.cmp(&a.1.kills)).then(a.0.cmp(&b.0)));
+    rows
+}
+
+/// One board: all pilots (`None`) or those of one side, at most `size`.
+fn board_rows<'r, 'a>(
+    rows: &'r [(String, &'a WarPilot)],
+    filter: Option<&'r str>,
+    size: usize,
+) -> impl Iterator<Item = &'r (String, &'a WarPilot)> {
+    rows.iter().filter(move |(_, p)| filter.is_none_or(|f| p.side.as_deref() == Some(f))).take(size)
+}
+
+/// W875: the players a war's leaderboards name (overall and per side, the
+/// same selection as `war.json`). Their profiles stay after a round change,
+/// so the names in the Hall of Fame keep their links.
+pub fn board_players(pilots: &[WarPilot], names: &Placeholders, size: usize) -> Vec<(Uuid, usize)> {
+    let rows = ranked(pilots, names);
+    let mut out: std::collections::HashMap<Uuid, usize> = Default::default();
+    for filter in std::iter::once(None).chain(SIDES.iter().map(|s| Some(*s))) {
+        for (i, (_, p)) in board_rows(&rows, filter, size).enumerate() {
+            let best = out.entry(p.player).or_insert(i + 1);
+            *best = (*best).min(i + 1);
+        }
+    }
+    let mut v: Vec<(Uuid, usize)> = out.into_iter().collect();
+    v.sort();
+    v
+}
+
+fn leaderboards(stats: &WarStats, names: &Placeholders, size: usize) -> Value {
+    let rows = ranked(&stats.pilots, names);
     let board = |filter: Option<&str>| -> Vec<Value> {
-        rows.iter()
-            .filter(|(_, p)| filter.is_none_or(|f| p.side.as_deref() == Some(f)))
-            .take(size)
+        board_rows(&rows, filter, size)
             .enumerate()
             .map(|(i, (n, p))| {
                 json!({
