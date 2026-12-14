@@ -258,6 +258,12 @@ only be read while the round's season runs. An archive written after a
 season reset (export not run in time) keeps the meta part and has empty
 campaign fields.
 
+W880 addendum 7: `pilots_withdrawn: true` (otherwise absent) marks an
+archive of an earlier season that named a pilot hidden since (see
+"Rewritten files"): its pilot parts are withdrawn (`leaderboards` `null`,
+`matches` empty, `turns[].pilot` `null`); the board, the sectors and the
+totals stay.
+
 ## Leaderboards (W880 addendum 6)
 
 The website's leaderboards (W888) filter by war, round, turn and side with
@@ -266,10 +272,10 @@ the same columns on every level. Every level has a file of the same format
 
 | Level | File | Written |
 |---|---|---|
-| turn | `rounds/season-<s>-round-<r>/turn-<t>.json` | once, when the turn is decided; never changed afterwards |
-| round | `rounds/season-<s>-round-<r>/leaderboard.json` | once, when the round is finished (as the round archive) |
-| war | `<n>/leaderboard.json` | with `war.json` on every export while the war runs, a last time when it has ended |
-| running turn, running round | `live/turn.json`, `live/round.json` | on every export while a turn runs |
+| turn | `rounds/season-<s>-round-<r>/turn-<t>.json` | once, when the turn is decided; afterwards only in the two cases of "Rewritten files" |
+| round | `rounds/season-<s>-round-<r>/leaderboard.json` | once, when the round is finished (as the round archive); then as the turn files |
+| war | `<n>/leaderboard.json` | with `war.json` on every export while the war runs, a last time when it has ended; then as the turn files |
+| running turn, running round | `live/turn.json`, `live/round.json` | on every export while a turn runs; removed (with every page) while none runs, the links in `index.json` `live` are `null` then |
 
 | Field | Content |
 |---|---|
@@ -280,24 +286,24 @@ the same columns on every level. Every level has a file of the same format
 | `pilots_total`, `page_size` | pilots in the whole list (all pages), pilots per page (300) |
 | `totals` | `pilots`, `battles` (booked battles summed over the pilots), `war_points` |
 | `awards` | `categories` (`["accuracy", "kill_points", "win_rate", "base_captures"]`, as schema 1), `per_turn` (places per category and turn, 10) |
-| `pilots[]` | every pilot of the level, ranked by `points`, then `kills`, then the shown name; see below |
+| `pilots[]` | every pilot of the level, ranked by `points`, then `kills` (both descending); see below |
 
 `pilots[]` (the same keys on every level):
 
 | Key | Content |
 |---|---|
-| `rank` | place in the whole list, 1..n |
-| `side_rank` | place among the pilots of the same side, `null` without a side |
+| `rank` | place in the whole list (competition ranking, W880 addendum 7): equal `points` and `kills` share the place, the next place skips (1, 1, 3). Within a shared place the rows keep a fixed order (the server's player order, never the name: a new name never moves a row) |
+| `side_rank` | the same among the pilots of the same side (1, 1, 3 within the side), `null` without a side |
 | `pilot` | display name or `Pilot #NNNN` (as schema 1) |
 | `side` | turn: the side of the pilot's most played missions in it; round and war: of the latest turn with one; `null` (missions outside the three sides only) |
 | `points`, `kills`, `deaths`, `sorties`, `wins`, `hits`, `shots`, `base_captures`, `capture_count`, `tippings` | the ten sums of the game's rankings (schema 1 `pilots[].round`): kill points, kills, deaths, missions, mission victories, hits and shots (accuracy = hits / shots), base captures, captures, tip-overs |
 | `war_points` | the pilot's contribution to the mission score: the booked war points of the pilot's own mission reports |
 | `battles` | booked battles (the results that count for the rankings) |
-| `best_streak` | longest run of won battles in order (a battle is won when its mission was won), across turn boundaries |
+| `best_streak` | longest run of won battles in order (a battle is won when its mission was won), across turn boundaries; addendum 7: never across a week whose pilots are not known (`pilot_weeks` < `weeks`), the run ends there |
 | `top_vt` | most driven VT of the booked battles (equal: the lower type), `null` without a known VT |
 | `awards` | per category (`awards.categories`) the turns with an award place (1..10), recomputed like schema 1 `awards`; summed over the turns of the level |
 | `award_firsts` | of those, the first places |
-| `award_places` | turn files only: the place per category or `null` |
+| `award_places` | turn files (also `live/turn.json`) only: the place per category or `null` |
 
 Source: only verified results, nothing estimated. At every turn change the
 server stores one row per pilot of the decided turn (`meta.turn_pilot`,
@@ -314,6 +320,32 @@ after the deploy.
 
 Sizes: a row is about 330 bytes (at most ~530), a page of 300 stays below
 the 256 KiB limit.
+
+### Rewritten files (W880 addendum 7)
+
+The turn and round leaderboards, the round archives and the leaderboard and
+`war.json` of an ended war are immutable with exactly two bounded
+exceptions. The server keeps per written file the players it contains and
+the decided turns it covers (`meta.public_file`, internal, never exported)
+and writes the file again on the next export when
+
+1. **a pilot in it is hidden now** (banned account, suspended identity):
+   the file is built again without the pilot (hidden pilots never appear
+   publicly). An archive of an earlier season can no longer be built (the
+   season reset removed its campaign data): its pilot parts are withdrawn
+   (`pilots_withdrawn`, see the archive);
+2. **a result of one of its turns was annulled after the turn was decided**
+   (`gateway_annul.sql`): the server computes the stored pilots of that turn
+   again from the remaining results (and takes the annulled stats off the
+   war sums of `war.json`); the turn file, the round leaderboard, the war
+   leaderboard, the round archive (running season) and the `war.json` of an
+   ended war covering that turn are written again. Awards already handed
+   out stay as they were (as schema 1).
+
+Nothing else changes such a file: a new display name, for example, shows
+in the running war's files only. A rewritten file keeps its path; clients
+that cache it should revalidate (`generated_at` changes). Pages beyond a
+rewritten list's new count are removed.
 
 Examples (synthetic pilots, test `meta_export_example_leaderboards`):
 `testdata/schema2/leaderboard-turn.json` (a turn file with `award_places`),

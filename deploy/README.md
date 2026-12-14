@@ -51,7 +51,7 @@ database work runs inside the services below.
 | `steelcore-restore` | oneshot, by hand | restore a decrypted dump from the drop folder |
 | `steelcore-annul` | oneshot, by hand | annul the reported results of one identity (request file) |
 | `steelcore-status` + `.timer` | oneshot, every 10 min | database ping, migrations, newest backup, fingerprints |
-| `steelcore-public` + `.timer` | oneshot, every 2 min | public campaign data of the production database (read only, see "Public campaign data") |
+| `steelcore-public` + `.timer` | oneshot, every 2 min | public campaign data of the production database (reads only; W880 addendum 7: writes `meta.public_file`, the bookkeeping of its own files; see "Public campaign data") |
 | `steelcore-calibration` + `.timer` | oneshot, weekly Monday 06:30 UTC | calibration report of the bot plans into the status directory (admin only, 0640; FORK.md "Internal Elo and bot plans") |
 
 The original protocol listens on loopback only (`bind_ip = "127.0.0.1"`): it
@@ -458,7 +458,8 @@ pg_restore -d <db> meta-before-w880-<db>.dump
 
 and `deploy/deploy.sh --rollback <release before W880>` (starts it again).
 Deleting the `fork_migrations` row makes a later W880 deploy migrate again.
-(With addendum 6 also delete the row `fork/w880_leaderboards.sql`.)
+(With addendum 6 also delete the row `fork/w880_leaderboards.sql`, with
+addendum 7 `fork/w880_public_files.sql`.)
 
 **Leaderboards (W880 addendum 6).** `sql/fork/w880_leaderboards.sql` (a
 `once` migration, schema `meta` only, additive): `meta.turn.pilots`
@@ -472,6 +473,22 @@ below `war/`: `rounds/season-<s>-round-<r>/` (a directory per round with
 `leaderboard*.json` and `turn-<t>*.json`), `<n>/leaderboard*.json` and
 `live/`; whatever serves `war/` must serve these paths too (docs/SCHEMA2.md
 "Leaderboards", "Serving").
+
+**Rewritten files (W880 addendum 7).** `sql/fork/w880_public_files.sql` (a
+`once` migration after `w880_leaderboards.sql`; schema `meta` plus one
+partial index on `public.gateway_result`): `meta.public_file` (per written
+file below `war/`: its players, the turns it covers and their revision),
+`meta.turn.pilots_rev` (default 0) and `meta.turn_annulled` (the annulled
+ledger rows already reflected in a decided turn; filled once with every
+annulled row of the latest season's decided turns). Back up `meta` before the
+deploy as above (`pg_dump -n meta`); the way back is the same (also delete
+the `fork_migrations` row `fork/w880_public_files.sql`). After the deploy the
+first export writes every turn and round leaderboard once more (they have no
+record yet) and records them; a round archive of an earlier season is only
+recorded, unless one of the pilots of its wars is hidden now: then its pilot
+parts are withdrawn (docs/SCHEMA2.md "Rewritten files"). **The export writes
+one table now**: `meta.public_file` (upserts after a file is written); its
+reads stay as before (read-only snapshots).
 
 ## Annul results
 
@@ -490,6 +507,21 @@ bash deploy/deploy.sh --annul steelcore steelbound 4242 apply suspend
 its log.) Running it again takes nothing back twice. Awards already handed
 out at a turn or round end are not recomputed. Reinstate a suspended identity
 with the Core API (`AdminService.SetIdentitySuspended`).
+
+The war's own records (W880 addendum 7): the annulment corrects
+`public.leaderboard` and the war tide at once. Turns of the running season
+that were decided before it are corrected by the next run of the turn job
+(`steelcore`, `leaderboard::refresh_annulled`, journal line `war: N decided
+turn(s) computed again after an annulment`): the stored pilots of those turns
+(`meta.turn_pilot`) are computed again from the remaining results and the
+annulled stats come off the war sums (`meta.war_pilot`, never below zero).
+The next export then writes the affected files again: the turn files, the
+round leaderboard, the war leaderboard, the round archive (running season)
+and the `war.json` of an ended war (docs/SCHEMA2.md "Rewritten files"). Not
+corrected: the VT mix of a war (`meta.war_vt`, side totals only), the
+decided board (turns already decided by the war tide stay decided) and turns
+of an earlier season. With `suspend` the pilot is hidden as well and leaves
+every public file at the next export.
 
 ## Campaign off (emergency)
 
