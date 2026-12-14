@@ -1040,7 +1040,7 @@ pub struct ExportStats {
 
 /// The players a round archive written before addendum 7 (no record) may
 /// name: the pilots of its wars and its stored turns, hidden ones included.
-async fn archive_players(pool: &PgPool, turns: &[(DecidedTurn, Board, Board)]) -> Result<Vec<Uuid>, sqlx::Error> {
+async fn unrecorded_archive_players(pool: &PgPool, turns: &[(DecidedTurn, Board, Board)]) -> Result<Vec<Uuid>, sqlx::Error> {
     let wars: Vec<i32> = turns.iter().map(|(t, _, _)| t.war).collect();
     let ends: Vec<DateTime<Utc>> = turns.iter().map(|(t, _, _)| t.turn_end).collect();
     sqlx::query_scalar(
@@ -1150,7 +1150,7 @@ pub async fn export(
                 // those of its wars and turns.
                 let players = match files.get(&rel) {
                     Some(r) => r.players.clone(),
-                    None => archive_players(pool, &turns).await?,
+                    None => unrecorded_archive_players(pool, &turns).await?,
                 };
                 if !files.any_hidden(&players) {
                     files.record(pool, &rel, players, ends).await?;
@@ -1170,10 +1170,7 @@ pub async fn export(
                 let doc = public::build_for_archive(cfg, &snap, names);
                 let vts: Vec<(String, String, i64)> =
                     snap.side_vts.iter().map(|(f, t, n)| (f.clone(), public::vt_display_name(&snap.vt_names, *t), *n)).collect();
-                let mut players = public::snapshot_players(&snap);
-                players.sort();
-                players.dedup();
-                (doc, vts, players)
+                (doc, vts, public::archive_players(&snap))
             } else {
                 (Value::Null, Vec::new(), Vec::new())
             };

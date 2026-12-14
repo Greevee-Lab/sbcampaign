@@ -719,6 +719,18 @@ def vt_entries(lst):
     return struct.pack("<H", len(lst)) + b"".join(struct.pack("<HI", t, s) for t, s in lst)
 
 
+def competition_ranks(rows):
+    """Ranks 1, 1, 3 of rows sorted by (points, kills) descending; None when unsorted."""
+    out, last = [], None
+    for i, r in enumerate(rows):
+        key = (int(r.get("points") or 0), int(r.get("kills") or 0))
+        if last is not None and key > last[0]:
+            return None
+        out.append(last[1] if last is not None and key == last[0] else i + 1)
+        last = (key, out[-1])
+    return out
+
+
 def parse_entries(p, off):
     n = struct.unpack_from("<H", p, off)[0]
     off += 2
@@ -1714,9 +1726,14 @@ class Run:
                     problems.append("war %s leaderboard sums %s, turn files %s" % (cur, got, war_sum))
                 if head.get("pilot_weeks") != head.get("weeks"):
                     problems.append("war %s: pilot_weeks %s of %s" % (cur, head.get("pilot_weeks"), head.get("weeks")))
-                ranks = [r.get("rank") for r in rows]
-                if ranks != list(range(1, len(rows) + 1)):
-                    problems.append("war %s ranks not 1..n" % cur)
+                # W880 addendum 7: competition ranks (1, 1, 3) by kill points and
+                # kills, overall and per side (side_rank).
+                if [r.get("rank") for r in rows] != competition_ranks(rows):
+                    problems.append("war %s ranks not the competition ranks of points, kills" % cur)
+                for side in ("hsd", "prf", "rb"):
+                    mine = [r for r in rows if r.get("side") == side]
+                    if [r.get("side_rank") for r in mine] != competition_ranks(mine):
+                        problems.append("war %s side_rank of %s not the competition ranks" % (cur, side))
         live = idx.get("live") or {}
         if live.get("turn"):
             j = load(live["turn"])

@@ -1219,8 +1219,7 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
 }
 
 /// Everyone who may appear in a document built from `snap` (in the order the
-/// placeholder numbers are assigned; duplicates possible). W880 addendum 7:
-/// the players of a round archive (`meta.public_file`).
+/// placeholder numbers are assigned; duplicates possible).
 pub fn snapshot_players(snap: &Snapshot) -> Vec<Uuid> {
     let mut everyone: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
     everyone.extend(snap.battles.iter().map(|b| b.player));
@@ -1230,6 +1229,20 @@ pub fn snapshot_players(snap: &Snapshot) -> Vec<Uuid> {
     everyone.extend(snap.season_pilots.iter().map(|p| p.player));
     everyone.extend(snap.war_pilots.iter().map(|w| w.pilot.player));
     everyone
+}
+
+/// W880 addendum 7: the players a round archive can name (`meta.public_file`):
+/// those of the parts `meta_export::build_round` takes from the document of
+/// [`build_for_archive`] (the round's leaderboards, its matches and the best
+/// pilot of each turn). Not the season's or the war's pilots of the
+/// profiles: an archive has none.
+pub fn archive_players(snap: &Snapshot) -> Vec<Uuid> {
+    let mut p: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
+    p.extend(snap.turn_rows.iter().map(|r| r.player));
+    p.extend(snap.match_rows.iter().map(|b| b.player));
+    p.sort();
+    p.dedup();
+    p
 }
 
 /// Security review W875: the document of a finished round for its archive
