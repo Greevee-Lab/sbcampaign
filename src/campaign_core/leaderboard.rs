@@ -213,8 +213,10 @@ pub async fn from_results(c: &mut PgConnection, round: i16, turn: Option<i16>) -
         for (i, v) in w.into_iter().take(5).enumerate() {
             sums[i] = v;
         }
-        // As the war step's HAVING: a turn with all five sums 0 adds nothing.
-        if sums.iter().map(|v| v.abs()).sum::<i64>() > 0 {
+        // As the war step's HAVING: a turn with all five sums 0 adds nothing
+        // (W880 addendum 9: `any`, no sum that could overflow; the migration
+        // tests the same per pilot and turn).
+        if sums.iter().any(|&v| v != 0) {
             p.war = war_side.as_deref().and_then(side_index).map(|side| WarShare { side, sums });
         }
     }
@@ -423,14 +425,18 @@ const RUNNING_TURNS: &str = "t.season = $1 AND ($2::timestamptz IS NULL OR t.tur
 ///    RETURNING`): only the turns of rows this call claimed are computed
 ///    again, a row claimed by a concurrent call is not (no double work);
 /// 2. the stored pilots of the turn are computed again from the results
-///    (deleted and inserted; `meta.turn.pilots_rev` + 1, so the export
-///    writes the files of the turn again). A row annulled after the claim is
-///    reflected or not; it is not claimed, so the next call computes the
-///    turn again;
+///    ([`recompute`]: deleted and inserted; when they changed,
+///    `meta.turn.pilots_rev` + 1, so the export writes the files of the turn
+///    again). A row annulled after the claim is reflected or not; it is not
+///    claimed, so the next call computes the turn again;
 /// 3. the war sums of every pilot of the turn (before and after) are set
 ///    again from the stored turns ([`war_sums`], absolute: nothing is
-///    subtracted, a late result booked in the next turn and annulled is
-///    handled like any other).
+///    subtracted).
+///
+/// A turn whose turn grace is not over yet takes in the late results booked
+/// so far; [`finalize`] computes it once more when the grace is over, so the
+/// end result does not depend on whether something was annulled (W880
+/// addendum 9).
 ///
 /// Under the war lock (`LOCK TABLE meta.war IN SHARE ROW EXCLUSIVE MODE`,
 /// as the war step): never at the same time as a turn change or another
@@ -454,6 +460,22 @@ pub async fn refresh_annulled(c: &mut PgConnection, round: i16, turn: i16) -> Re
         return Ok(Vec::new());
     }
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    // Commit or roll back explicitly (W880 addendum 9, review W898): a
+    // dropped transaction would keep the war lock until the connection is
+    // used again (as `meta_store::turn_end`).
+    match refresh_locked(&mut tx, round, turn).await {
+        Ok(revised) => {
+            tx.commit().await?;
+            Ok(revised)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn refresh_locked(tx: &mut PgConnection, round: i16, turn: i16) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
     sqlx::query("LOCK TABLE meta.war IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
     // The season again under the lock (a turn change may have run).
     let (season, start) = super::meta_store::running_season_of(&mut *tx, round, turn).await?;
@@ -481,22 +503,97 @@ pub async fn refresh_annulled(c: &mut PgConnection, round: i16, turn: i16) -> Re
     for &(end, war, round, turn) in &claimed {
         #[cfg(test)]
         pause::point("refresh_read", end).await;
-        let before: Vec<Uuid> =
-            sqlx::query_scalar("SELECT player FROM meta.turn_pilot WHERE turn_end = $1").bind(end).fetch_all(&mut *tx).await?;
-        sqlx::query("DELETE FROM meta.turn_pilot WHERE turn_end = $1").bind(end).execute(&mut *tx).await?;
-        let fresh = from_results(&mut *tx, round, Some(turn)).await?;
-        insert(&mut *tx, end, &fresh).await?;
-        sqlx::query("UPDATE meta.turn SET pilots_rev = pilots_rev + 1 WHERE turn_end = $1").bind(end).execute(&mut *tx).await?;
-        let set = touched.entry(war).or_default();
-        set.extend(before);
-        set.extend(fresh.iter().map(|p| p.player));
+        let players = recompute(&mut *tx, end, round, turn).await?;
+        touched.entry(war).or_default().extend(players);
         revised.push(end);
+    }
+    #[cfg(test)]
+    if let Some(&end) = revised.last() {
+        pause::point("refresh_after_read", end).await;
     }
     for (war, players) in touched {
         war_sums(&mut *tx, war, &players.into_iter().collect::<Vec<_>>()).await?;
     }
-    tx.commit().await?;
     Ok(revised)
+}
+
+/// Compute the stored pilots of the decided turn (round, turn) ending at
+/// `end` again from the results (deleted and inserted). Only when they
+/// changed, `meta.turn.pilots_rev` + 1 (the export writes the files of the
+/// turn again; W880 addendum 9: an unchanged turn keeps its files). Returns
+/// the pilots of the turn before and after (for [`war_sums`]). The caller
+/// claimed the annulled rows of the turn before and holds the war lock.
+async fn recompute(c: &mut PgConnection, end: DateTime<Utc>, round: i16, turn: i16) -> Result<Vec<Uuid>, sqlx::Error> {
+    let before: Vec<Uuid> =
+        sqlx::query_scalar("SELECT player FROM meta.turn_pilot WHERE turn_end = $1").bind(end).fetch_all(&mut *c).await?;
+    let old = fingerprint(&mut *c, end).await?;
+    sqlx::query("DELETE FROM meta.turn_pilot WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
+    let fresh = from_results(&mut *c, round, Some(turn)).await?;
+    insert(&mut *c, end, &fresh).await?;
+    if fingerprint(&mut *c, end).await? != old {
+        sqlx::query("UPDATE meta.turn SET pilots_rev = pilots_rev + 1 WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
+    }
+    let mut players = before;
+    players.extend(fresh.iter().map(|p| p.player));
+    Ok(players)
+}
+
+/// The stored pilots and VTs of the turn ending at `end` as one text (to
+/// tell whether [`recompute`] changed them).
+async fn fingerprint(c: &mut PgConnection, end: DateTime<Utc>) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT md5(coalesce((SELECT string_agg(p::text, ';' ORDER BY p.player) FROM meta.turn_pilot p WHERE p.turn_end = $1), '')
+                    || '|' ||
+                    coalesce((SELECT string_agg(v::text, ';' ORDER BY v.player, v.vt_type) FROM meta.turn_pilot_vt v WHERE v.turn_end = $1), ''))",
+    )
+    .bind(end)
+    .fetch_one(&mut *c)
+    .await
+}
+
+/// W880 addendum 9 (review W898, 1): every decided turn is computed once
+/// more, **finally**, when its turn grace is over: results of turn T are
+/// accepted while the running turn is at most T + `grace` (same round), so
+/// at the turn change of T + `grace` + 1, or the first one of a later round,
+/// every result of T is booked (its battle settled, [`super::takt::CHANGE_DELAY_SECS`]
+/// after the last report, long before). Then the stored pilots of T hold
+/// the late results too, whether or not anything of T was annulled; after
+/// that only annulments change it ([`refresh_annulled`]).
+///
+/// Called by the war step of turn (round, turn) of season `season`
+/// (`meta_store::decide_turn`, war lock held, after [`record`]): the stored
+/// turns of the season not final yet (`NOT meta.turn.finalized`) with an
+/// earlier round or at least `grace` + 1 turns before. As [`record`]: the
+/// annulled rows are claimed before the results are read; the war sums of
+/// every pilot of such a turn are set again. Turns of earlier seasons are
+/// never computed again (their leaderboard is gone after a reset). Returns
+/// the turns made final.
+pub async fn finalize(c: &mut PgConnection, season: i16, round: i16, turn: i16, grace: u16) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
+    let due: Vec<(DateTime<Utc>, i32, i16, i16)> = sqlx::query_as(
+        "SELECT turn_end, war, round, turn FROM meta.turn
+         WHERE season = $1 AND pilots AND NOT finalized
+           AND (round < $2 OR (round = $2 AND $3::int - turn > $4::int))
+         ORDER BY turn_end",
+    )
+    .bind(season)
+    .bind(round)
+    .bind(turn)
+    .bind(i32::from(grace))
+    .fetch_all(&mut *c)
+    .await?;
+    let mut touched: BTreeMap<i32, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut done = Vec::new();
+    for (end, war, r, t) in due {
+        mark_annulled(&mut *c, end, r, t).await?;
+        let players = recompute(&mut *c, end, r, t).await?;
+        sqlx::query("UPDATE meta.turn SET finalized = true WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
+        touched.entry(war).or_default().extend(players);
+        done.push(end);
+    }
+    for (war, players) in touched {
+        war_sums(&mut *c, war, &players.into_iter().collect::<Vec<_>>()).await?;
+    }
+    Ok(done)
 }
 
 /// Tests only: hold a turn change or refresh between claiming the annulled

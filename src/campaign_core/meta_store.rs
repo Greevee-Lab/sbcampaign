@@ -353,12 +353,33 @@ pub async fn ensure_war(c: &mut PgConnection, at: DateTime<Utc>) -> Result<(), s
 /// (`[public] map_base`, the same value the export uses).
 static MAP_BASE: std::sync::OnceLock<i16> = std::sync::OnceLock::new();
 
-/// Read `[public] map_base` once at start (default
-/// [`public::DEFAULT_MAP_BASE`]).
+/// W880 addendum 9: the turn grace of the gateway
+/// (`[gateway_steelbound.limits] turn_grace`): how many turns after turn T
+/// a report for T is still accepted ([`turn_grace`]).
+static TURN_GRACE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// Read `[public] map_base` and the gateway's `limits.turn_grace` once at
+/// start (defaults: [`public::DEFAULT_MAP_BASE`], the gateway's default).
 pub fn init(root: &toml::Table) -> Result<i16, String> {
     let base = public::parse_map_base(root)?;
     let _ = MAP_BASE.set(base);
+    let limits = root.get("gateway_steelbound").and_then(|g| g.get("limits")).and_then(|l| l.as_table());
+    let grace = crate::gateway_steelbound::limits::Limits::from_toml(limits)
+        .map_err(|e| format!("gateway_steelbound.{e}"))?
+        .plausibility
+        .turn_grace;
+    let _ = TURN_GRACE.set(grace);
     Ok(base)
+}
+
+/// The turn grace for the final computation of a turn
+/// ([`super::leaderboard::finalize`]; [`init`], otherwise the gateway's
+/// default).
+pub fn turn_grace() -> u16 {
+    TURN_GRACE
+        .get()
+        .copied()
+        .unwrap_or_else(|| crate::gateway_steelbound::limits::Plausibility::default().turn_grace)
 }
 
 /// The map base for the war step ([`init`], otherwise the default).
@@ -602,16 +623,15 @@ async fn decide_turn(
             d.round, d.turn, d.turn_end
         ));
     }
-    let last: Option<(i16, i16, i16)> =
-        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
+    let last: Option<(i16, i16, i16, DateTime<Utc>)> =
+        sqlx::query_as("SELECT season, round, turn, turn_end FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
             .fetch_optional(&mut *tx)
             .await?;
-    let season = match last {
-        None => 1,
-        Some((s, r, t)) if (round, turn) > (r, t) => s,
-        // The round counter started over: a new campaign season (season reset).
-        Some((s, _, _)) => s + 1,
-    };
+    let start = running_season_start(&mut *tx).await?;
+    // The round counter started over, or the last decided turn ended before
+    // the running campaign season started: a new season (season reset;
+    // W880 addendum 9: the same two rules as [`running_season_of`]).
+    let season = super::operation::season_of_turn(last, start, round, turn);
     let mut war = match latest_war(&mut *tx, true).await? {
         Some(w) => w,
         None => {
@@ -748,6 +768,9 @@ async fn decide_turn(
     // W880 addendum 6: the pilots of the turn (turn, round and war
     // leaderboards); addendum 8: and their war sums (`meta.war_pilot`).
     super::leaderboard::record(&mut *tx, season).await?;
+    // W880 addendum 9: the turns of the season whose turn grace is over are
+    // computed once more, finally (late results in).
+    super::leaderboard::finalize(&mut *tx, season, round, turn, turn_grace()).await?;
     if out.ends_war {
         let w = war.decided.map(|d| d.side).or(out.decided).expect("ends only when decided");
         end_war(&mut *tx, war.war, turn_end, w).await?;
@@ -850,10 +873,14 @@ pub async fn running_season_of(c: &mut PgConnection, round: i16, turn: i16) -> R
         sqlx::query_as("SELECT season, round, turn, turn_end FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
             .fetch_optional(&mut *c)
             .await?;
-    let start: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT started_at FROM public.season WHERE status = 'running'")
-        .fetch_optional(&mut *c)
-        .await?;
+    let start = running_season_start(&mut *c).await?;
     Ok((running_season_at(last, start, round, turn), start))
+}
+
+/// The start of the running campaign season (`public.season.started_at`),
+/// None without one.
+async fn running_season_start(c: &mut PgConnection) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT started_at FROM public.season WHERE status = 'running'").fetch_optional(&mut *c).await
 }
 
 /// The operations of the campaign instance and the season of the running

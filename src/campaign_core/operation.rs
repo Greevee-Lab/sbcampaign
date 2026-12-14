@@ -116,24 +116,45 @@ pub fn running_season(last: Option<(i16, i16, i16)>, round: i16, turn: i16) -> i
 }
 
 /// [`running_season`] with the start of the running campaign season
-/// (`public.season.started_at`, W880 addendum 8): the last decided turn
-/// (season, round, turn, turn_end) belongs to it when it ended after the
-/// start, else the running season is the next one. Without a start (or
-/// without a decided turn) the counter rule of [`running_season`].
+/// (`public.season.started_at`, W880 addendum 8): the running season is the
+/// season of the last decided turn (season, round, turn, turn_end) only when
+/// both rules say so (W880 addendum 9, review W898): the counter goes on
+/// ([`running_season`]) and the turn ended after the start. Else it is the
+/// next one. Without a start (or without a decided turn) the counter rule
+/// alone.
 pub fn running_season_at(
     last: Option<(i16, i16, i16, chrono::DateTime<chrono::Utc>)>,
     start: Option<chrono::DateTime<chrono::Utc>>,
     round: i16,
     turn: i16,
 ) -> i16 {
+    let counter = running_season(last.map(|(s, r, t, _)| (s, r, t)), round, turn);
     match (last, start) {
-        (Some((s, _, _, end)), Some(start)) => {
-            if end > start {
+        (Some((s, _, _, end)), Some(start)) if end <= start => s + 1,
+        _ => counter,
+    }
+}
+
+/// The season of turn (round, turn) about to be decided after the last
+/// decided turn (season, round, turn, turn_end) (`meta_store::decide_turn`):
+/// a new season when the round counter did not go on (the turn is not after
+/// the last one) or the last turn ended before the running campaign season
+/// started (`start`); the same rules as [`running_season_at`], with the
+/// counter strictly after (the same (round, turn) again is a new season).
+pub fn season_of_turn(
+    last: Option<(i16, i16, i16, chrono::DateTime<chrono::Utc>)>,
+    start: Option<chrono::DateTime<chrono::Utc>>,
+    round: i16,
+    turn: i16,
+) -> i16 {
+    match last {
+        None => 1,
+        Some((s, r, t, end)) => {
+            if (round, turn) > (r, t) && start.is_none_or(|start| end > start) {
                 s
             } else {
                 s + 1
             }
         }
-        (last, _) => running_season(last.map(|(s, r, t, _)| (s, r, t)), round, turn),
     }
 }

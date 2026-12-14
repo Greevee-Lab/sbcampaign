@@ -33,12 +33,34 @@
 -- stored yet claims them itself when the next turn change stores it (before
 -- it reads), and a stored turn with annulled rows not in meta.turn_annulled
 -- is computed again by the turn job (absolute, so harmless).
--- Assumes that addenda 6-8 are deployed together (no stored turn of an
--- earlier season exists yet). Running twice changes nothing.
+-- Assumes that addenda 6-9 are deployed together (no stored turn of an
+-- earlier season exists yet).
+--
+-- Addendum 9 (review W898): the legacy base of a war that reaches back into
+-- an earlier season is what meta.war_pilot holds beyond the running
+-- season's share *as the old war step added it*: the leaderboard of each
+-- decided turn at its decision (meta.turn.decided_at). The leaderboard now
+-- differs from that by the results annulled after the decision (A: booked
+-- before, annulled after: in war_pilot, no longer on the leaderboard) and
+-- the late results (L: booked after the decision, not annulled: on the
+-- leaderboard, never in war_pilot). Both are taken from the results ledger
+-- (public.gateway_result, applied_points as booked, the three sides):
+--   legacy = war_pilot - share(leaderboard now) - A + L   (per field, >= 0).
+-- Not reconstructible: annulments of an earlier season after its turn was
+-- decided (that season's ledger is gone); they stay in the base
+-- (deploy/README "Migration"). deploy/check_w880_legacy.sql shows, read
+-- only, whether such wars exist.
+-- meta.turn.finalized: the turn was computed once more after its turn grace
+-- (leaderboard::finalize, at a later turn change). None is at first; the
+-- next turn change makes the due ones final.
+--
+-- Runs once: the data part only when meta.war_pilot_legacy does not exist
+-- yet (the first run); a second run creates nothing and changes no row.
 --
 -- The running season: the season of the latest decided turn, only its turns
 -- that ended after the running public.season started (after a season reset
 -- and before the new season's first turn change: none).
+CREATE TEMP TABLE w880_first AS SELECT to_regclass('meta.war_pilot_legacy') IS NULL AS first;
 CREATE TABLE IF NOT EXISTS meta.public_file (
     path        text        PRIMARY KEY CHECK (path <> '' AND length(path) <= 200),
     players     uuid[]      NOT NULL,
@@ -47,6 +69,7 @@ CREATE TABLE IF NOT EXISTS meta.public_file (
     written_at  timestamptz NOT NULL
 );
 ALTER TABLE meta.turn ADD COLUMN IF NOT EXISTS pilots_rev integer NOT NULL DEFAULT 0;
+ALTER TABLE meta.turn ADD COLUMN IF NOT EXISTS finalized boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS meta.turn_annulled (
     turn_end   timestamptz NOT NULL REFERENCES meta.turn (turn_end) ON DELETE CASCADE,
     result_id  bigint      NOT NULL,
@@ -69,7 +92,8 @@ CREATE TABLE IF NOT EXISTS meta.war_pilot_legacy (
 CREATE TEMP TABLE w880_rs AS
 SELECT t.turn_end, t.war, t.round, t.turn
 FROM meta.turn t
-WHERE t.season = (SELECT season FROM meta.turn ORDER BY turn_end DESC LIMIT 1)
+WHERE (SELECT first FROM w880_first)
+  AND t.season = (SELECT season FROM meta.turn ORDER BY turn_end DESC LIMIT 1)
   AND t.turn_end > coalesce((SELECT started_at FROM public.season WHERE status = 'running'), '-infinity');
 -- The war share of every pilot and turn of the running season (as
 -- leaderboard::from_results).
@@ -82,25 +106,51 @@ FROM w880_rs rs
 JOIN public.leaderboard l ON l.round = rs.round AND l.turn = rs.turn
 WHERE l.faction::text IN ('hsd', 'prf', 'rb')
 GROUP BY rs.war, rs.turn_end, l.xuid
-HAVING sum(abs(l.stat3) + abs(l.stat4) + abs(l.stat5) + abs(l.stat6) + abs(l.stat7)) > 0;
+-- As leaderboard::from_results: one of the five sums is not zero (addendum 9).
+HAVING sum(l.stat4) <> 0 OR sum(l.stat3) <> 0 OR sum(l.stat5) <> 0 OR sum(l.stat6) <> 0 OR sum(l.stat7) <> 0;
 UPDATE meta.turn_pilot p SET war_side = s.side, war_sums = ARRAY[s.points, s.kills, s.deaths, s.wins, s.sorties]
 FROM w880_share s
 WHERE p.turn_end = s.turn_end AND p.player = s.player;
+-- A and L (above) per war and pilot of the running season's turns.
+CREATE TEMP TABLE w880_fix AS
+SELECT rs.war, g.player_id AS player,
+       sum(CASE WHEN g.annulled_at IS NULL THEN x.p[4] ELSE -x.p[4] END)::bigint AS points,
+       sum(CASE WHEN g.annulled_at IS NULL THEN x.p[3] ELSE -x.p[3] END)::bigint AS kills,
+       sum(CASE WHEN g.annulled_at IS NULL THEN x.p[5] ELSE -x.p[5] END)::bigint AS deaths,
+       sum(CASE WHEN g.annulled_at IS NULL THEN x.p[6] ELSE -x.p[6] END)::bigint AS wins,
+       sum(CASE WHEN g.annulled_at IS NULL THEN x.p[7] ELSE -x.p[7] END)::bigint AS sorties
+FROM w880_rs rs
+JOIN meta.turn t ON t.turn_end = rs.turn_end
+JOIN public.gateway_result g ON g.round = rs.round AND g.turn = rs.turn
+CROSS JOIN LATERAL (SELECT coalesce(g.applied_points, g.points)) AS x(p)
+WHERE g.kind = 'user_points' AND g.applied_at IS NOT NULL AND g.faction::text IN ('hsd', 'prf', 'rb')
+  AND ((g.applied_at <= t.decided_at AND g.annulled_at > t.decided_at)   -- A
+       OR (g.applied_at > t.decided_at AND g.annulled_at IS NULL))        -- L
+GROUP BY rs.war, g.player_id;
 -- Legacy base: wars with a turn outside the running season that still run
 -- or have turns in it: what meta.war_pilot holds beyond the running
--- season's shares (never below zero). Kept on a second run.
+-- season's shares as the old war step added them (never below zero; a
+-- pilot with nothing left has no row). First run only.
 INSERT INTO meta.war_pilot_legacy (war, player, side, points, kills, deaths, wins, sorties)
-SELECT w.war, w.player, w.side,
-       greatest(w.points - coalesce(s.points, 0), 0), greatest(w.kills - coalesce(s.kills, 0), 0),
-       greatest(w.deaths - coalesce(s.deaths, 0), 0), greatest(w.wins - coalesce(s.wins, 0), 0),
-       greatest(w.sorties - coalesce(s.sorties, 0), 0)
-FROM meta.war_pilot w
-LEFT JOIN (SELECT war, player, sum(points) AS points, sum(kills) AS kills, sum(deaths) AS deaths,
-                  sum(wins) AS wins, sum(sorties) AS sorties
-           FROM w880_share GROUP BY war, player) s ON s.war = w.war AND s.player = w.player
-WHERE EXISTS (SELECT 1 FROM meta.turn t WHERE t.war = w.war AND t.turn_end NOT IN (SELECT turn_end FROM w880_rs))
-  AND (EXISTS (SELECT 1 FROM w880_rs rs WHERE rs.war = w.war)
-       OR EXISTS (SELECT 1 FROM meta.war x WHERE x.war = w.war AND x.ended_at IS NULL))
+SELECT war, player, side, points, kills, deaths, wins, sorties
+FROM (
+    SELECT w.war, w.player, w.side,
+           greatest(w.points - coalesce(s.points, 0) + coalesce(f.points, 0), 0) AS points,
+           greatest(w.kills - coalesce(s.kills, 0) + coalesce(f.kills, 0), 0) AS kills,
+           greatest(w.deaths - coalesce(s.deaths, 0) + coalesce(f.deaths, 0), 0) AS deaths,
+           greatest(w.wins - coalesce(s.wins, 0) + coalesce(f.wins, 0), 0) AS wins,
+           greatest(w.sorties - coalesce(s.sorties, 0) + coalesce(f.sorties, 0), 0) AS sorties
+    FROM meta.war_pilot w
+    LEFT JOIN (SELECT war, player, sum(points) AS points, sum(kills) AS kills, sum(deaths) AS deaths,
+                      sum(wins) AS wins, sum(sorties) AS sorties
+               FROM w880_share GROUP BY war, player) s ON s.war = w.war AND s.player = w.player
+    LEFT JOIN w880_fix f ON f.war = w.war AND f.player = w.player
+    WHERE (SELECT first FROM w880_first)
+      AND EXISTS (SELECT 1 FROM meta.turn t WHERE t.war = w.war AND t.turn_end NOT IN (SELECT turn_end FROM w880_rs))
+      AND (EXISTS (SELECT 1 FROM w880_rs rs WHERE rs.war = w.war)
+           OR EXISTS (SELECT 1 FROM meta.war x WHERE x.war = w.war AND x.ended_at IS NULL))
+) b
+WHERE points <> 0 OR kills <> 0 OR deaths <> 0 OR wins <> 0 OR sorties <> 0
 ON CONFLICT (war, player) DO NOTHING;
 -- meta.war_pilot of the wars of the running season: base + shares (as
 -- leaderboard::war_sums); a pilot with neither is removed.
@@ -131,7 +181,9 @@ SELECT war, player, side, points, kills, deaths, wins, sorties FROM v WHERE side
 ON CONFLICT (war, player) DO UPDATE SET
     side = EXCLUDED.side, points = EXCLUDED.points, kills = EXCLUDED.kills,
     deaths = EXCLUDED.deaths, wins = EXCLUDED.wins, sorties = EXCLUDED.sorties;
+DROP TABLE w880_fix;
 DROP TABLE w880_share;
 DROP TABLE w880_rs;
+DROP TABLE w880_first;
 -- The turn job looks for annulled rows on every run: only those are indexed.
 CREATE INDEX IF NOT EXISTS gateway_result_annulled_turn ON public.gateway_result (round, turn) WHERE annulled_at IS NOT NULL;

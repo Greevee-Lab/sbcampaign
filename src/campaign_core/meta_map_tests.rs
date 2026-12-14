@@ -821,6 +821,21 @@ fn operation_numbers_count_over_seasons() {
     assert_eq!(running_season_at(Some((1, 1, 1, t(1))), Some(t(1)), 1, 2), 2, "ended at the start: before it");
     assert_eq!(running_season_at(Some((2, 2, 8, t(0))), None, 1, 1), 3, "no season row: the counter rule");
     assert_eq!(running_season_at(None, Some(t(1)), 3, 4), 1);
+    // Addendum 9 (review W898, 3): a new season when either rule says so. A
+    // reset whose start lies less than a turn before the end of the last old
+    // turn (the start is turn 1's end minus a turn length): the time rule
+    // alone would keep the old season, the counter started over.
+    assert_eq!(running_season_at(Some((1, 5, 8, t(2))), Some(t(1)), 1, 1), 2, "counter over, time not");
+    assert_eq!(running_season_at(Some((1, 5, 7, t(2))), Some(t(1)), 5, 8), 1, "both go on");
+    assert_eq!(running_season_at(Some((1, 5, 8, t(2))), Some(t(1)), 5, 8), 1, "the decided turn is the running period");
+    // The turn to decide (decide_turn): the same rules, the counter strictly after.
+    use super::operation::season_of_turn;
+    assert_eq!(season_of_turn(None, Some(t(1)), 1, 1), 1);
+    assert_eq!(season_of_turn(Some((1, 5, 7, t(2))), Some(t(1)), 5, 8), 1);
+    assert_eq!(season_of_turn(Some((1, 5, 8, t(2))), Some(t(1)), 1, 1), 2, "counter over");
+    assert_eq!(season_of_turn(Some((1, 1, 1, t(0))), Some(t(1)), 1, 1), 2, "time over (R1T1 again)");
+    assert_eq!(season_of_turn(Some((1, 1, 1, t(0))), None, 1, 1), 2, "the same (round, turn) again");
+    assert_eq!(season_of_turn(Some((1, 1, 1, t(0))), None, 1, 2), 1, "no season row: the counter rule");
     let ops = ops.with_running(2, 3);
     assert_eq!((ops.number(2, 3), ops.count()), (Some(6), 6));
     // Already there: unchanged.
