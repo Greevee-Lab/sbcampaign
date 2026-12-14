@@ -16,6 +16,11 @@ fn named(name: Option<&str>, row: PilotTurn) -> Named {
     Named { name: name.map(str::to_owned), row }
 }
 
+/// Every turn stored (no gap).
+fn all(turns: &[Vec<Named>]) -> Vec<Option<Vec<Named>>> {
+    turns.iter().cloned().map(Some).collect()
+}
+
 fn turn_row(player: u64, turn: i16, side: Option<usize>, kp: i64, kills: i64, wins: &[bool], vts: &[(i16, i64)]) -> PilotTurn {
     PilotTurn {
         player: who(player),
@@ -31,10 +36,10 @@ fn turn_row(player: u64, turn: i16, side: Option<usize>, kp: i64, kills: i64, wi
 #[test]
 fn streak_of_counts_runs() {
     let s = Streak::of([true, true, false, true, true, true, false, true]);
-    assert_eq!(s, Streak { battles: 8, best: 3, head: 2, tail: 1 });
+    assert_eq!(s, Streak { battles: 8, best: 3, head: 2, tail: 1, cut: false });
     assert_eq!(Streak::of([]), Streak::default());
-    assert_eq!(Streak::of([true, true]), Streak { battles: 2, best: 2, head: 2, tail: 2 });
-    assert_eq!(Streak::of([false]), Streak { battles: 1, best: 0, head: 0, tail: 0 });
+    assert_eq!(Streak::of([true, true]), Streak { battles: 2, best: 2, head: 2, tail: 2, cut: false });
+    assert_eq!(Streak::of([false]), Streak { battles: 1, best: 0, head: 0, tail: 0, cut: false });
 }
 
 #[test]
@@ -79,7 +84,7 @@ fn aggregate_sums_turns_in_order() {
             named(None, turn_row(3, 2, None, 0, 0, &[false], &[])),
         ],
     ];
-    let rows = aggregate(&turns, &mut names);
+    let rows = aggregate(&all(&turns), &mut names, false);
     let order: Vec<&str> = rows.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(order[..2], ["Bee", "Ace"]);
     assert!(order[2].starts_with("Pilot #"), "placeholder for a pilot without a name: {}", order[2]);
@@ -87,7 +92,7 @@ fn aggregate_sums_turns_in_order() {
     assert_eq!(bee.stats[3], 950);
     assert_eq!(bee.war_points, 9500);
     // L W W | W W: the streak spans the turns.
-    assert_eq!(bee.streak, Streak { battles: 5, best: 4, head: 0, tail: 4 });
+    assert_eq!(bee.streak, Streak { battles: 5, best: 4, head: 0, tail: 4, cut: false });
     assert_eq!(ace.streak.best, 2);
     assert_eq!(ace.side, Some(1));
     assert_eq!(ace.vts, vec![(7, 2), (9, 2)]);
@@ -100,9 +105,10 @@ fn aggregate_sums_turns_in_order() {
     assert_eq!(ace.award_firsts[1], 1);
     assert_eq!(bee.award_firsts[1], 1);
     assert_eq!(ace.awards[0], 0);
-    // Places only for a single turn.
+    // Places only when the caller asks (the file of one turn).
     assert_eq!(ace.places, [None; 4]);
-    let one = aggregate(&turns[..1], &mut names);
+    assert_eq!(aggregate(&all(&turns[..1]), &mut names, false)[0].places, [None; 4]);
+    let one = aggregate(&all(&turns[..1]), &mut names, true);
     assert_eq!(one[0].name, "Ace");
     assert_eq!(one[0].places[1], Some(1));
     assert_eq!(one[1].places[1], Some(2));
@@ -125,7 +131,7 @@ fn awards_match_schema_1() {
     let nm: Vec<String> = list.iter().map(|n| n.name.clone().unwrap()).collect();
     let refs: Vec<&str> = nm.iter().map(String::as_str).collect();
     let want = public::turn_award_places(&stats, &refs);
-    let rows = aggregate(&[list], &mut names);
+    let rows = aggregate(&[Some(list)], &mut names, true);
     for (cat, places) in want.iter().enumerate() {
         for (place, &i) in places.iter().enumerate() {
             let a = rows.iter().find(|a| a.name == nm[i]).unwrap();
@@ -146,7 +152,7 @@ fn rows_json_has_the_same_columns_on_every_level() {
         named(Some("Dee"), turn_row(4, 1, None, 500, 5, &[], &[])),
     ]];
     let vt_names: HashMap<i16, String> = [(7, "Vitzh".to_owned())].into();
-    let rows = aggregate(&turns, &mut names);
+    let rows = aggregate(&all(&turns), &mut names, true);
     let turn = rows_json(&rows, &vt_names, true);
     let war = rows_json(&rows, &vt_names, false);
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
@@ -203,7 +209,7 @@ fn leaderboard_page_stays_under_the_limit() {
         })
         .collect();
     let vt_names: HashMap<i16, String> = (0..PAGE_PILOTS as i16).map(|t| (t, format!("Very Long VT Name {t:04}"))).collect();
-    let mut rows = aggregate(&[list], &mut names);
+    let mut rows = aggregate(&[Some(list)], &mut names, true);
     for a in &mut rows {
         a.awards = [i64::from(i32::MAX); 4];
         a.award_firsts = [i64::from(i32::MAX); 4];
@@ -214,4 +220,69 @@ fn leaderboard_page_stays_under_the_limit() {
     assert_eq!(pages.len(), 1);
     let bytes = super::meta_export::render(&pages[0].1).expect("a full page fits");
     assert!(bytes.len() < public::MAX_BYTES * 3 / 4, "{} bytes", bytes.len());
+}
+
+/// Review N5/N6 (W880 addendum 7): a turn without stored pilots breaks every
+/// win streak (whether the pilot fought there is unknown).
+#[test]
+fn streak_breaks_at_a_gap() {
+    let won = Streak::of([true, true]);
+    let gap = won.gap();
+    assert_eq!((gap.battles, gap.best, gap.head, gap.tail, gap.cut), (2, 2, 2, 0, true));
+    let s = gap.then(Streak::of([true, true, true]));
+    assert_eq!((s.battles, s.best, s.head, s.tail), (5, 3, 2, 3));
+    // Without the gap the same battles are one run.
+    assert_eq!(won.then(Streak::of([true, true, true])).best, 5);
+    // Wins after a gap never extend the leading run.
+    let s = Streak::default().gap().then(Streak::of([true])).then(Streak::of([true]));
+    assert_eq!((s.head, s.tail, s.best), (0, 2, 2));
+    // A gap in the second part ends its trailing run there.
+    let b = Streak::of([true]).gap().then(Streak::of([true]));
+    let s = Streak::of([true]).then(b);
+    assert_eq!((s.best, s.head, s.tail), (2, 2, 1));
+
+    let mut names = Placeholders::new(&[3u8; 32], "lb");
+    let t1 = vec![named(Some("Ace"), turn_row(1, 1, Some(0), 100, 1, &[true, true], &[]))];
+    let t3 = vec![
+        named(Some("Ace"), turn_row(1, 3, Some(0), 100, 1, &[true, true], &[])),
+        named(Some("Bee"), turn_row(2, 3, Some(1), 50, 1, &[true], &[])),
+    ];
+    let with_gap = aggregate(&[Some(t1.clone()), None, Some(t3.clone())], &mut names, false);
+    let ace = with_gap.iter().find(|a| a.name == "Ace").unwrap();
+    assert_eq!((ace.streak.battles, ace.streak.best), (4, 2));
+    let bee = with_gap.iter().find(|a| a.name == "Bee").unwrap();
+    assert_eq!((bee.streak.head, bee.streak.best), (0, 1), "first seen after the gap");
+    let no_gap = aggregate(&[Some(t1), Some(t3)], &mut names, false);
+    assert_eq!(no_gap.iter().find(|a| a.name == "Ace").unwrap().streak.best, 4);
+}
+
+/// Review N5/N6 (W880 addendum 7): equal kill points and kills share the
+/// rank (1, 1, 3), overall and per side; the UUID orders within it, a new
+/// name never moves a row.
+#[test]
+fn equal_values_share_the_rank_and_names_do_not_order() {
+    let vt_names: HashMap<i16, String> = HashMap::new();
+    let list = |a: &str, b: &str| {
+        vec![
+            named(Some(a), turn_row(9, 1, Some(0), 500, 5, &[true], &[])),
+            named(Some(b), turn_row(3, 1, Some(0), 500, 5, &[true], &[])),
+            named(Some("Cee"), turn_row(5, 1, Some(1), 500, 4, &[true], &[])),
+            named(Some("Dee"), turn_row(7, 1, Some(0), 400, 9, &[true], &[])),
+            named(Some("Eve"), turn_row(1, 1, Some(1), 400, 9, &[true], &[])),
+        ]
+    };
+    let mut names = Placeholders::new(&[3u8; 32], "lb");
+    let rows = aggregate(&[Some(list("Zed", "Abe"))], &mut names, false);
+    let json = rows_json(&rows, &vt_names, false);
+    let got: Vec<(&str, i64, Value)> =
+        json.iter().map(|r| (r["pilot"].as_str().unwrap(), r["rank"].as_i64().unwrap(), r["side_rank"].clone())).collect();
+    assert_eq!(
+        got,
+        vec![("Abe", 1, json!(1)), ("Zed", 1, json!(1)), ("Cee", 3, json!(1)), ("Eve", 4, json!(2)), ("Dee", 4, json!(3))]
+    );
+    // Renamed: the same order and ranks (player 3 before player 9).
+    let rows = aggregate(&[Some(list("Aaron", "Zoe"))], &mut names, false);
+    let order: Vec<String> = rows.iter().map(|a| a.name.clone()).collect();
+    assert_eq!(order, ["Zoe", "Aaron", "Cee", "Eve", "Dee"]);
+    assert_eq!(ranks(&rows), vec![(1, Some(1)), (1, Some(1)), (3, Some(1)), (4, Some(2)), (4, Some(3))]);
 }

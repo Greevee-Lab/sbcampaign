@@ -31,6 +31,7 @@
 //! | step | hook | who builds it |
 //! |---|---|---|
 //! | (every call) | [`TaktHooks::war_open`] | W822/W835: open war 1 when the campaign starts |
+//! | (every call) | [`TaktHooks::war_refresh`] | W880 addendum 7: annulled results off the stored turns and war sums |
 //! | `turn_awards` | [`TaktHooks::turn_awards`] | K11 (#206, W832): [`super::awards::turn_awards`] |
 //! | `supply` | [`super::supply::turn_change`] | K08/K09: claims of the turn, convoys of the next |
 //! | `war` (every turn) | [`TaktHooks::war_turn`] | W822 (K20), W835: [`super::meta_store::turn_hook`] |
@@ -197,6 +198,19 @@ pub trait TaktHooks: Sync {
         turn: i16,
         turn_end: DateTime<Utc>,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// W880 addendum 7: results annulled after their turn was decided are
+    /// taken off the stored pilots of that turn and the war sums
+    /// ([`super::leaderboard::refresh_annulled`]; (round, turn) = the running
+    /// period). Called on every run of the job; cheap when nothing was
+    /// annulled. Default: nothing (test hooks).
+    fn war_refresh(
+        &self,
+        _c: &mut PgConnection,
+        _round: i16,
+        _turn: i16,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        async { Ok(()) }
+    }
     /// The campaign runs (a settings row exists) but no war does: open war 1
     /// at `at` (the start of the running turn). Idempotent; called on every
     /// run of the job, so it must be cheap when a war exists.
@@ -232,6 +246,13 @@ impl TaktHooks for ServerHooks {
     }
     async fn war_open(&self, c: &mut PgConnection, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
         super::meta_store::ensure_war(c, at).await
+    }
+    async fn war_refresh(&self, c: &mut PgConnection, round: i16, turn: i16) -> Result<(), sqlx::Error> {
+        let turns = super::leaderboard::refresh_annulled(c, round, turn).await?;
+        if !turns.is_empty() {
+            eprintln!("war: {} decided turn(s) computed again after an annulment", turns.len());
+        }
+        Ok(())
     }
 }
 
@@ -365,6 +386,10 @@ pub async fn run_change<H: TaktHooks>(
     let round_row = ensure_round(c, p, turn_minutes).await?;
     // W835: the open war starts with the campaign (live state from turn 1 on).
     hooks.war_open(c, turn_start(p.period, turn_minutes)).await?;
+    // W880 addendum 7: a failure here never holds up the turn change (next run tries again).
+    if let Err(e) = hooks.war_refresh(c, p.round, p.turn).await {
+        eprintln!("war: annulled results not taken off yet: {e}");
+    }
     if p.period > now {
         return Ok(ChangeOutcome::NotDue { round: p.round, turn: p.turn, ends: p.period });
     }

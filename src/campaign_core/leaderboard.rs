@@ -26,7 +26,9 @@
 //! (the places of every turn, recomputed like schema 1 `awards`).
 //!
 //! **Files** ([`page_docs`]): one list of every pilot ranked by kill points,
-//! then kills, then the shown name, with `rank` and `side_rank`, split into
+//! then kills (equal values share the rank, 1, 1, 3; within it the order of
+//! the player UUIDs, never the name; [`rank_order`]), with `rank` and
+//! `side_rank`, split into
 //! pages of [`PAGE_PILOTS`] (no pilot is cut; every page stays below the
 //! size limit).
 
@@ -51,28 +53,46 @@ pub struct Streak {
     pub battles: i64,
     /// Longest run of wins.
     pub best: i64,
-    /// Wins before the first battle that was not won (all wins: `battles`).
+    /// Wins before the first battle that was not won or the first gap (all
+    /// wins without a gap: `battles`).
     pub head: i64,
-    /// Wins after the last battle that was not won (all wins: `battles`).
+    /// Wins after the last battle that was not won or the last gap (all
+    /// wins without a gap: `battles`).
     pub tail: i64,
+    /// A gap lies between the battles (a turn without stored pilots, see
+    /// [`Streak::gap`]); only in memory, a stored turn has none.
+    pub cut: bool,
 }
 
 impl Streak {
     pub fn of(wins: impl IntoIterator<Item = bool>) -> Self {
         wins.into_iter().fold(Self::default(), |s, w| {
             let w = i64::from(w);
-            s.then(Self { battles: 1, best: w, head: w, tail: w })
+            s.then(Self { battles: 1, best: w, head: w, tail: w, cut: false })
         })
     }
 
     pub fn then(self, b: Self) -> Self {
-        let (all_a, all_b) = (self.head == self.battles, b.head == b.battles);
+        let (all_a, all_b) = (self.unbroken(), b.unbroken());
         Self {
             battles: self.battles + b.battles,
             best: self.best.max(b.best).max(self.tail + b.head),
             head: if all_a { self.head + b.head } else { self.head },
             tail: if all_b { self.tail + b.tail } else { b.tail },
+            cut: self.cut || b.cut,
         }
+    }
+
+    /// Every battle won and no gap: one run.
+    fn unbroken(&self) -> bool {
+        !self.cut && self.head == self.battles
+    }
+
+    /// A gap after the battles (review N5/N6, W880 addendum 7: a turn whose
+    /// pilots are not stored, so whether the pilot fought there is unknown):
+    /// no streak runs across it.
+    pub fn gap(self) -> Self {
+        Self { tail: 0, cut: true, ..self }
     }
 }
 
@@ -189,7 +209,8 @@ pub async fn from_results(c: &mut PgConnection, round: i16, turn: Option<i16>) -
 /// Store the pilots of every decided turn of season `season` that has none
 /// yet (`meta.turn.pilots`): the turn just decided, and after the
 /// migration of addendum 6 the earlier turns of the running season.
-/// Idempotent.
+/// Idempotent. The annulled ledger rows of such a turn are reflected now
+/// (`meta.turn_annulled`, see [`refresh_annulled`]).
 pub async fn record(c: &mut PgConnection, season: i16) -> Result<(), sqlx::Error> {
     let todo: Vec<(DateTime<Utc>, i16, i16)> =
         sqlx::query_as("SELECT turn_end, round, turn FROM meta.turn WHERE season = $1 AND NOT pilots ORDER BY turn_end")
@@ -197,41 +218,165 @@ pub async fn record(c: &mut PgConnection, season: i16) -> Result<(), sqlx::Error
             .fetch_all(&mut *c)
             .await?;
     for (end, round, turn) in todo {
-        for p in from_results(&mut *c, round, Some(turn)).await? {
-            let clamp = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
-            sqlx::query(
-                "INSERT INTO meta.turn_pilot (turn_end, player, side, stats, war_points, battles, streak_best,
-                     streak_head, streak_tail)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (turn_end, player) DO NOTHING",
-            )
-            .bind(end)
-            .bind(p.player)
-            .bind(p.side.map(|s| SIDES[s]))
-            .bind(p.stats.to_vec())
-            .bind(p.war_points)
-            .bind(clamp(p.streak.battles))
-            .bind(clamp(p.streak.best))
-            .bind(clamp(p.streak.head))
-            .bind(clamp(p.streak.tail))
-            .execute(&mut *c)
-            .await?;
-            for &(vt, n) in &p.vts {
-                sqlx::query(
-                    "INSERT INTO meta.turn_pilot_vt (turn_end, player, vt_type, battles) VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (turn_end, player, vt_type) DO NOTHING",
-                )
-                .bind(end)
-                .bind(p.player)
-                .bind(vt)
-                .bind(clamp(n))
-                .execute(&mut *c)
-                .await?;
-            }
-        }
+        let rows = from_results(&mut *c, round, Some(turn)).await?;
+        insert(&mut *c, end, &rows).await?;
+        mark_annulled(&mut *c, end, round, turn).await?;
         sqlx::query("UPDATE meta.turn SET pilots = true WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
     }
     Ok(())
+}
+
+/// Insert the pilots `rows` of the turn ending at `end` (one statement per
+/// table; review N5/N6, W880 addendum 7).
+async fn insert(c: &mut PgConnection, end: DateTime<Utc>, rows: &[PilotTurn]) -> Result<(), sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let clamp = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
+    let players: Vec<Uuid> = rows.iter().map(|p| p.player).collect();
+    let sides: Vec<Option<&str>> = rows.iter().map(|p| p.side.map(|s| SIDES[s])).collect();
+    // A two-dimensional array: one row of ten stats per pilot.
+    let stats: Vec<i64> = rows.iter().flat_map(|p| p.stats).collect();
+    let war_points: Vec<i64> = rows.iter().map(|p| p.war_points).collect();
+    let battles: Vec<i32> = rows.iter().map(|p| clamp(p.streak.battles)).collect();
+    let best: Vec<i32> = rows.iter().map(|p| clamp(p.streak.best)).collect();
+    let head: Vec<i32> = rows.iter().map(|p| clamp(p.streak.head)).collect();
+    let tail: Vec<i32> = rows.iter().map(|p| clamp(p.streak.tail)).collect();
+    sqlx::query(
+        "INSERT INTO meta.turn_pilot (turn_end, player, side, stats, war_points, battles, streak_best,
+             streak_head, streak_tail)
+         SELECT $1, u.player, u.side, $4[(u.i * 10 - 9)::int : (u.i * 10)::int], u.war_points, u.battles, u.best, u.head, u.tail
+         FROM unnest($2::uuid[], $3::text[], $5::bigint[], $6::int[], $7::int[], $8::int[], $9::int[])
+              WITH ORDINALITY AS u(player, side, war_points, battles, best, head, tail, i)
+         ON CONFLICT (turn_end, player) DO NOTHING",
+    )
+    .bind(end)
+    .bind(&players)
+    .bind(&sides)
+    .bind(&stats)
+    .bind(&war_points)
+    .bind(&battles)
+    .bind(&best)
+    .bind(&head)
+    .bind(&tail)
+    .execute(&mut *c)
+    .await?;
+    let vts: Vec<(Uuid, i16, i32)> =
+        rows.iter().flat_map(|p| p.vts.iter().map(move |&(vt, n)| (p.player, vt, clamp(n)))).collect();
+    if !vts.is_empty() {
+        sqlx::query(
+            "INSERT INTO meta.turn_pilot_vt (turn_end, player, vt_type, battles)
+             SELECT $1, u.player, u.vt_type, u.battles FROM unnest($2::uuid[], $3::smallint[], $4::int[]) AS u(player, vt_type, battles)
+             ON CONFLICT (turn_end, player, vt_type) DO NOTHING",
+        )
+        .bind(end)
+        .bind(vts.iter().map(|v| v.0).collect::<Vec<_>>())
+        .bind(vts.iter().map(|v| v.1).collect::<Vec<_>>())
+        .bind(vts.iter().map(|v| v.2).collect::<Vec<_>>())
+        .execute(&mut *c)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The annulled ledger rows of (round, turn) are reflected in the turn
+/// ending at `end` (its pilots and the war sums were read after them).
+async fn mark_annulled(c: &mut PgConnection, end: DateTime<Utc>, round: i16, turn: i16) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO meta.turn_annulled (turn_end, result_id)
+         SELECT $1, g.result_id FROM public.gateway_result g
+         WHERE g.round = $2 AND g.turn = $3 AND g.annulled_at IS NOT NULL
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(end)
+    .bind(round)
+    .bind(turn)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Review N5/N6 (W880 addendum 7): results annulled after their turn was
+/// decided (`gateway_annul.sql` corrects `public.leaderboard`, not the
+/// stored turn). For every decided turn of the running season with ledger
+/// rows annulled since (not in `meta.turn_annulled`): its stored pilots are
+/// computed again from the results (deleted and inserted;
+/// `meta.turn.pilots_rev` + 1, so the export writes the files of the turn
+/// again) and the war sums of `meta.war_pilot` lose exactly what the
+/// annulment took from the leaderboard (the booked stats of the annulled
+/// `user_points` rows of the three sides, never below zero). `(round,
+/// turn)`: the running period (settings), for the season. One transaction;
+/// idempotent. Returns the turns computed again.
+pub async fn refresh_annulled(c: &mut PgConnection, round: i16, turn: i16) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let last: Option<(i16, i16, i16)> =
+        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if last.is_none() {
+        return Ok(Vec::new());
+    }
+    let season = super::operation::running_season(last, round, turn);
+    // The new annulled rows of the decided turns of the season (the turn rows
+    // locked: a turn change of the same turn waits).
+    let rows: Vec<(DateTime<Utc>, i32, i16, i16, bool, i64, Uuid, String, Option<String>, bool, Vec<i64>)> = sqlx::query_as(
+        "SELECT t.turn_end, t.war, t.round, t.turn, t.pilots, g.result_id, g.player_id, g.kind, g.faction::text,
+                g.applied_at IS NOT NULL, coalesce(g.applied_points, g.points)
+         FROM meta.turn t
+         JOIN public.gateway_result g ON g.round = t.round AND g.turn = t.turn AND g.annulled_at IS NOT NULL
+         WHERE t.season = $1
+           AND NOT EXISTS (SELECT 1 FROM meta.turn_annulled a WHERE a.turn_end = t.turn_end AND a.result_id = g.result_id)
+         ORDER BY t.turn_end, g.result_id
+         FOR UPDATE OF t",
+    )
+    .bind(season)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // War sums: what the annulment took from the leaderboard rows of the three sides.
+    let mut delta: HashMap<(i32, Uuid), [i64; 5]> = HashMap::new();
+    for (_, war, _, _, _, _, player, kind, faction, applied, p) in &rows {
+        if kind == "user_points" && *applied && faction.as_deref().and_then(side_index).is_some() && p.len() == 10 {
+            let d = delta.entry((*war, *player)).or_default();
+            for (k, i) in [3usize, 2, 4, 5, 6].into_iter().enumerate() {
+                d[k] += p[i];
+            }
+        }
+    }
+    for ((war, player), d) in delta {
+        sqlx::query(
+            "UPDATE meta.war_pilot SET points = greatest(points - $3, 0), kills = greatest(kills - $4, 0),
+                 deaths = greatest(deaths - $5, 0), wins = greatest(wins - $6, 0), sorties = greatest(sorties - $7, 0)
+             WHERE war = $1 AND player = $2",
+        )
+        .bind(war)
+        .bind(player)
+        .bind(d[0])
+        .bind(d[1])
+        .bind(d[2])
+        .bind(d[3])
+        .bind(d[4])
+        .execute(&mut *tx)
+        .await?;
+    }
+    // The stored pilots of the turns, computed again.
+    let mut turns: Vec<(DateTime<Utc>, i16, i16, bool)> = rows.iter().map(|r| (r.0, r.2, r.3, r.4)).collect();
+    turns.dedup();
+    let mut revised = Vec::new();
+    for &(end, round, turn, pilots) in &turns {
+        if pilots {
+            sqlx::query("DELETE FROM meta.turn_pilot WHERE turn_end = $1").bind(end).execute(&mut *tx).await?;
+            let fresh = from_results(&mut *tx, round, Some(turn)).await?;
+            insert(&mut *tx, end, &fresh).await?;
+            sqlx::query("UPDATE meta.turn SET pilots_rev = pilots_rev + 1 WHERE turn_end = $1").bind(end).execute(&mut *tx).await?;
+            revised.push(end);
+        }
+        mark_annulled(&mut *tx, end, round, turn).await?;
+    }
+    tx.commit().await?;
+    Ok(revised)
 }
 
 /// The decided turns whose pilots are stored.
@@ -290,7 +435,7 @@ pub async fn stored(pool: &PgPool, ends: &[DateTime<Utc>]) -> Result<Vec<Vec<Nam
             side: side.as_deref().and_then(side_index),
             stats,
             war_points,
-            streak: Streak { battles: battles.into(), best: best.into(), head: head.into(), tail: tail.into() },
+            streak: Streak { battles: battles.into(), best: best.into(), head: head.into(), tail: tail.into(), cut: false },
             vts: vt_of.remove(&(end, player)).unwrap_or_default(),
         };
         out[i].push(Named { name, row });
@@ -328,21 +473,37 @@ fn shown(name: Option<&str>, player: &Uuid, names: &Placeholders) -> String {
     public::clean_name(name).unwrap_or_else(|| names.label(player))
 }
 
-/// Combine the turns `turns` (in order) to one row per pilot, ranked: kill
-/// points, then kills, then the shown name. Awards per turn as schema 1
-/// (`public::turn_award_places` over the pilots of that turn).
-pub fn aggregate(turns: &[Vec<Named>], names: &mut Placeholders) -> Vec<Agg> {
-    let players: Vec<Uuid> = turns.iter().flatten().map(|n| n.row.player).collect();
+/// Combine the turns `turns` (in order) to one row per pilot, ranked by
+/// [`rank_order`]. `None`: a turn whose pilots are not stored; no win
+/// streak runs across it ([`Streak::gap`]). Awards per turn as schema 1
+/// (`public::turn_award_places` over the pilots of that turn). `places`:
+/// keep the award places of the turn (only for the file of one turn;
+/// review N5/N6, W880 addendum 7: the caller says so, not the number of turns).
+pub fn aggregate(turns: &[Option<Vec<Named>>], names: &mut Placeholders, places: bool) -> Vec<Agg> {
+    let players: Vec<Uuid> = turns.iter().flatten().flatten().map(|n| n.row.player).collect();
     names.assign(&players);
     let mut by: HashMap<Uuid, Agg> = HashMap::new();
+    // A gap so far: a pilot first seen after it may have fought in it too.
+    let mut gap_seen = false;
     for list in turns {
+        let Some(list) = list else {
+            gap_seen = true;
+            for a in by.values_mut() {
+                a.streak = a.streak.gap();
+            }
+            continue;
+        };
         let shown_names: Vec<String> = list.iter().map(|n| shown(n.name.as_deref(), &n.row.player, names)).collect();
         let stats: Vec<[i64; 10]> = list.iter().map(|n| n.row.stats).collect();
         let refs: Vec<&str> = shown_names.iter().map(String::as_str).collect();
-        let places = public::turn_award_places(&stats, &refs);
+        let turn_places = public::turn_award_places(&stats, &refs);
         for (i, n) in list.iter().enumerate() {
             let r = &n.row;
-            let a = by.entry(r.player).or_insert_with(|| Agg { player: r.player, ..Default::default() });
+            let a = by.entry(r.player).or_insert_with(|| Agg {
+                player: r.player,
+                streak: if gap_seen { Streak::default().gap() } else { Streak::default() },
+                ..Default::default()
+            });
             a.name = shown_names[i].clone();
             a.side = r.side.or(a.side);
             for k in 0..10 {
@@ -356,7 +517,7 @@ pub fn aggregate(turns: &[Vec<Named>], names: &mut Placeholders) -> Vec<Agg> {
                     None => a.vts.push((vt, b)),
                 }
             }
-            for (cat, list) in places.iter().enumerate() {
+            for (cat, list) in turn_places.iter().enumerate() {
                 if let Some(p) = list.iter().position(|&x| x == i) {
                     a.awards[cat] += 1;
                     a.award_firsts[cat] += i64::from(p == 0);
@@ -368,28 +529,63 @@ pub fn aggregate(turns: &[Vec<Named>], names: &mut Placeholders) -> Vec<Agg> {
     let mut rows: Vec<Agg> = by.into_values().collect();
     for a in &mut rows {
         a.vts.sort();
-        if turns.len() != 1 {
+        if !places {
             a.places = [None; 4];
         }
     }
-    rows.sort_by(|a, b| b.stats[3].cmp(&a.stats[3]).then(b.stats[2].cmp(&a.stats[2])).then(a.name.cmp(&b.name)).then(a.player.cmp(&b.player)));
+    rows.sort_by(rank_order);
     rows
+}
+
+/// Review N5/N6 (W880 addendum 7): the order of a leaderboard. Kill points,
+/// then kills (both descending) give the rank; equal values share it
+/// ([`ranks`]). Within a shared rank the player's UUID decides the order
+/// only (stable, a new name never moves a row).
+pub fn rank_order(a: &Agg, b: &Agg) -> std::cmp::Ordering {
+    rank_key(b).cmp(&rank_key(a)).then(a.player.cmp(&b.player))
+}
+
+fn rank_key(a: &Agg) -> (i64, i64) {
+    (a.stats[3], a.stats[2])
+}
+
+/// Competition ranks (1, 1, 3) of rows in [`rank_order`]: overall, and
+/// within each side (`side_rank`, None without a side).
+pub fn ranks(rows: &[Agg]) -> Vec<(usize, Option<usize>)> {
+    let mut out = Vec::with_capacity(rows.len());
+    // Per side: (rows so far, rank of the last row, its key).
+    let mut side: [(usize, usize, Option<(i64, i64)>); 3] = [(0, 0, None); 3];
+    let mut last: Option<((i64, i64), usize)> = None;
+    for (i, a) in rows.iter().enumerate() {
+        let key = rank_key(a);
+        let rank = match last {
+            Some((k, r)) if k == key => r,
+            _ => i + 1,
+        };
+        last = Some((key, rank));
+        let sr = a.side.map(|s| {
+            let (n, r, k) = &mut side[s];
+            *n += 1;
+            if *k != Some(key) {
+                *r = *n;
+                *k = Some(key);
+            }
+            *r
+        });
+        out.push((rank, sr));
+    }
+    out
 }
 
 /// The ranked rows as JSON (`pilots[]` of a leaderboard file). `places`:
 /// add the award places of the turn (turn files).
 pub fn rows_json(rows: &[Agg], vt_names: &HashMap<i16, String>, places: bool) -> Vec<Value> {
-    let mut side_rank = [0usize; 3];
     rows.iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let sr = a.side.map(|s| {
-                side_rank[s] += 1;
-                side_rank[s]
-            });
+        .zip(ranks(rows))
+        .map(|(a, (rank, sr))| {
             let s = &a.stats;
             let mut o = json!({
-                "rank": i + 1,
+                "rank": rank,
                 "side_rank": sr,
                 "pilot": a.name,
                 "side": a.side.map(|x| SIDES[x]),
@@ -479,7 +675,11 @@ pub fn war_stem(war: i32) -> String {
 /// of `round`, one list per turn, display names now and hidden players left
 /// out as in [`stored`].
 pub async fn live(pool: &PgPool, round: i16, upto: i16) -> Result<Vec<Vec<Named>>, sqlx::Error> {
-    let mut c = pool.acquire().await?;
+    // As `public::collect` (review N5/N6, W880 addendum 7): one consistent
+    // snapshot that cannot write, a slow query does not hold it long.
+    let mut c = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *c).await?;
+    sqlx::query("SET LOCAL statement_timeout = '20s'").execute(&mut *c).await?;
     let rows = from_results(&mut c, round, None).await?;
     let players: Vec<Uuid> = rows.iter().map(|r| r.player).collect();
     let hidden: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(

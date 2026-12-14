@@ -88,11 +88,20 @@ impl Tables {
 
     /// Read the data file (see the module text).
     pub fn load(path: &Path) -> Result<Self, String> {
-        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() != BLOCK_LEN as u64 {
-            return Err(format!("{}: {} bytes, expected {BLOCK_LEN}", path.display(), meta.len()));
+        use std::io::Read;
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        // Review N5/N6 (W880 addendum 7): checks on the open handle, never
+        // more than one byte past the block read (no race between a check of
+        // the path and the read, no unbounded read of a wrong file).
+        let file = std::fs::File::open(path).map_err(err)?;
+        if !file.metadata().map_err(err)?.is_file() {
+            return Err(format!("{}: not a regular file", path.display()));
         }
-        let block = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut block = Vec::with_capacity(BLOCK_LEN + 1);
+        file.take(BLOCK_LEN as u64 + 1).read_to_end(&mut block).map_err(err)?;
+        if block.len() != BLOCK_LEN {
+            return Err(format!("{}: {} bytes or more, expected {BLOCK_LEN}", path.display(), block.len()));
+        }
         Self::from_game_block(&block).map_err(|e| format!("{}: {e}", path.display()))
     }
 }

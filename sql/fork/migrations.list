@@ -45,3 +45,4 @@ once        fork/w862_battle_plan_link.sql
 once        fork/w852_vt_rating.sql
 once        fork/w880_war_fields.sql
 once        fork/w880_leaderboards.sql
+once        fork/w880_public_files.sql

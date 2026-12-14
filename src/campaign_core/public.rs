@@ -1218,6 +1218,20 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     build_doc(cfg, snap, names, true)
 }
 
+/// Everyone who may appear in a document built from `snap` (in the order the
+/// placeholder numbers are assigned; duplicates possible). W880 addendum 7:
+/// the players of a round archive (`meta.public_file`).
+pub fn snapshot_players(snap: &Snapshot) -> Vec<Uuid> {
+    let mut everyone: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
+    everyone.extend(snap.battles.iter().map(|b| b.player));
+    everyone.extend(snap.turn_rows.iter().map(|r| r.player));
+    everyone.extend(snap.pilot_battles.iter().map(|b| b.player));
+    everyone.extend(snap.match_rows.iter().map(|b| b.player));
+    everyone.extend(snap.season_pilots.iter().map(|p| p.player));
+    everyone.extend(snap.war_pilots.iter().map(|w| w.pilot.player));
+    everyone
+}
+
 /// Security review W875: the document of a finished round for its archive
 /// (`meta_export`). No profiles outside the list (`profiles[]` stays empty):
 /// the archive keeps none of them, so they must not take the room of its
@@ -1234,14 +1248,7 @@ fn build_doc(
 ) -> (Value, Vec<(String, Value)>) {
     let period = &snap.period;
     // Placeholder numbers for everyone who may appear, before any is used.
-    let mut everyone: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
-    everyone.extend(snap.battles.iter().map(|b| b.player));
-    everyone.extend(snap.turn_rows.iter().map(|r| r.player));
-    everyone.extend(snap.pilot_battles.iter().map(|b| b.player));
-    everyone.extend(snap.match_rows.iter().map(|b| b.player));
-    everyone.extend(snap.season_pilots.iter().map(|p| p.player));
-    everyone.extend(snap.war_pilots.iter().map(|w| w.pilot.player));
-    names.assign(&everyone);
+    names.assign(&snapshot_players(snap));
     let minute = |t: DateTime<Utc>| ts(t - chrono::Duration::seconds(t.timestamp().rem_euclid(60)));
     // Everyone has a number now: read-only from here on.
     let names: &Placeholders = names;

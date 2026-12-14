@@ -39,7 +39,7 @@ pub(super) static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// W835: empty schema meta inside the caller's transaction (rolled back with
 /// it); hold [`META_DB`].
 pub(super) async fn isolate_meta(c: &mut sqlx::PgConnection) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
 }
 
 /// The operations of decided turns and a live turn (as `export` builds them).
@@ -730,7 +730,7 @@ fn meta_export_size_limit_and_write_once() {
 
 /// Empty schema meta (the database tests own it while they hold [`META_DB`]).
 async fn reset_meta(pool: &sqlx::PgPool) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
 }
 
 /// Sector `sector` (0..24) of `round` goes to `winner` with 100 points.
@@ -1504,7 +1504,8 @@ async fn db_leaderboards_turn_round_war() {
     assert_eq!((ra["points"].as_i64(), ra["battles"].as_i64(), ra["best_streak"].as_i64(), ra["war_points"].as_i64()), (Some(650), Some(3), Some(2), Some(150)));
     assert_eq!(ra["top_vt"], super::public::vt_display_name(&vt_names, 7));
     assert_eq!(ra["award_places"][1], 1, "first in kill points");
-    assert_eq!(row_of(&t1, &bee)["rank"], 2);
+    // Equal kill points and kills (650, 5): the same rank (review N5/N6, W880 addendum 7).
+    assert_eq!(row_of(&t1, &bee)["rank"], 1);
     let text = std::fs::read_to_string(&t1_path).unwrap();
     assert!(!text.contains(&ban));
     assert_no_ids(&text, &[a.0, b.0, n.0, x.0]);
@@ -1606,15 +1607,181 @@ fn meta_export_example_leaderboards() {
     let mut nm = names();
     let turn_head = leaderboard_head(&h, "turn", json!({"war": 2, "week": 18, "season": 1, "round": 3, "turn": 2,
         "operation": "Cobalt", "decided_at": "2030-03-04T06:00:00Z"}));
-    let turn = leaderboard_pages(&turn_head, &super::leaderboard::turn_stem(1, 3, 2), &turns[1..], &mut nm, &vt_names);
+    let all: Vec<Option<Vec<Named>>> = turns.iter().cloned().map(Some).collect();
+    let turn = leaderboard_pages(&turn_head, &super::leaderboard::turn_stem(1, 3, 2), &all[1..], &mut nm, &vt_names, true);
     assert_eq!(turn.len(), 1);
     assert_eq!(turn[0].0, "rounds/season-1-round-3/turn-2.json");
     assert_keys(&turn[0].1);
     check_testdata("leaderboard-turn.json", &turn[0].1);
     let war_head = leaderboard_head(&h, "war", json!({"war": 2, "status": "running", "weeks": 18, "pilot_weeks": 18}));
-    let war = leaderboard_pages(&war_head, &super::leaderboard::war_stem(2), &turns, &mut nm, &vt_names);
+    let war = leaderboard_pages(&war_head, &super::leaderboard::war_stem(2), &all, &mut nm, &vt_names, false);
     assert_keys(&war[0].1);
     assert_eq!(war[0].1["pilots"][0]["pilot"], "Kite");
     assert_eq!(war[0].1["pilots"][0]["best_streak"], 5, "T T over the turn boundary, then T T T");
     check_testdata("leaderboard-war.json", &war[0].1);
+}
+
+/// Every file below `dir` (path relative to it, bytes).
+fn files_below(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Review N5/N6 (W880 addendum 7), findings 1-3: a pilot hidden after the
+/// turn change leaves every file (turn and round leaderboards, the archive
+/// of an earlier season, the leaderboard and `war.json` of an ended war),
+/// every other file stays byte for byte; a result annulled after the turn
+/// change leaves the stored turn, the war sums and the turn file; without a
+/// running turn the live files go.
+#[tokio::test]
+async fn db_hidden_pilot_and_annulment_rewrite_files() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let low = base - 5_000;
+    let t = t0();
+    let tag = fresh() % 100_000;
+    let out = std::env::temp_dir().join(format!("w880-n7-{tag}"));
+    let c = PublicConfig { out_dir: out.clone(), leaderboard_size: 10, battles: 20, ..cfg() };
+    let dir = war_dir(&c);
+    let mut names = Placeholders::new(&[9u8; 32], "n7");
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    let (ace, bee, ban, ann) = (format!("N7 Ace {tag}"), format!("N7 Bee {tag}"), format!("N7 Ban {tag}"), format!("N7 Ann {tag}"));
+    let a = player(&pool, "hsd", Some(&ace), false, false).await;
+    let b = player(&pool, "prf", Some(&bee), false, false).await;
+    let x = player(&pool, "hsd", Some(&ban), false, false).await;
+    let y = player(&pool, "rb", Some(&ann), false, false).await;
+
+    // Season 1, round `base`: HSD decides the war in turn 5, it ends with turn 8.
+    set_board(&pool, 1, "30003000300030003000300030003000300030000300", "HHHHHHHHHHP").await;
+    battle_with_vt(&pool, a, base, 5, 0, "hsd", true, Some(7)).await;
+    battle_with_vt(&pool, b, base, 5, 1, "prf", false, None).await;
+    battle_with_vt(&pool, x, base, 5, 2, "hsd", true, Some(9)).await;
+    tides(&pool, base, 5, [3, 0, 0], [300, 0, 0]).await;
+    for (k, turn) in [(1, 5), (2, 6), (3, 7), (4, 8)] {
+        meta_store::turn_end(&mut *conn(&pool).await, base, turn, at(t, k), 0).await.unwrap();
+    }
+    let st = export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 5))).await.unwrap();
+    assert_eq!((st.archives_written, st.leaderboard_errors, st.archive_errors, st.rewritten), (1, 0, 0, 0));
+    // Season 2 (the round counter starts over): war 2, the annulled pilot plays turn 1.
+    battle_with_vt(&pool, y, low, 1, 0, "rb", true, Some(4)).await;
+    battle_with_vt(&pool, a, low, 1, 1, "hsd", true, None).await;
+    tides(&pool, low, 1, [1, 0, 2], [100, 0, 200]).await;
+    let d = meta_store::turn_end(&mut *conn(&pool).await, low, 1, at(t, 5), 0).await.unwrap();
+    assert_eq!((d.war, d.season), (2, 2));
+    let now = (low, 2, at(t, 6));
+    export(&pool, &c, &mut names, Utc::now(), now).await.unwrap();
+
+    let r1 = format!("rounds/season-1-round-{base}");
+    let archive = format!("{r1}.json");
+    let turn5 = format!("{r1}/turn-5.json");
+    let round_lb = format!("{r1}/leaderboard.json");
+    let low_t1 = format!("rounds/season-2-round-{low}/turn-1.json");
+    // Rewritten on every export anyway (running war, index, live).
+    let always = ["index.json", "2/war.json", "2/leaderboard.json", "live/round.json", "live/turn.json"];
+    let before = files_below(&dir);
+    for f in [&archive, &turn5, &round_lb, &"1/leaderboard.json".to_owned(), &"1/war.json".to_owned()] {
+        assert!(String::from_utf8_lossy(&before[f.as_str()]).contains(&ban), "{f} names the pilot before");
+    }
+    assert!(!String::from_utf8_lossy(&before[&format!("{r1}/turn-6.json")]).contains(&ban));
+
+    // 1. The pilot is banned after the turn change.
+    sqlx::query("UPDATE accounts SET banned = true WHERE xuid = $1").bind(x.0).execute(&pool).await.unwrap();
+    let st = export(&pool, &c, &mut names, Utc::now(), now).await.unwrap();
+    assert_eq!((st.rewritten, st.leaderboard_errors, st.archive_errors, st.war_errors), (5, 0, 0, 0));
+    let after = files_below(&dir);
+    assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
+    let changed = [&archive, &turn5, &round_lb, &"1/leaderboard.json".to_owned(), &"1/war.json".to_owned()];
+    for (f, bytes) in &after {
+        assert!(!String::from_utf8_lossy(bytes).contains(&ban), "{f} still names the hidden pilot");
+        if always.contains(&f.as_str()) {
+            continue;
+        }
+        let should_change = changed.iter().any(|c| c.as_str() == f);
+        assert_eq!(&before[f] != bytes, should_change, "{f}");
+    }
+    // The archive of the earlier season: nothing to build it from again, its pilot parts are withdrawn.
+    let arch = read_json(&dir.join(&archive));
+    assert_eq!((arch["pilots_withdrawn"].as_bool(), arch["leaderboards"].is_null(), arch["matches"].clone()), (Some(true), true, json!([])));
+    assert!(arch["turns"].as_array().unwrap().iter().all(|t| t["pilot"].is_null()));
+    assert_eq!(arch["turns"][4]["meta"]["decided"], true, "the board stays");
+    let t5 = read_json(&dir.join(&turn5));
+    assert_eq!((t5["pilots_total"].as_i64(), row_of(&t5, &ace)["rank"].as_i64()), (Some(2), Some(1)));
+    // Stable: the next export writes nothing again.
+    let st = export(&pool, &c, &mut names, Utc::now(), now).await.unwrap();
+    assert_eq!(st.rewritten, 0);
+    let again = files_below(&dir);
+    for (f, bytes) in &again {
+        if !always.contains(&f.as_str()) {
+            assert_eq!(&after[f], bytes, "{f}");
+        }
+    }
+
+    // 3. The result of the other pilot is annulled after its turn change.
+    let war_pts = |p: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT points FROM meta.war_pilot WHERE war = 2 AND player = $1")
+                .bind(p)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(war_pts(y.0).await, 300);
+    let ace_war = war_pts(a.0).await;
+    assert!(String::from_utf8_lossy(&again[&low_t1]).contains(&ann));
+    let ext: String = sqlx::query_scalar("SELECT external_id FROM core.identity WHERE identity_id = $1").bind(y.1).fetch_one(&pool).await.unwrap();
+    sqlx::query("SELECT * FROM annul_identity_results('steelbound', $1, false, false, 'w880-test')").bind(&ext).execute(&pool).await.unwrap();
+    let revised = super::leaderboard::refresh_annulled(&mut *conn(&pool).await, low, 2).await.unwrap();
+    assert_eq!(revised, vec![at(t, 5)]);
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn_pilot WHERE player = $1").bind(y.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, 0, "the annulled pilot had nothing else in the turn");
+    assert_eq!((war_pts(y.0).await, war_pts(a.0).await), (0, ace_war), "only the annulled stats leave the war sums");
+    assert!(super::leaderboard::refresh_annulled(&mut *conn(&pool).await, low, 2).await.unwrap().is_empty(), "idempotent");
+    let st = export(&pool, &c, &mut names, Utc::now(), now).await.unwrap();
+    assert_eq!(st.rewritten, 1, "the turn file");
+    let fin = files_below(&dir);
+    assert!(!String::from_utf8_lossy(&fin[&low_t1]).contains(&ann));
+    assert!(!String::from_utf8_lossy(&fin["2/leaderboard.json"]).contains(&ann));
+    row_of(&read_json(&dir.join(&low_t1)), &ace);
+    for (f, bytes) in &fin {
+        if !always.contains(&f.as_str()) && f != &low_t1 {
+            assert_eq!(&again[f], bytes, "{f}");
+        }
+    }
+    // An annulment before the turn change is reflected by the turn itself: nothing to compute again.
+    battle_with_vt(&pool, b, low, 2, 0, "prf", true, None).await;
+    let ext_b: String = sqlx::query_scalar("SELECT external_id FROM core.identity WHERE identity_id = $1").bind(b.1).fetch_one(&pool).await.unwrap();
+    sqlx::query("SELECT * FROM annul_identity_results('steelbound', $1, false, false, 'w880-test')").bind(&ext_b).execute(&pool).await.unwrap();
+    meta_store::turn_end(&mut *conn(&pool).await, low, 2, at(t, 6), 0).await.unwrap();
+    assert!(super::leaderboard::refresh_annulled(&mut *conn(&pool).await, low, 3).await.unwrap().is_empty());
+
+    // Files written before addendum 7 (no record): written once again, then recorded.
+    sqlx::query("DELETE FROM meta.public_file").execute(&pool).await.unwrap();
+    let st = export(&pool, &c, &mut names, Utc::now(), (low, 3, at(t, 7))).await.unwrap();
+    assert!(st.rewritten > 0 && st.leaderboard_errors + st.archive_errors + st.war_errors == 0, "{st:?}");
+    assert!(read_json(&dir.join(&archive))["pilots_withdrawn"] == true);
+    let st = export(&pool, &c, &mut names, Utc::now(), (low, 3, at(t, 7))).await.unwrap();
+    assert_eq!(st.rewritten, 0);
+
+    // 2. Without a running turn (the period's turn is decided) the live files go.
+    assert!(dir.join("live").join("turn.json").exists());
+    export(&pool, &c, &mut names, Utc::now(), (low, 2, at(t, 6))).await.unwrap();
+    assert!(!dir.join("live").join("turn.json").exists() && !dir.join("live").join("round.json").exists());
+    assert_eq!(read_json(&dir.join("index.json"))["live"], json!({"round": null, "turn": null}));
+    std::fs::remove_dir_all(&out).unwrap();
 }
