@@ -50,7 +50,7 @@ use super::meta_map::{
     Board, Change, FIELDS_PER_REGION, Fields, MetaMap, Order, Owner, Quota, SIDES, Take, TurnScore, orders,
     play_turn, possible_in_turn, rank_turn,
 };
-use super::operation::{Operations, running_season};
+use super::operation::{Operations, running_season_at};
 use super::public::{self, SECTORS_PER_TURN, TURNS_PER_ROUND};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -711,28 +711,10 @@ async fn decide_turn(
         .execute(&mut *tx)
         .await?;
     }
-    // War sums: pilots of the turn (leaderboard) and VTs (battle_vt).
-    sqlx::query(
-        "INSERT INTO meta.war_pilot (war, player, side, points, kills, deaths, wins, sorties)
-         SELECT $1, l.xuid, (array_agg(l.faction::text ORDER BY l.\"map\" DESC))[1],
-                SUM(l.stat4), SUM(l.stat3), SUM(l.stat5), SUM(l.stat6), SUM(l.stat7)
-         FROM public.leaderboard l
-         WHERE l.round = $2 AND l.turn = $3 AND l.faction::text IN ('hsd', 'prf', 'rb')
-         GROUP BY l.xuid
-         HAVING SUM(abs(l.stat3) + abs(l.stat4) + abs(l.stat5) + abs(l.stat6) + abs(l.stat7)) > 0
-         ON CONFLICT (war, player) DO UPDATE SET
-             side = EXCLUDED.side,
-             points = meta.war_pilot.points + EXCLUDED.points,
-             kills = meta.war_pilot.kills + EXCLUDED.kills,
-             deaths = meta.war_pilot.deaths + EXCLUDED.deaths,
-             wins = meta.war_pilot.wins + EXCLUDED.wins,
-             sorties = meta.war_pilot.sorties + EXCLUDED.sorties",
-    )
-    .bind(war.war)
-    .bind(round)
-    .bind(turn)
-    .execute(&mut *tx)
-    .await?;
+    // War sums: the VTs (battle_vt) here; the pilots of the turn with its
+    // stored pilots below (`leaderboard::record`, W880 addendum 8: the war
+    // sums are the shares of the stored turns, so an annulment later sets
+    // them again exactly).
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO meta.war_vt (war, side, vt_type, battles)
          SELECT $1, g.faction::text, v.vt_type, count(*)
@@ -763,7 +745,8 @@ async fn decide_turn(
         .await?;
     }
     record_sectors(&mut *tx, season, map_base).await?;
-    // W880 addendum 6: the pilots of the turn (turn, round and war leaderboards).
+    // W880 addendum 6: the pilots of the turn (turn, round and war
+    // leaderboards); addendum 8: and their war sums (`meta.war_pilot`).
     super::leaderboard::record(&mut *tx, season).await?;
     if out.ends_war {
         let w = war.decided.map(|d| d.side).or(out.decided).expect("ends only when decided");
@@ -856,13 +839,30 @@ pub async fn island(c: &mut PgConnection) -> Result<Vec<SectorMemory>, MetaError
     Ok(island_memory(&rows))
 }
 
+/// The meta map's season of the running period (round, turn) and the start
+/// of the running campaign season (`public.season`, None without one).
+/// Review N7 (W880 addendum 8): with a start, the last decided turn belongs
+/// to the running season exactly when it ended after the start
+/// ([`running_season_at`]; right after a season reset the new R1T1 is not
+/// the old one).
+pub async fn running_season_of(c: &mut PgConnection, round: i16, turn: i16) -> Result<(i16, Option<DateTime<Utc>>), sqlx::Error> {
+    let last: Option<(i16, i16, i16, DateTime<Utc>)> =
+        sqlx::query_as("SELECT season, round, turn, turn_end FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
+            .fetch_optional(&mut *c)
+            .await?;
+    let start: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT started_at FROM public.season WHERE status = 'running'")
+        .fetch_optional(&mut *c)
+        .await?;
+    Ok((running_season_at(last, start, round, turn), start))
+}
+
 /// The operations of the campaign instance and the season of the running
 /// period (round, turn): every (season, round) of `meta.turn`, plus the
 /// running round.
 pub async fn operations(c: &mut PgConnection, round: i16, turn: i16) -> Result<(Operations, i16), MetaError> {
     let keys: Vec<(i16, i16, i16)> =
         sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end").fetch_all(&mut *c).await?;
-    let season = running_season(keys.last().copied(), round, turn);
+    let (season, _) = running_season_of(&mut *c, round, turn).await?;
     let ops = Operations::from_turns(keys.iter().map(|&(s, r, _)| (s, r))).with_running(season, round);
     Ok((ops, season))
 }
@@ -933,11 +933,7 @@ pub async fn live_turn(
         return Ok(None);
     }
     let weeks: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn WHERE war = $1").bind(war.war).fetch_one(&mut *c).await?;
-    let last: Option<(i16, i16, i16)> =
-        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
-            .fetch_optional(&mut *c)
-            .await?;
-    let season = running_season(last, round, turn);
+    let (season, _) = running_season_of(&mut *c, round, turn).await?;
     let score = turn_score(&mut c, round, turn, map_base).await?;
     Ok(Some(LiveTurn { war: war.war, week: weeks as i32 + 1, season, round, turn, ends_at, score }))
 }

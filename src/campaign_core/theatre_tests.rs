@@ -68,6 +68,15 @@ fn theatre_file_missing_or_wrong_is_no_crash() {
     std::fs::write(&wrong, [1u8; 10]).unwrap();
     assert!(Tables::load(&wrong).unwrap_err().contains("expected"));
     assert!(load_for_export(&wrong).is_none());
+    // Addendum 8: not a regular file (a directory here; a FIFO or device the
+    // same way) is refused before it is opened.
+    assert!(Tables::load(&dir).unwrap_err().contains("not a regular file"));
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&wrong, &link).unwrap();
+        assert!(Tables::load(&link).unwrap_err().contains("not a regular file"));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -811,6 +811,16 @@ fn operation_numbers_count_over_seasons() {
     assert_eq!(running_season(Some((2, 2, 5)), 2, 6), 2);
     assert_eq!(running_season(Some((2, 2, 8)), 1, 1), 3);
     assert_eq!(running_season(None, 4, 2), 1);
+    // Addendum 8 (review N7): with the start of the running campaign season.
+    // A reset after exactly one decided turn: R1T1 again is the new season.
+    use super::operation::running_season_at;
+    let t = |h: i64| chrono::DateTime::from_timestamp(1_900_000_000 + h * 3600, 0).unwrap();
+    assert_eq!(running_season(Some((1, 1, 1)), 1, 1), 1, "the counter alone cannot tell");
+    assert_eq!(running_season_at(Some((1, 1, 1, t(0))), Some(t(1)), 1, 1), 2);
+    assert_eq!(running_season_at(Some((1, 1, 1, t(2))), Some(t(1)), 1, 1), 1, "decided in the running season");
+    assert_eq!(running_season_at(Some((1, 1, 1, t(1))), Some(t(1)), 1, 2), 2, "ended at the start: before it");
+    assert_eq!(running_season_at(Some((2, 2, 8, t(0))), None, 1, 1), 3, "no season row: the counter rule");
+    assert_eq!(running_season_at(None, Some(t(1)), 3, 4), 1);
     let ops = ops.with_running(2, 3);
     assert_eq!((ops.number(2, 3), ops.count()), (Some(6), 6));
     // Already there: unchanged.

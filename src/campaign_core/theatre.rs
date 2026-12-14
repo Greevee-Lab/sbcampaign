@@ -93,6 +93,11 @@ impl Tables {
         // Review N5/N6 (W880 addendum 7): checks on the open handle, never
         // more than one byte past the block read (no race between a check of
         // the path and the read, no unbounded read of a wrong file).
+        // Addendum 8: before opening, the path itself must be a regular file
+        // (not followed: a FIFO or device would block or never end the open).
+        if !std::fs::symlink_metadata(path).map_err(err)?.is_file() {
+            return Err(format!("{}: not a regular file", path.display()));
+        }
         let file = std::fs::File::open(path).map_err(err)?;
         if !file.metadata().map_err(err)?.is_file() {
             return Err(format!("{}: not a regular file", path.display()));

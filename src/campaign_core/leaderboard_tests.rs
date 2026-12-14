@@ -30,6 +30,7 @@ fn turn_row(player: u64, turn: i16, side: Option<usize>, kp: i64, kills: i64, wi
         war_points: 10 * kp,
         streak: Streak::of(wins.iter().copied()),
         vts: vts.to_vec(),
+        war: None,
     }
 }
 

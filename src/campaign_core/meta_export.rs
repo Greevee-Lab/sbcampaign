@@ -840,6 +840,17 @@ pub fn write_pages(dir: &Path, pages: &[(String, Value)]) -> Result<bool, Box<dy
     Ok(true)
 }
 
+/// Remove the live round and turn lists (no running turn, or writing them
+/// failed).
+fn remove_live(dir: &Path, stats: &mut ExportStats) {
+    for level in ["round", "turn"] {
+        if let Err(e) = remove_pages(dir, &lb::live_stem(level), 1) {
+            eprintln!("public export: live leaderboard {level} not removed: {e}");
+            stats.leaderboard_errors += 1;
+        }
+    }
+}
+
 /// Remove the pages `from`, `from + 1`, ... of `stem` below `dir` (up to the
 /// first that does not exist).
 pub fn remove_pages(dir: &Path, stem: &str, from: usize) -> std::io::Result<usize> {
@@ -1356,16 +1367,12 @@ pub async fn export(
             if let Err(e) = done {
                 eprintln!("public export: live leaderboards not written: {e}");
                 stats.leaderboard_errors += 1;
+                // Review N7 (W880 addendum 8): no stale live list stays (a
+                // pilot hidden since would remain in it).
+                remove_live(&dir, &mut stats);
             }
         }
-        None => {
-            for level in ["round", "turn"] {
-                if let Err(e) = remove_pages(&dir, &lb::live_stem(level), 1) {
-                    eprintln!("public export: live leaderboard {level} not removed: {e}");
-                    stats.leaderboard_errors += 1;
-                }
-            }
-        }
+        None => remove_live(&dir, &mut stats),
     }
     let mut index = build_index(&h, &listed, &ops);
     add_leaderboard_links(&mut index, &all, &ops, &|p: &str| dir.join(p).is_file());

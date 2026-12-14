@@ -114,3 +114,26 @@ pub fn running_season(last: Option<(i16, i16, i16)>, round: i16, turn: i16) -> i
         Some((s, _, _)) => s + 1,
     }
 }
+
+/// [`running_season`] with the start of the running campaign season
+/// (`public.season.started_at`, W880 addendum 8): the last decided turn
+/// (season, round, turn, turn_end) belongs to it when it ended after the
+/// start, else the running season is the next one. Without a start (or
+/// without a decided turn) the counter rule of [`running_season`].
+pub fn running_season_at(
+    last: Option<(i16, i16, i16, chrono::DateTime<chrono::Utc>)>,
+    start: Option<chrono::DateTime<chrono::Utc>>,
+    round: i16,
+    turn: i16,
+) -> i16 {
+    match (last, start) {
+        (Some((s, _, _, end)), Some(start)) => {
+            if end > start {
+                s
+            } else {
+                s + 1
+            }
+        }
+        (last, _) => running_season(last.map(|(s, r, t, _)| (s, r, t)), round, turn),
+    }
+}
