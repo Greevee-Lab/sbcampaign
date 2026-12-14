@@ -763,6 +763,8 @@ async fn decide_turn(
         .await?;
     }
     record_sectors(&mut *tx, season, map_base).await?;
+    // W880 addendum 6: the pilots of the turn (turn, round and war leaderboards).
+    super::leaderboard::record(&mut *tx, season).await?;
     if out.ends_war {
         let w = war.decided.map(|d| d.side).or(out.decided).expect("ends only when decided");
         end_war(&mut *tx, war.war, turn_end, w).await?;

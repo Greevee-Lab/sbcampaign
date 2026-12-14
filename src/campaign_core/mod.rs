@@ -20,6 +20,7 @@ pub mod faction_swap;
 pub mod gateway;
 pub mod hangar;
 pub mod identity;
+pub mod leaderboard;
 pub mod meta_export;
 pub mod meta_map;
 pub mod meta_store;
@@ -43,6 +44,8 @@ pub mod vt_combat;
 mod tests;
 #[cfg(test)]
 mod theatre_tests;
+#[cfg(test)]
+mod leaderboard_tests;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]

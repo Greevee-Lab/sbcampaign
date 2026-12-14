@@ -39,7 +39,7 @@ pub(super) static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// W835: empty schema meta inside the caller's transaction (rolled back with
 /// it); hold [`META_DB`].
 pub(super) async fn isolate_meta(c: &mut sqlx::PgConnection) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
 }
 
 /// The operations of decided turns and a live turn (as `export` builds them).
@@ -182,6 +182,10 @@ const KEYS2: &[&str] = &[
     "sectors", "matches",
     // W880 addendum 5: what separates two neighbouring places of the live turn (a tie is visible).
     "separated_by",
+    // W880 addendum 6: leaderboards of turns, rounds and wars (links in the index, the files).
+    "leaderboard", "scope", "page", "pages", "next", "pilots_total", "page_size", "side_rank", "hits", "shots",
+    "base_captures", "capture_count", "tippings", "best_streak", "top_vt", "awards", "award_firsts", "award_places",
+    "categories", "per_turn", "pilot_weeks",
 ];
 
 fn assert_keys(doc: &Value) {
@@ -726,7 +730,7 @@ fn meta_export_size_limit_and_write_once() {
 
 /// Empty schema meta (the database tests own it while they hold [`META_DB`]).
 async fn reset_meta(pool: &sqlx::PgPool) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
 }
 
 /// Sector `sector` (0..24) of `round` goes to `winner` with 100 points.
@@ -1376,4 +1380,192 @@ async fn db_meta_forecast_equals_the_turn_end() {
         assert_eq!((&f["owners"], &f["fields"]), (&after["owners"], &after["fields"]), "turn {turn}");
         assert_eq!(f["decides"].is_string(), d.war_won, "turn {turn}");
     }
+}
+
+/// W880 addendum 6: a booked battle with its VT (the latest result of `who`).
+async fn battle_with_vt(pool: &sqlx::PgPool, who: (Uuid, Uuid), round: i16, turn: i16, map: i16, side: &str, win: bool, vt: Option<i16>) {
+    let stats = if win { [10, 20, 2, 300, 1, 1, 1, 0, 0, 0] } else { [5, 20, 1, 50, 1, 0, 1, 0, 0, 0] };
+    result(pool, who, round, turn, map, side, stats, 50, false).await;
+    if let Some(vt) = vt {
+        sqlx::query(
+            "INSERT INTO battle_vt (identity_id, player_id, faction, vt_type, vt_types, result_id)
+             SELECT $1, $2, $3::faction, $4, ARRAY[$4], max(result_id) FROM gateway_result
+             WHERE player_id = $2 AND kind = 'user_points'",
+        )
+        .bind(who.1)
+        .bind(who.0)
+        .bind(side)
+        .bind(vt)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+fn read_json(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+fn row_of<'a>(doc: &'a Value, pilot: &str) -> &'a Value {
+    doc["pilots"].as_array().unwrap().iter().find(|r| r["pilot"] == pilot).unwrap_or_else(|| panic!("{pilot} missing"))
+}
+
+#[tokio::test]
+async fn db_leaderboards_turn_round_war() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    let out = std::env::temp_dir().join(format!("w880-lb-{tag}"));
+    let c = PublicConfig { out_dir: out.clone(), leaderboard_size: 10, battles: 20, ..cfg() };
+    let dir = war_dir(&c);
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    let (ace, bee, ban) = (format!("LB Ace {tag}"), format!("LB Bee {tag}"), format!("LB Ban {tag}"));
+    let a = player(&pool, "hsd", Some(&ace), false, false).await;
+    let b = player(&pool, "prf", Some(&bee), false, false).await;
+    let n = player(&pool, "rb", None, false, false).await;
+    let x = player(&pool, "hsd", Some(&ban), true, false).await;
+    // Turn 1: Ace W W L (VTs 7, 7, 9), Bee L W W, the banned pilot W.
+    for (map, win, vt) in [(0, true, Some(7)), (1, true, Some(7)), (2, false, Some(9))] {
+        battle_with_vt(&pool, a, base, 1, map, "hsd", win, vt).await;
+    }
+    for (map, win) in [(0, false), (1, true), (2, true)] {
+        battle_with_vt(&pool, b, base, 1, map, "prf", win, None).await;
+    }
+    battle_with_vt(&pool, x, base, 1, 0, "hsd", true, None).await;
+    meta_store::turn_end(&mut *conn(&pool).await, base, 1, at(t, 1), 0).await.unwrap();
+    // Turn 2: Bee W W (the streak goes on), Ace W, the pilot without a name L.
+    for map in 0..2 {
+        battle_with_vt(&pool, b, base, 2, map, "prf", true, Some(4)).await;
+    }
+    battle_with_vt(&pool, a, base, 2, 0, "hsd", true, None).await;
+    battle_with_vt(&pool, n, base, 2, 0, "rb", false, None).await;
+    // The running turn and round live, in the same format.
+    let mut names = Placeholders::new(&[9u8; 32], "lb");
+    export(&pool, &c, &mut names, Utc::now(), (base, 2, at(t, 2))).await.unwrap();
+    let live_turn = read_json(&dir.join("live").join("turn.json"));
+    let live_round = read_json(&dir.join("live").join("round.json"));
+    assert_keys(&live_turn);
+    assert_eq!((live_turn["scope"].as_str(), live_turn["live"].as_bool(), live_turn["turn"].as_i64()), (Some("turn"), Some(true), Some(2)));
+    assert_eq!((live_round["scope"].as_str(), live_round["turns"].clone()), (Some("round"), json!([1, 2])));
+    assert_eq!(row_of(&live_round, &bee)["best_streak"], 4);
+    assert_eq!(live_turn["pilots_total"], 3, "the hidden pilot played turn 1 only, the others are listed");
+    let idx = read_json(&dir.join("index.json"));
+    assert_eq!(idx["live"], json!({"round": "live/round.json", "turn": "live/turn.json"}));
+    meta_store::turn_end(&mut *conn(&pool).await, base, 2, at(t, 2), 0).await.unwrap();
+
+    // Stored per turn: every pilot with a value, hidden ones too (left out when reading).
+    let stored: Vec<(i16, i64, i32, i32, i32, i32)> = sqlx::query_as(
+        "SELECT t.turn, p.war_points, p.battles, p.streak_best, p.streak_head, p.streak_tail
+         FROM meta.turn_pilot p JOIN meta.turn t USING (turn_end) WHERE p.player = $1 ORDER BY t.turn",
+    )
+    .bind(a.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, vec![(1, 150, 3, 2, 2, 0), (2, 50, 1, 1, 1, 1)]);
+    let hidden: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn_pilot WHERE player = $1").bind(x.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(hidden, 1);
+    let vts: Vec<(i16, i32)> = sqlx::query_as("SELECT vt_type, battles FROM meta.turn_pilot_vt WHERE player = $1 ORDER BY vt_type")
+        .bind(a.0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(vts, vec![(7, 2), (9, 1)]);
+
+    // Turns 3..8 without battles: the round is finished.
+    for turn in 3..=8 {
+        meta_store::turn_end(&mut *conn(&pool).await, base, turn, at(t, turn.into()), 0).await.unwrap();
+    }
+    let st = export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 9))).await.unwrap();
+    assert_eq!((st.leaderboards_written, st.leaderboard_errors), (8, 0), "turns 2..8 and the round (turn 1 during turn 2)");
+    // The decided turn keeps the list the live turn showed (nothing changed since).
+    let t2 = read_json(&dir.join("rounds").join(format!("season-1-round-{base}")).join("turn-2.json"));
+    assert_eq!(t2["pilots"], live_turn["pilots"]);
+    for f in ["turn-1.json", "leaderboard.json"] {
+        assert_keys(&read_json(&dir.join("rounds").join(format!("season-1-round-{base}")).join(f)));
+    }
+    assert_keys(&read_json(&dir.join("1").join("leaderboard.json")));
+    assert_keys(&read_json(&dir.join("index.json")));
+    let vt_names = meta_store::vt_names(&pool).await.unwrap();
+    let round_dir = dir.join("rounds").join(format!("season-1-round-{base}"));
+
+    // The turn file: every pilot of the turn, the hidden one left out.
+    let t1_path = round_dir.join("turn-1.json");
+    let t1 = read_json(&t1_path);
+    assert_eq!((t1["kind"].as_str(), t1["scope"].as_str()), (Some("leaderboard"), Some("turn")));
+    assert_eq!((t1["war"].as_i64(), t1["week"].as_i64(), t1["turn"].as_i64(), t1["round"].as_i64()), (Some(1), Some(1), Some(1), Some(base.into())));
+    assert_eq!(t1["operation"], "Ashfall");
+    assert_eq!(t1["pilots_total"], 2);
+    let ra = row_of(&t1, &ace);
+    assert_eq!((ra["rank"].as_i64(), ra["side_rank"].as_i64(), ra["side"].as_str()), (Some(1), Some(1), Some("hsd")));
+    assert_eq!((ra["points"].as_i64(), ra["battles"].as_i64(), ra["best_streak"].as_i64(), ra["war_points"].as_i64()), (Some(650), Some(3), Some(2), Some(150)));
+    assert_eq!(ra["top_vt"], super::public::vt_display_name(&vt_names, 7));
+    assert_eq!(ra["award_places"][1], 1, "first in kill points");
+    assert_eq!(row_of(&t1, &bee)["rank"], 2);
+    let text = std::fs::read_to_string(&t1_path).unwrap();
+    assert!(!text.contains(&ban));
+    assert_no_ids(&text, &[a.0, b.0, n.0, x.0]);
+    // An empty turn has an empty list.
+    assert_eq!(read_json(&round_dir.join("turn-5.json"))["pilots"], json!([]));
+
+    // The round: the streak spans the turns (Bee L W W | W W).
+    let rd = read_json(&round_dir.join("leaderboard.json"));
+    assert_eq!((rd["scope"].as_str(), rd["turns"].as_array().map(Vec::len)), (Some("round"), Some(8)));
+    let rb = row_of(&rd, &bee);
+    assert_eq!((rb["battles"].as_i64(), rb["best_streak"].as_i64()), (Some(5), Some(4)));
+    assert_eq!(rb["top_vt"], super::public::vt_display_name(&vt_names, 4));
+    assert_eq!(rb["awards"][1], 2, "a kill-point place in turns 1 and 2");
+    assert!(rd["pilots"].as_array().unwrap().iter().any(|r| r["pilot"].as_str().is_some_and(|p| p.starts_with("Pilot #"))));
+    assert_eq!(rd["pilots_total"], 3);
+    assert!(rd.get("award_places").is_none() && rb.get("award_places").is_none());
+
+    // The war: every pilot (here the same as the round), weeks with pilots.
+    let wd = read_json(&dir.join("1").join("leaderboard.json"));
+    assert_eq!((wd["scope"].as_str(), wd["weeks"].as_i64(), wd["pilot_weeks"].as_i64()), (Some("war"), Some(8), Some(8)));
+    assert_eq!(wd["pilots"], rd["pilots"]);
+    // Index links.
+    let idx = read_json(&dir.join("index.json"));
+    assert_eq!(idx["wars"][0]["leaderboard"], "1/leaderboard.json");
+    let r0 = &idx["rounds"][0];
+    assert_eq!((r0["season"].as_i64(), r0["round"].as_i64(), r0["operation"].as_str()), (Some(1), Some(base.into()), Some("Ashfall")));
+    assert_eq!(r0["leaderboard"], format!("rounds/season-1-round-{base}/leaderboard.json"));
+    assert_eq!(r0["archive"], format!("rounds/season-1-round-{base}.json"));
+    assert_eq!(r0["turns"][0], json!({"turn": 1, "week": 1, "war": 1, "leaderboard": format!("rounds/season-1-round-{base}/turn-1.json")}));
+
+    // Immutable: a new name changes the war leaderboard, not the turn file.
+    let before = std::fs::read(&t1_path).unwrap();
+    let renamed = format!("LB Neo {tag}");
+    sqlx::query("UPDATE core.display_name SET name = $2, name_key = lower($2), skeleton = lower($2) WHERE player_id = $1")
+        .bind(a.0)
+        .bind(&renamed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let st = export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 9))).await.unwrap();
+    assert_eq!(st.leaderboards_written, 0);
+    assert_eq!(std::fs::read(&t1_path).unwrap(), before);
+    row_of(&read_json(&dir.join("1").join("leaderboard.json")), &renamed);
+
+    // Migration: a turn decided before addendum 6 has no pilots; no file and
+    // no link until the next turn change of the same season fills it in.
+    sqlx::query("DELETE FROM meta.turn_pilot WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE meta.turn SET pilots = false WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    std::fs::remove_file(&t1_path).unwrap();
+    export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 9))).await.unwrap();
+    assert!(!t1_path.exists());
+    assert_eq!(read_json(&dir.join("index.json"))["rounds"][0]["turns"][0]["leaderboard"], Value::Null);
+    // Another season's turn change does not touch it.
+    super::leaderboard::record(&mut *conn(&pool).await, 2).await.unwrap();
+    let filled: bool = sqlx::query_scalar("SELECT pilots FROM meta.turn WHERE turn_end = $1").bind(at(t, 1)).fetch_one(&pool).await.unwrap();
+    assert!(!filled);
+    meta_store::turn_end(&mut *conn(&pool).await, base + 1, 1, at(t, 9), 0).await.unwrap();
+    export(&pool, &c, &mut names, Utc::now(), (base + 1, 2, at(t, 10))).await.unwrap();
+    let again = read_json(&t1_path);
+    let ra = row_of(&again, &renamed);
+    assert_eq!((ra["battles"].as_i64(), ra["best_streak"].as_i64(), ra["war_points"].as_i64()), (Some(3), Some(2), Some(150)));
+    assert_eq!(read_json(&dir.join("index.json"))["rounds"][1]["turns"][0]["leaderboard"], format!("rounds/season-1-round-{}/turn-1.json", base + 1));
+    std::fs::remove_dir_all(&out).unwrap();
 }
