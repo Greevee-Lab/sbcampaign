@@ -479,8 +479,17 @@ below `war/`: `rounds/season-<s>-round-<r>/` (a directory per round with
 partial index on `public.gateway_result`): `meta.public_file` (per written
 file below `war/`: its players, the turns it covers and their revision),
 `meta.turn.pilots_rev` (default 0) and `meta.turn_annulled` (the annulled
-ledger rows already reflected in a decided turn; filled once with every
-annulled row of the latest season's decided turns). Back up `meta` before the
+ledger rows already reflected in a decided turn). Addendum 8 (same file, not
+deployed before): the war sums are derived, `meta.war_pilot` = the legacy
+base `meta.war_pilot_legacy` (turns decided before this migration whose
+pilots are not stored, i.e. earlier seasons) + the war shares of the stored
+turns (new columns `meta.turn_pilot.war_side`, `war_sums`). The migration
+fills the shares of the running season's stored turns and the legacy base
+from the leaderboard and sets `meta.war_pilot` of the running season's wars
+once again (wrong sums of earlier corrections are gone); a war of an earlier
+season keeps its sums. It marks no annulled row: the next turn change stores
+the running season's turns and claims their annulled rows itself. Running it
+twice changes nothing. Addenda 6 to 8 go out together. Back up `meta` before the
 deploy as above (`pg_dump -n meta`); the way back is the same (also delete
 the `fork_migrations` row `fork/w880_public_files.sql`). After the deploy the
 first export writes every turn and round leaderboard once more (they have no
@@ -513,8 +522,16 @@ The war's own records (W880 addendum 7): the annulment corrects
 that were decided before it are corrected by the next run of the turn job
 (`steelcore`, `leaderboard::refresh_annulled`, journal line `war: N decided
 turn(s) computed again after an annulment`): the stored pilots of those turns
-(`meta.turn_pilot`) are computed again from the remaining results and the
-annulled stats come off the war sums (`meta.war_pilot`, never below zero).
+(`meta.turn_pilot`) are computed again from the remaining results and the war
+sums of their pilots (`meta.war_pilot`) are set again from the stored turns
+(W880 addendum 8: absolute, nothing is subtracted; a pilot with nothing left
+in the war loses the row). The job claims the annulled rows first (only the
+turns of rows it claimed are computed again) and works under the war lock
+(`LOCK TABLE meta.war IN SHARE ROW EXCLUSIVE MODE`, like the turn change), so
+a turn change, a second job run and an annulment at the same time count
+nothing twice; an annulment in the middle of either is claimed by the next
+run. Only turns of the running season (ended after `public.season.started_at`)
+are looked at.
 The next export then writes the affected files again: the turn files, the
 round leaderboard, the war leaderboard, the round archive (running season)
 and the `war.json` of an ended war (docs/SCHEMA2.md "Rewritten files"). Not

@@ -336,11 +336,16 @@ and writes the file again on the next export when
    (`pilots_withdrawn`, see the archive);
 2. **a result of one of its turns was annulled after the turn was decided**
    (`gateway_annul.sql`): the server computes the stored pilots of that turn
-   again from the remaining results (and takes the annulled stats off the
-   war sums of `war.json`); the turn file, the round leaderboard, the war
-   leaderboard, the round archive (running season) and the `war.json` of an
-   ended war covering that turn are written again. Awards already handed
-   out stay as they were (as schema 1).
+   again from the remaining results and sets the war sums of its pilots
+   (`war.json` pilots, war leaderboard) again from the stored turns
+   (addendum 8: never by subtraction, so a result booked late for a turn,
+   during the next one, and annulled changes nothing that was never
+   counted; a pilot left with nothing in the war leaves the war lists); the
+   turn file, the round leaderboard, the war leaderboard, the round archive
+   (running season) and the `war.json` of an ended war covering that turn
+   are written again. Awards already handed out stay as they were (as
+   schema 1). Only turns of the running season are corrected (after a
+   season reset, from the start of the new season on).
 
 Nothing else changes such a file: a new display name, for example, shows
 in the running war's files only. A rewritten file keeps its path; clients

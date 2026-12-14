@@ -1751,7 +1751,9 @@ async fn db_hidden_pilot_and_annulment_rewrite_files() {
     assert_eq!(revised, vec![at(t, 5)]);
     let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn_pilot WHERE player = $1").bind(y.0).fetch_one(&pool).await.unwrap();
     assert_eq!(stored, 0, "the annulled pilot had nothing else in the turn");
-    assert_eq!((war_pts(y.0).await, war_pts(a.0).await), (0, ace_war), "only the annulled stats leave the war sums");
+    // Addendum 8: the war sums are set again from the stored turns; a pilot with nothing left has no row.
+    assert_eq!(war_sums_of(&mut *conn(&pool).await, 2, y.0).await, None, "only the annulled stats leave the war sums");
+    assert_eq!(war_pts(a.0).await, ace_war);
     assert!(super::leaderboard::refresh_annulled(&mut *conn(&pool).await, low, 2).await.unwrap().is_empty(), "idempotent");
     let st = export(&pool, &c, &mut names, Utc::now(), now).await.unwrap();
     assert_eq!(st.rewritten, 1, "the turn file");
