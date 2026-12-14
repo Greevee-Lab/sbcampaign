@@ -2233,6 +2233,24 @@ async fn db_n9_migration_legacy_over_reset() {
     // What the old war step left in meta.war_pilot: every turn as at its decision.
     assert_eq!(war_sums_of(&mut *conn(&pool).await, 1, a.0).await, sums("hsd", 600, 2));
     assert_eq!(war_sums_of(&mut *conn(&pool).await, 1, y.0).await, sums("rb", 200, 1));
+    // The read-only check before the deploy (deploy/check_w880_legacy.sql) sees the case: counts only.
+    let check = include_str!("../../deploy/check_w880_legacy.sql");
+    let rows = sqlx::raw_sql(check).fetch_all(&mut *conn(&pool).await).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let n = |col: &str| sqlx::Row::get::<i64, _>(&rows[0], col);
+    assert_eq!(
+        [
+            "running_season_turns",
+            "wars_over_reset",
+            "pilots_in_those_wars",
+            "results_annulled_after_decision",
+            "pilots_annulled_after_decision",
+            "results_booked_late",
+            "pilots_booked_late"
+        ]
+        .map(n),
+        [1, 1, 2, 1, 1, 1, 1]
+    );
     // The state before addenda 6-9: no stored pilots, nothing claimed.
     for q in [
         "DELETE FROM meta.turn_pilot",

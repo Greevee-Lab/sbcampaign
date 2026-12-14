@@ -486,10 +486,29 @@ pilots are not stored, i.e. earlier seasons) + the war shares of the stored
 turns (new columns `meta.turn_pilot.war_side`, `war_sums`). The migration
 fills the shares of the running season's stored turns and the legacy base
 from the leaderboard and sets `meta.war_pilot` of the running season's wars
-once again (wrong sums of earlier corrections are gone); a war of an earlier
-season keeps its sums. It marks no annulled row: the next turn change stores
-the running season's turns and claims their annulled rows itself. Running it
-twice changes nothing. Addenda 6 to 8 go out together. Back up `meta` before the
+once again; a war that ended in an earlier season keeps its sums. It marks
+no annulled row: the next turn change stores the running season's turns and
+claims their annulled rows itself.
+
+Addendum 9 (same file): the legacy base of a war that reaches back over a
+season reset is what the old war step added beyond the running season, so
+the running season's part is taken off *as it was added*: each turn as the
+leaderboard stood at its decision (`meta.turn.decided_at`). From the results
+ledger (`gateway_result`, `applied_points`, the three sides) the migration
+adds back what was annulled after a decision and takes off what was booked
+after it (late results); the base is never below zero and a pilot with
+nothing left has no base row. **Not reconstructible**: results of an
+earlier season annulled after their turn was decided (that season's ledger
+went with the reset); they stay in the base of such a war. Before the
+deploy, with the user, run the read-only check
+`psql -X -d <db> -f deploy/check_w880_legacy.sql`: it prints only counts
+(wars reaching back over a reset, their pilots, and the running season's
+results annulled after or booked after their turn's decision in those
+wars); no names or ids. All zero: the legacy part has nothing to do.
+New column `meta.turn.finalized` (default `false`, see "Annul results").
+The data part runs only on the first run (when `meta.war_pilot_legacy`
+does not exist yet); a second run creates nothing and changes no row.
+Addenda 6 to 9 go out together. Back up `meta` before the
 deploy as above (`pg_dump -n meta`); the way back is the same (also delete
 the `fork_migrations` row `fork/w880_public_files.sql`). After the deploy the
 first export writes every turn and round leaderboard once more (they have no
@@ -532,6 +551,19 @@ a turn change, a second job run and an annulment at the same time count
 nothing twice; an annulment in the middle of either is claimed by the next
 run. Only turns of the running season (ended after `public.season.started_at`)
 are looked at.
+
+Late results (W880 addendum 9): a report for turn T is accepted while the
+running turn is at most T + `[gateway_steelbound.limits] turn_grace`
+(default 1, same round). The turn change of T stores the turn as it stands
+then; the turn change of T + grace + 1 (or the first one of a later round)
+computes it **once more, finally** (`meta.turn.finalized`), with every late
+result in, and sets the war sums of its pilots again. So the numbers of a
+turn do not depend on whether something in it was annulled; after that only
+annulments change it. A turn whose stored pilots did not change keeps its
+files (`pilots_rev` only grows on a change). Turns still open at a season
+reset are not computed again (their leaderboard is gone): reset after the
+first turn change of the round after the season's last round if the late
+results of its last turns should count.
 The next export then writes the affected files again: the turn files, the
 round leaderboard, the war leaderboard, the round archive (running season)
 and the `war.json` of an ended war (docs/SCHEMA2.md "Rewritten files"). Not
@@ -568,7 +600,11 @@ python3 tools/theatre_tables.py /path/to/loc.xbe theatre-tables.bin   # exit 0: 
 Copy it to the server and place it as `/var/lib/steelcore/theatre-tables.bin`,
 readable by user `steelcore` (for example `root:steelcore`, mode 0640; the
 host admin does this, like the TLS files). The next export run picks it up;
-no restart needed.
+no restart needed. It must be a regular file at that path: a symbolic link
+(also one to a valid file), a directory, a FIFO or a device is refused
+(logged, `theatre: null`). Only the admin can write that path; between the
+check and the open there is no guard against swapping in a FIFO, so keep
+the directory writable for root only.
 
 Only the `steelcore` user (the export) has to read it. The file never goes
 into a repository, a release artifact or a backup outside the server. A new

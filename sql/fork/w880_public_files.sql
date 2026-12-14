@@ -48,7 +48,7 @@
 --   legacy = war_pilot - share(leaderboard now) - A + L   (per field, >= 0).
 -- Not reconstructible: annulments of an earlier season after its turn was
 -- decided (that season's ledger is gone); they stay in the base
--- (deploy/README "Migration"). deploy/check_w880_legacy.sql shows, read
+-- (deploy/README.md "War on fields (W880)"). deploy/check_w880_legacy.sql shows, read
 -- only, whether such wars exist.
 -- meta.turn.finalized: the turn was computed once more after its turn grace
 -- (leaderboard::finalize, at a later turn change). None is at first; the

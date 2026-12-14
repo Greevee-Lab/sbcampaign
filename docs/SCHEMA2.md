@@ -272,7 +272,7 @@ the same columns on every level. Every level has a file of the same format
 
 | Level | File | Written |
 |---|---|---|
-| turn | `rounds/season-<s>-round-<r>/turn-<t>.json` | once, when the turn is decided; afterwards only in the two cases of "Rewritten files" |
+| turn | `rounds/season-<s>-round-<r>/turn-<t>.json` | once, when the turn is decided; afterwards only in the three cases of "Rewritten files" |
 | round | `rounds/season-<s>-round-<r>/leaderboard.json` | once, when the round is finished (as the round archive); then as the turn files |
 | war | `<n>/leaderboard.json` | with `war.json` on every export while the war runs, a last time when it has ended; then as the turn files |
 | running turn, running round | `live/turn.json`, `live/round.json` | on every export while a turn runs; removed (with every page) while none runs, the links in `index.json` `live` are `null` then |
@@ -321,10 +321,10 @@ after the deploy.
 Sizes: a row is about 330 bytes (at most ~530), a page of 300 stays below
 the 256 KiB limit.
 
-### Rewritten files (W880 addendum 7)
+### Rewritten files (W880 addenda 7 and 9)
 
 The turn and round leaderboards, the round archives and the leaderboard and
-`war.json` of an ended war are immutable with exactly two bounded
+`war.json` of an ended war are immutable with exactly three bounded
 exceptions. The server keeps per written file the players it contains and
 the decided turns it covers (`meta.public_file`, internal, never exported)
 and writes the file again on the next export when
@@ -345,7 +345,22 @@ and writes the file again on the next export when
    (running season) and the `war.json` of an ended war covering that turn
    are written again. Awards already handed out stay as they were (as
    schema 1). Only turns of the running season are corrected (after a
-   season reset, from the start of the new season on).
+   season reset, from the start of the new season on);
+3. **the turn grace of one of its turns is over** (addendum 9): a result of
+   turn T is still accepted while the running turn is at most T + grace
+   (gateway `limits.turn_grace`, default 1; same round). Each turn is
+   computed **once more, finally**, at the turn change of T + grace + 1 or
+   the first one of a later round, with every late result in; the war sums
+   of its pilots are set again. Late results therefore always count, once
+   the grace is over, and the numbers of a turn do not depend on whether
+   something in it was annulled. Until then the turn shows the results
+   booked by its decision (plus, after an annulment in it, those booked
+   before that). Afterwards only case 1 and 2 change it. Turns still within
+   their grace when the season is reset keep their last state.
+
+In cases 2 and 3 the files are written again only when the stored pilots
+of the turn really changed (a revision of the turn; an unchanged turn keeps
+its files byte for byte).
 
 Nothing else changes such a file: a new display name, for example, shows
 in the running war's files only. A rewritten file keeps its path; clients
