@@ -788,7 +788,7 @@ pub fn add_leaderboard_links(doc: &mut Value, all: &[DecidedTurn], ops: &Operati
 }
 
 /// W880 addendum 6: header and scope of a leaderboard file.
-fn leaderboard_head(h: &Header, scope: &str, fields: Value) -> Map<String, Value> {
+pub fn leaderboard_head(h: &Header, scope: &str, fields: Value) -> Map<String, Value> {
     let mut m = head(h, "leaderboard");
     m.insert("scope".into(), scope.into());
     if let Value::Object(f) = fields {
@@ -799,7 +799,7 @@ fn leaderboard_head(h: &Header, scope: &str, fields: Value) -> Map<String, Value
 
 /// W880 addendum 6: the pages of one leaderboard from the stored turns
 /// `turns` (in order).
-fn leaderboard_pages(
+pub fn leaderboard_pages(
     head: &Map<String, Value>,
     stem: &str,
     turns: &[Vec<lb::Named>],

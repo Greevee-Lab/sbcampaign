@@ -1644,6 +1644,86 @@ class Run:
             self.war_state = None
         self.last_war = (war, {s2: board.total(s2) for s2 in SIDES + ["neu"]}, rank, takes)
 
+    HIDDEN_SQL = ("(SELECT xuid FROM public.accounts WHERE banned "
+                  "UNION SELECT player_id FROM core.identity WHERE suspended)")
+
+    def leaderboard_problems(self, war_dir):
+        """W880 addendum 6: the leaderboard files against the database. Every
+        decided turn has its turn file (linked in index.json) whose sums equal
+        the leaderboard table and the booked battles; the war leaderboard has
+        every pilot of its turn files; the live files show the running turn."""
+        problems = []
+
+        def load(rel):
+            path = os.path.join(war_dir, rel)
+            if not os.path.exists(path):
+                problems.append("leaderboard %s missing" % rel)
+                return None
+            j = json.load(open(path, encoding="utf-8"))
+            if j.get("schema") != 2 or j.get("kind") != "leaderboard":
+                problems.append("%s is not a leaderboard" % rel)
+            return j
+
+        def all_pages(rel):
+            rows, j = [], load(rel)
+            first = j
+            while j is not None:
+                rows.extend(j.get("pilots") or [])
+                nxt = j.get("next")
+                j = load(nxt) if nxt else None
+            if first is not None and len(rows) != first.get("pilots_total"):
+                problems.append("%s: %d rows, pilots_total %s" % (rel, len(rows), first.get("pilots_total")))
+            return first, rows
+
+        idx = json.load(open(os.path.join(war_dir, "index.json"), encoding="utf-8"))
+        links = {(r["round"], t["turn"]): t.get("leaderboard") for r in idx.get("rounds") or [] for t in r.get("turns") or []}
+        cur = idx.get("current")
+        decided = self.pg.q("SELECT round, turn, war, pilots FROM meta.turn ORDER BY turn_end")
+        war_sum = [0, 0, 0]
+        for rnd, turn, war, stored in decided:
+            rnd, turn = int(rnd), int(turn)
+            if stored != "t":
+                problems.append("round %d turn %d: pilots not stored" % (rnd, turn))
+                continue
+            rel = links.get((rnd, turn))
+            if not rel:
+                problems.append("round %d turn %d: no leaderboard link" % (rnd, turn))
+                continue
+            head, rows = all_pages(rel)
+            if head is None:
+                continue
+            got = [sum(int(r.get(k) or 0) for r in rows) for k in ("points", "kills", "battles")]
+            want = self.pg.q(
+                "SELECT (SELECT coalesce(sum(stat4), 0) FROM public.leaderboard WHERE round = %s AND turn = %s"
+                " AND xuid NOT IN " + self.HIDDEN_SQL + "),"
+                " (SELECT coalesce(sum(stat3), 0) FROM public.leaderboard WHERE round = %s AND turn = %s"
+                " AND xuid NOT IN " + self.HIDDEN_SQL + "),"
+                " (SELECT count(*) FROM public.gateway_result g WHERE g.kind = 'user_points' AND g.applied_at IS NOT NULL"
+                " AND g.annulled_at IS NULL AND g.round = %s AND g.turn = %s AND g.player_id NOT IN " + self.HIDDEN_SQL +
+                " AND NOT EXISTS (SELECT 1 FROM core.identity i WHERE i.identity_id = g.identity_id AND i.suspended))",
+                rnd, turn, rnd, turn, rnd, turn)[0]
+            if got != [int(v) for v in want]:
+                problems.append("turn file r%dt%d sums %s, database %s" % (rnd, turn, got, want))
+            if str(war) == str(cur):
+                war_sum = [a + b for a, b in zip(war_sum, got)]
+        if cur is not None:
+            head, rows = all_pages("%s/leaderboard.json" % cur)
+            if head is not None:
+                got = [sum(int(r.get(k) or 0) for r in rows) for k in ("points", "kills", "battles")]
+                if got != war_sum:
+                    problems.append("war %s leaderboard sums %s, turn files %s" % (cur, got, war_sum))
+                if head.get("pilot_weeks") != head.get("weeks"):
+                    problems.append("war %s: pilot_weeks %s of %s" % (cur, head.get("pilot_weeks"), head.get("weeks")))
+                ranks = [r.get("rank") for r in rows]
+                if ranks != list(range(1, len(rows) + 1)):
+                    problems.append("war %s ranks not 1..n" % cur)
+        live = idx.get("live") or {}
+        if live.get("turn"):
+            j = load(live["turn"])
+            if j is not None and not j.get("live"):
+                problems.append("live turn file not marked live")
+        return problems
+
     def w880_export_problems(self, w, top):
         """W880 addenda: operation (code word, orders), live stakes and the island memory against the replay
         (meta_karte_hex_sim.orders / stakes) and meta.turn_sector."""
@@ -1900,6 +1980,7 @@ class Run:
                 problems.extend(self.w880_export_problems(w, top))
             else:
                 problems.append("war/%s/war.json missing" % cur)
+        problems.extend(self.leaderboard_problems(os.path.join(base, CAMPAIGN_ID, "war")))
         if turn == TURNS_PER_ROUND:
             arch = [n for n in os.listdir(os.path.join(base, CAMPAIGN_ID, "war", "rounds"))] if os.path.isdir(
                 os.path.join(base, CAMPAIGN_ID, "war", "rounds")) else []

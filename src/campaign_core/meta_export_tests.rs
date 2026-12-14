@@ -1569,3 +1569,52 @@ async fn db_leaderboards_turn_round_war() {
     assert_eq!(read_json(&dir.join("index.json"))["rounds"][1]["turns"][0]["leaderboard"], format!("rounds/season-1-round-{}/turn-1.json", base + 1));
     std::fs::remove_dir_all(&out).unwrap();
 }
+
+/// W880 addendum 6: example leaderboard files (`testdata/schema2/leaderboard-turn.json`,
+/// `leaderboard-war.json`) from synthetic pilots of two turns.
+#[test]
+fn meta_export_example_leaderboards() {
+    use super::leaderboard::{Named, PilotTurn, Streak};
+    let (c, n, s, now) = header(Utc.with_ymd_and_hms(2030, 3, 4, 6, 0, 0).unwrap());
+    let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
+    let row = |name: Option<&str>, p: u128, turn: i16, side: Option<usize>, st: [i64; 10], wp: i64, wins: &[bool], vts: &[(i16, i64)]| Named {
+        name: name.map(str::to_owned),
+        row: PilotTurn {
+            player: Uuid::from_u128(0x5342_4c01_0000_0000_0000_0000_0000_0000 | p),
+            turn,
+            side,
+            stats: st,
+            war_points: wp,
+            streak: Streak::of(wins.iter().copied()),
+            vts: vts.to_vec(),
+        },
+    };
+    let turns = vec![
+        vec![
+            row(Some("Ash Wolf"), 1, 1, Some(HSD), [41, 70, 6, 1250, 2, 3, 4, 1, 0, 0], 380, &[true, true, false, true], &[(3, 3), (8, 1)]),
+            row(Some("Kite"), 2, 1, Some(PRF), [30, 66, 5, 1100, 3, 2, 3, 0, 1, 1], 300, &[false, true, true], &[(12, 3)]),
+            row(None, 3, 1, Some(PRF), [12, 40, 1, 300, 2, 0, 2, 0, 0, 0], 60, &[false, false], &[]),
+        ],
+        vec![
+            row(Some("Ash Wolf"), 1, 2, Some(HSD), [20, 35, 3, 650, 1, 2, 2, 0, 0, 0], 210, &[true, true], &[(3, 2)]),
+            row(Some("Kite"), 2, 2, Some(PRF), [25, 50, 4, 900, 1, 3, 3, 1, 0, 0], 290, &[true, true, true], &[(12, 3)]),
+            row(Some("Marrow"), 4, 2, Some(RB), [35, 60, 5, 1000, 0, 3, 3, 2, 0, 0], 330, &[true, true, true], &[(20, 3)]),
+        ],
+    ];
+    let vt_names: std::collections::HashMap<i16, String> =
+        [(3, "Vitzh"), (8, "Prominence M3"), (12, "Jaralaccs"), (20, "Decider")].map(|(t, n)| (t, n.to_owned())).into();
+    let mut nm = names();
+    let turn_head = leaderboard_head(&h, "turn", json!({"war": 2, "week": 18, "season": 1, "round": 3, "turn": 2,
+        "operation": "Cobalt", "decided_at": "2030-03-04T06:00:00Z"}));
+    let turn = leaderboard_pages(&turn_head, &super::leaderboard::turn_stem(1, 3, 2), &turns[1..], &mut nm, &vt_names);
+    assert_eq!(turn.len(), 1);
+    assert_eq!(turn[0].0, "rounds/season-1-round-3/turn-2.json");
+    assert_keys(&turn[0].1);
+    check_testdata("leaderboard-turn.json", &turn[0].1);
+    let war_head = leaderboard_head(&h, "war", json!({"war": 2, "status": "running", "weeks": 18, "pilot_weeks": 18}));
+    let war = leaderboard_pages(&war_head, &super::leaderboard::war_stem(2), &turns, &mut nm, &vt_names);
+    assert_keys(&war[0].1);
+    assert_eq!(war[0].1["pilots"][0]["pilot"], "Kite");
+    assert_eq!(war[0].1["pilots"][0]["best_streak"], 5, "T T over the turn boundary, then T T T");
+    check_testdata("leaderboard-war.json", &war[0].1);
+}

@@ -1,0 +1,152 @@
+{
+  "awards": {
+    "categories": [
+      "accuracy",
+      "kill_points",
+      "win_rate",
+      "base_captures"
+    ],
+    "per_turn": 10
+  },
+  "campaign": {
+    "id": "steelcore",
+    "name": "Steelcore Campaign"
+  },
+  "decided_at": "2030-03-04T06:00:00Z",
+  "generated_at": "2030-03-04T06:00:00Z",
+  "kind": "leaderboard",
+  "next": null,
+  "operation": "Cobalt",
+  "page": 1,
+  "page_size": 300,
+  "pages": 1,
+  "pilots": [
+    {
+      "award_firsts": [
+        1,
+        1,
+        0,
+        1
+      ],
+      "award_places": [
+        1,
+        1,
+        null,
+        1
+      ],
+      "awards": [
+        1,
+        1,
+        0,
+        1
+      ],
+      "base_captures": 2,
+      "battles": 3,
+      "best_streak": 3,
+      "capture_count": 0,
+      "deaths": 0,
+      "hits": 35,
+      "kills": 5,
+      "pilot": "Marrow",
+      "points": 1000,
+      "rank": 1,
+      "shots": 60,
+      "side": "rb",
+      "side_rank": 1,
+      "sorties": 3,
+      "tippings": 0,
+      "top_vt": "Decider",
+      "war_points": 330,
+      "wins": 3
+    },
+    {
+      "award_firsts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "award_places": [
+        2,
+        2,
+        null,
+        2
+      ],
+      "awards": [
+        1,
+        1,
+        0,
+        1
+      ],
+      "base_captures": 1,
+      "battles": 3,
+      "best_streak": 3,
+      "capture_count": 0,
+      "deaths": 1,
+      "hits": 25,
+      "kills": 4,
+      "pilot": "Kite",
+      "points": 900,
+      "rank": 2,
+      "shots": 50,
+      "side": "prf",
+      "side_rank": 1,
+      "sorties": 3,
+      "tippings": 0,
+      "top_vt": "Jaralaccs",
+      "war_points": 290,
+      "wins": 3
+    },
+    {
+      "award_firsts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "award_places": [
+        null,
+        3,
+        null,
+        null
+      ],
+      "awards": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "base_captures": 0,
+      "battles": 2,
+      "best_streak": 2,
+      "capture_count": 0,
+      "deaths": 1,
+      "hits": 20,
+      "kills": 3,
+      "pilot": "Ash Wolf",
+      "points": 650,
+      "rank": 3,
+      "shots": 35,
+      "side": "hsd",
+      "side_rank": 1,
+      "sorties": 2,
+      "tippings": 0,
+      "top_vt": "Vitzh",
+      "war_points": 210,
+      "wins": 2
+    }
+  ],
+  "pilots_total": 3,
+  "round": 3,
+  "schema": 2,
+  "scope": "turn",
+  "season": 1,
+  "totals": {
+    "battles": 8,
+    "pilots": 3,
+    "war_points": 830
+  },
+  "turn": 2,
+  "war": 2,
+  "week": 18
+}

@@ -16,6 +16,10 @@ matches) and the pilot files stay as they are. `sbcampaign <config>
 <out_dir>/<campaign>/war/index.json                         schema 2, list of the wars
 <out_dir>/<campaign>/war/<n>/war.json                       schema 2, war n, rewritten on every export while it runs
 <out_dir>/<campaign>/war/rounds/season-<s>-round-<r>.json   schema 2, one finished round, written once
+<out_dir>/<campaign>/war/<n>/leaderboard[-<k>].json         W880 addendum 6: every pilot of war n, rewritten while it runs
+<out_dir>/<campaign>/war/rounds/season-<s>-round-<r>/leaderboard[-<k>].json   every pilot of a finished round, written once
+<out_dir>/<campaign>/war/rounds/season-<s>-round-<r>/turn-<t>[-<k>].json      every pilot of a decided turn, written once
+<out_dir>/<campaign>/war/live/round[-<k>].json, live/turn[-<k>].json         the running round and turn, rewritten
 ```
 
 - `<n>` is the war number (1, 2, ... - "War I", "War II"). A war runs until
@@ -131,6 +135,21 @@ Common values:
 
 W880: `model` (`"regions"` or `"fields"`), `decided` (rule b, or `null`).
 
+W880 addendum 6 (links to the leaderboards, see "Leaderboards" below; a link
+is `null` until its file exists):
+
+```json
+ "wars": [{"war": 1, "...": "...", "leaderboard": "1/leaderboard.json"}],
+ "rounds": [{"season": 1, "round": 3, "number": 3, "operation": "Cobalt", "wars": [1],
+             "archive": "rounds/season-1-round-3.json", "leaderboard": "rounds/season-1-round-3/leaderboard.json",
+             "turns": [{"turn": 1, "week": 17, "war": 1, "leaderboard": "rounds/season-1-round-3/turn-1.json"}]}],
+ "live": {"round": "live/round.json", "turn": "live/turn.json"}
+```
+
+`rounds[]`: every round with a decided turn, oldest first (the running
+round with its decided turns); `turns[]` its decided turns. `live`: `null`
+links when no turn runs.
+
 `current` is the running war (the newest one if none runs). `path` is
 relative to `war/`. `started_at` is the end of the turn before the war's
 first turn (for war 1 the start of the campaign).
@@ -154,7 +173,7 @@ first turn (for war 1 the start of the campaign).
 | `rounds[]` | rounds as sections of the chronicle: `season`, `round`, `operation` (W880), `first_week`, `last_week`, `archive` (path relative to `war/`; exists once the round is finished). W880 addendum 2: `number`, `orders[]` of the round, `turns[]` = per decided week of this war in the round `{turn, week, stakes[], moves[]}` (`stakes` empty for frozen weeks and weeks of the region model). Only when `war.json` would exceed the size limit (a war of years) the oldest sections give way first: `turns` and `orders` become `null` (the round archive keeps them) |
 | `chronicle[]` | one entry per decided turn, oldest first, see below. Only when `war.json` would still exceed the size limit after the round details gave way (a war of decades), the oldest entries give way too (review 13.12.2026); the round archives keep those weeks |
 | `chronicle_omitted` | only present when entries gave way: the number of oldest weeks missing at the start of `chronicle[]` (so `chronicle[0]` is week `chronicle_omitted + 1`) |
-| `leaderboards` | `overall`, `hsd`, `prf`, `rb`: `rank`, `pilot`, `side`, `points`, `kills`, `deaths`, `wins`, `sorties`; sums over the war's decided turns (side = the pilot's latest side) |
+| `leaderboards` | `overall`, `hsd`, `prf`, `rb`: `rank`, `pilot`, `side`, `points`, `kills`, `deaths`, `wins`, `sorties`; sums over the war's decided turns (side = the pilot's latest side); the top `leaderboard_size` only. W880 addendum 6: every pilot with every column is in `<n>/leaderboard.json` (index `wars[].leaderboard`) |
 | `vt_mix` | per side `[{"vt": "Vitzh", "battles": 140}]`, most driven first, at most 12 |
 | `totals` | `battles` (counted battles of the war's decided turns), `pilots` |
 
@@ -239,12 +258,77 @@ only be read while the round's season runs. An archive written after a
 season reset (export not run in time) keeps the meta part and has empty
 campaign fields.
 
+## Leaderboards (W880 addendum 6)
+
+The website's leaderboards (W888) filter by war, round, turn and side with
+the same columns on every level. Every level has a file of the same format
+(`kind: "leaderboard"`), linked from `index.json`:
+
+| Level | File | Written |
+|---|---|---|
+| turn | `rounds/season-<s>-round-<r>/turn-<t>.json` | once, when the turn is decided; never changed afterwards |
+| round | `rounds/season-<s>-round-<r>/leaderboard.json` | once, when the round is finished (as the round archive) |
+| war | `<n>/leaderboard.json` | with `war.json` on every export while the war runs, a last time when it has ended |
+| running turn, running round | `live/turn.json`, `live/round.json` | on every export while a turn runs |
+
+| Field | Content |
+|---|---|
+| `schema`, `kind` (`"leaderboard"`), `generated_at`, `campaign` | header |
+| `scope` | `"turn"`, `"round"` or `"war"` |
+| scope fields | turn: `war`, `week`, `season`, `round`, `turn`, `operation`, `decided_at` (live: `ends_at` instead, and `live: true`). Round: `wars`, `season`, `round`, `operation`, `number`, `turns` (the turns it covers; live: `live: true`). War: `war`, `status`, `weeks`, `pilot_weeks` (weeks whose pilots are known, see below) |
+| `page`, `pages`, `next` | a list longer than 300 pilots is split into pages: `turn-3.json`, `turn-3-2.json`, ...; `next` is the path of the next page relative to `war/` or `null`. No pilot is cut |
+| `pilots_total`, `page_size` | pilots in the whole list (all pages), pilots per page (300) |
+| `totals` | `pilots`, `battles` (booked battles summed over the pilots), `war_points` |
+| `awards` | `categories` (`["accuracy", "kill_points", "win_rate", "base_captures"]`, as schema 1), `per_turn` (places per category and turn, 10) |
+| `pilots[]` | every pilot of the level, ranked by `points`, then `kills`, then the shown name; see below |
+
+`pilots[]` (the same keys on every level):
+
+| Key | Content |
+|---|---|
+| `rank` | place in the whole list, 1..n |
+| `side_rank` | place among the pilots of the same side, `null` without a side |
+| `pilot` | display name or `Pilot #NNNN` (as schema 1) |
+| `side` | turn: the side of the pilot's most played missions in it; round and war: of the latest turn with one; `null` (missions outside the three sides only) |
+| `points`, `kills`, `deaths`, `sorties`, `wins`, `hits`, `shots`, `base_captures`, `capture_count`, `tippings` | the ten sums of the game's rankings (schema 1 `pilots[].round`): kill points, kills, deaths, missions, mission victories, hits and shots (accuracy = hits / shots), base captures, captures, tip-overs |
+| `war_points` | the pilot's contribution to the mission score: the booked war points of the pilot's own mission reports |
+| `battles` | booked battles (the results that count for the rankings) |
+| `best_streak` | longest run of won battles in order (a battle is won when its mission was won), across turn boundaries |
+| `top_vt` | most driven VT of the booked battles (equal: the lower type), `null` without a known VT |
+| `awards` | per category (`awards.categories`) the turns with an award place (1..10), recomputed like schema 1 `awards`; summed over the turns of the level |
+| `award_firsts` | of those, the first places |
+| `award_places` | turn files only: the place per category or `null` |
+
+Source: only verified results, nothing estimated. At every turn change the
+server stores one row per pilot of the decided turn (`meta.turn_pilot`,
+`meta.turn_pilot_vt`), so turn, round and war lists survive the season
+reset. Hidden pilots (banned, suspended) are left out when the files are
+written. The live files read the same sources directly; once the turn is
+decided its file has the list the live file showed if nothing changed since.
+The war list covers the decided weeks (as `leaderboards` of `war.json`), not
+the running one. Turns decided before addendum 6 in an earlier season have
+no stored pilots: no turn file, round file only when all its turns are
+known, and the war list counts only the known weeks (`pilot_weeks` <
+`weeks`). Turns of the running season are filled in at the next turn change
+after the deploy.
+
+Sizes: a row is about 330 bytes (at most ~530), a page of 300 stays below
+the 256 KiB limit.
+
+Examples (synthetic pilots, test `meta_export_example_leaderboards`):
+`testdata/schema2/leaderboard-turn.json` (a turn file with `award_places`),
+`testdata/schema2/leaderboard-war.json` (a war list over two turns; Kite's
+`best_streak` 5 spans the turn boundary).
+
 ## Serving
 
 steelnet (`--public-api`) serves `GET /v1/campaigns/<id>.json` and the pilot
 files today. The war files need a route of their own
 (`/v1/campaigns/<id>/war/index.json`, `/v1/campaigns/<id>/war/<n>/war.json`,
-`/v1/campaigns/<id>/war/rounds/season-<s>-round-<r>.json`) with the same rules
+`/v1/campaigns/<id>/war/rounds/season-<s>-round-<r>.json`; W880 addendum 6
+also `<n>/leaderboard[-<k>].json`, `rounds/season-<s>-round-<r>/leaderboard[-<k>].json`,
+`rounds/season-<s>-round-<r>/turn-<t>[-<k>].json`, `live/round[-<k>].json`,
+`live/turn[-<k>].json`) with the same rules
 (names from the server's own listing, no path from the request).
 
 ## Schema 1 (W880)

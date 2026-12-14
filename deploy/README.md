@@ -458,6 +458,20 @@ pg_restore -d <db> meta-before-w880-<db>.dump
 
 and `deploy/deploy.sh --rollback <release before W880>` (starts it again).
 Deleting the `fork_migrations` row makes a later W880 deploy migrate again.
+(With addendum 6 also delete the row `fork/w880_leaderboards.sql`.)
+
+**Leaderboards (W880 addendum 6).** `sql/fork/w880_leaderboards.sql` (a
+`once` migration, schema `meta` only, additive): `meta.turn.pilots`
+(default `false`) and the tables `meta.turn_pilot`, `meta.turn_pilot_vt`,
+one row per pilot and decided turn, written at every turn change. A release
+with W880 but without addendum 6 runs on it unchanged (it ignores them). The
+turns decided before the deploy in the running season are filled in at the
+next turn change; until then they have no turn file and the war list counts
+only the known weeks (`pilot_weeks`). The public export writes new files
+below `war/`: `rounds/season-<s>-round-<r>/` (a directory per round with
+`leaderboard*.json` and `turn-<t>*.json`), `<n>/leaderboard*.json` and
+`live/`; whatever serves `war/` must serve these paths too (docs/SCHEMA2.md
+"Leaderboards", "Serving").
 
 ## Annul results
 
