@@ -351,17 +351,26 @@ addresses, tickets or game data.
 ### Lobby keys (W911)
 
 Steelbound clients from 0.10.0 send the lobby key of every mission over the
-extension channel (`lobby_key`); the server then never puts reports of two
-lobbies into one battle (W910 limit). Order:
+extension channel (`lobby_key`). The key is mandatory: the gateway refuses a
+result without one (answered like any refused result, nothing applied or
+recorded, audit outcome `no_lobby_key`), and a battle only takes reports of
+one key, so two lobbies on the same map stay two battles (W910 limit).
 
-1. Deploy the server (migration `w911_lobby_key.sql`). Reports without a key
-   (older clients) are grouped among themselves exactly as before.
-2. Release the client and raise the minimum client version (steelnet) so
-   that only clients that send keys can play.
-3. Then set `[server_checks] lobby_key_required = true` and restart: a report
-   without a key gets a battle of its own (unpaired) and an audit row
-   `result_without_lobby_key`. Check with
-   `SELECT count(*) FROM audit_log WHERE action = 'result_without_lobby_key' AND at > now() - interval '1 day';`
+There is no migration (beta, user decision 15.12.2026): the key columns and
+`lobby_key_claim` are part of the base schema (`fork/w820_fundament.sql`).
+`migrate.sh` therefore stops on a database created before W911 ("was changed
+after it was applied"). Order:
+
+1. Back up the old database (`backup.sh`), stop the service.
+2. Create a new, empty database and run `migrate.sh` on it (all campaign
+   data starts over; note that the core tables of the old database, i.e.
+   players, identities and display names, are not carried over either).
+3. Deploy the server release and start it.
+4. Release the client 0.10.0 and raise the minimum client version
+   (steelnet `min_client_version`): older clients send no key, every result
+   of theirs would be refused.
+5. Check after the first evening:
+   `SELECT count(*) FROM audit_log WHERE outcome = 'no_lobby_key' AND at > now() - interval '1 day';`
    (should stay near 0: only clients whose key frame got lost).
 
 ## Season reset
@@ -689,6 +698,9 @@ No new public port, no secrets in any repository, no GitHub key on the server.
   stays the game's sum (it is what the game shows in its pie chart).
 - Times are rounded to the minute (battle feed, pilot files, turn ends).
 - Schema `"schema": 1`; fields are only added, a change of meaning needs 2.
+  One exception (W911, user decision 15.12.2026, beta): `sides[].active` counts
+  the pilots of this or the last turn, in turn 1 including the last turn of
+  the round before (before: this round only, so every round started at 0).
 - A failed run leaves the previous file as it is (exit code != 0, journal).
 
 Fields (schema 1): `generated_at`, `campaign {id, name, season}`, `period
