@@ -331,7 +331,7 @@ cases (no key needed).
 | `max_user_stat` | 100000 | each `AddUserPoint` stat per report |
 | `max_mission_points` | 60 | `AddMissionPoint` points per report (W849: the game sends ⌊60/n⌋ for a win, n = humans of the side) |
 | `max_map` | (removed) | W862: the maps of a turn are `[public] map_base ..= map_base + 2`; the key is accepted only with that last map |
-| `turn_grace` | 1 | results may name the current turn or this many before it (same round) |
+| `turn_grace` | 1 | results may name the current turn or this many before it (same round); more than a round (8) is valid, the server warns at start (W902) |
 | `max_vt_list` | 64 | entries of a VT list |
 | `ext_channel` | true | W824 extension channel (bot plan, bot result, side counts); `false` answers it like an older server |
 | `identity_ext_rate`, `identity_ext_burst` | 0.2/s, 12 | extension requests per identity (answer: error `rate_limited`) |
@@ -505,6 +505,21 @@ deploy, with the user, run the read-only check
 (wars reaching back over a reset, their pilots, and the running season's
 results annulled after or booked after their turn's decision in those
 wars); no names or ids. All zero: the legacy part has nothing to do.
+The check sets `statement_timeout` to 30 s for its own transaction only
+(`SET LOCAL`, W902 R1): a slow run stops with an error instead of holding a
+snapshot open on the live database; then run it again at a quieter time.
+W902 adds two counts that should be 0: `last_season_turns_before_start`
+(turns of the last season that ended at or before `public.season.started_at`;
+no turn change, final computation or turn job looks at them; not 0 only
+right after a reset before the new season's first turn change) and
+`pilots_legacy_cut_at_zero` (pilots whose legacy base would be below zero
+and is cut to 0: the leaderboard holds more for them than the old war step
+and the ledger explain, e.g. a leaderboard write without a ledger row such
+as the upstream `command::add_user_point`; meaningful before the migration).
+Old data is classified by time stamps: `applied_at` (the booking) against
+`decided_at` (the start of the turn-change transaction), so a result booked
+within the milliseconds around a turn change may count as late although the
+old war step read it, or the other way round (one result's share of the base).
 New column `meta.turn.finalized` (default `false`, see "Annul results").
 The data part runs only on the first run (when `meta.war_pilot_legacy`
 does not exist yet); a second run creates nothing and changes no row.
@@ -550,7 +565,14 @@ turns of rows it claimed are computed again) and works under the war lock
 a turn change, a second job run and an annulment at the same time count
 nothing twice; an annulment in the middle of either is claimed by the next
 run. Only turns of the running season (ended after `public.season.started_at`)
-are looked at.
+are looked at, by the turn job as by the turn change and the final
+computation below (one filter, W902). A failed rollback of the turn job is
+logged (`war: rollback of the annulment refresh failed`); the job reports
+the error that made it fail. A turn decided in a turn change that ended at
+or before the season start (e.g. a reset whose start lies after a turn
+decided late) is therefore never stored; the turn change says so in the
+journal (`war: pilots of the turn ending ... not stored`, W902 R1). Both lines
+go to stderr like the job's other `war:` lines.
 
 Late results (W880 addendum 9): a report for turn T is accepted while the
 running turn is at most T + `[gateway_steelbound.limits] turn_grace`

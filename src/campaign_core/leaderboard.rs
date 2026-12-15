@@ -256,12 +256,19 @@ pub async fn from_results(c: &mut PgConnection, round: i16, turn: Option<i16>) -
 /// read is not claimed and [`refresh_annulled`] computes the turn again.
 /// The caller holds the war lock (`LOCK TABLE meta.war IN SHARE ROW
 /// EXCLUSIVE MODE`, as `meta_store::decide_turn`).
-pub async fn record(c: &mut PgConnection, season: i16) -> Result<(), sqlx::Error> {
-    let todo: Vec<(DateTime<Utc>, i32, i16, i16)> =
-        sqlx::query_as("SELECT turn_end, war, round, turn FROM meta.turn WHERE season = $1 AND NOT pilots ORDER BY turn_end")
-            .bind(season)
-            .fetch_all(&mut *c)
-            .await?;
+///
+/// `start`: the start of the running campaign season (`public.season`,
+/// [`super::meta_store::running_season_of`]); only the turns of
+/// [`RUNNING_TURNS`] (W902: the same filter as [`refresh_annulled`]).
+pub async fn record(c: &mut PgConnection, season: i16, start: Option<DateTime<Utc>>) -> Result<(), sqlx::Error> {
+    let todo: Vec<(DateTime<Utc>, i32, i16, i16)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT t.turn_end, t.war, t.round, t.turn FROM meta.turn t
+         WHERE {RUNNING_TURNS} AND NOT t.pilots ORDER BY t.turn_end"
+    )))
+    .bind(season)
+    .bind(start)
+    .fetch_all(&mut *c)
+    .await?;
     let mut touched: BTreeMap<i32, BTreeSet<Uuid>> = BTreeMap::new();
     for (end, war, round, turn) in todo {
         mark_annulled(&mut *c, end, round, turn).await?;
@@ -278,6 +285,30 @@ pub async fn record(c: &mut PgConnection, season: i16) -> Result<(), sqlx::Error
         war_sums(&mut *c, war, &players.into_iter().collect::<Vec<_>>()).await?;
     }
     Ok(())
+}
+
+/// W902 R1: after [`record`] in the turn change, whether the turn ending at
+/// `end` got its pilots. A turn that ended at or before the start of the
+/// running campaign season (`start`, e.g. a season reset whose start lies
+/// after a turn decided late) is outside [`RUNNING_TURNS`]: [`record`] leaves
+/// it out and its pilots are never stored. Returns the warning for the
+/// server log then, `None` when the turn was stored.
+pub(crate) async fn unrecorded_turn(
+    c: &mut PgConnection,
+    end: DateTime<Utc>,
+    start: Option<DateTime<Utc>>,
+) -> Result<Option<String>, sqlx::Error> {
+    let stored: Option<bool> =
+        sqlx::query_scalar("SELECT pilots FROM meta.turn WHERE turn_end = $1").bind(end).fetch_optional(&mut *c).await?;
+    if stored == Some(true) {
+        return Ok(None);
+    }
+    let start = start.map_or_else(|| "none".to_owned(), |s| s.to_rfc3339());
+    Ok(Some(format!(
+        "war: pilots of the turn ending {} not stored (season start {}): it ended at or before the start, so the turn, round and war leaderboards leave it out",
+        end.to_rfc3339(),
+        start
+    )))
 }
 
 /// Insert the pilots `rows` of the turn ending at `end` (one statement per
@@ -413,8 +444,11 @@ pub async fn war_sums(c: &mut PgConnection, war: i32, players: &[Uuid]) -> Resul
 /// running period): `t.season = $1`, and with a running `public.season` row
 /// only the turns that ended after it started (review N7, W880 addendum 8:
 /// after a season reset the old season's R1T1 is not the new one's, the
-/// result ids start over).
-const RUNNING_TURNS: &str = "t.season = $1 AND ($2::timestamptz IS NULL OR t.turn_end > $2)";
+/// result ids start over). The one filter of [`record`], [`finalize`] and
+/// [`refresh_annulled`] (W902): `meta.turn` as `t`, `$1` = season, `$2` =
+/// start (`deploy/check_w880_legacy.sql` counts the turns of the last
+/// season outside it, expected 0).
+pub(crate) const RUNNING_TURNS: &str = "t.season = $1 AND ($2::timestamptz IS NULL OR t.turn_end > $2)";
 
 /// Review N5/N6 (W880 addendum 7), N7 (addendum 8): results annulled after
 /// their turn was decided (`gateway_annul.sql` corrects `public.leaderboard`,
@@ -462,14 +496,18 @@ pub async fn refresh_annulled(c: &mut PgConnection, round: i16, turn: i16) -> Re
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     // Commit or roll back explicitly (W880 addendum 9, review W898): a
     // dropped transaction would keep the war lock until the connection is
-    // used again (as `meta_store::turn_end`).
+    // used again (as `meta_store::turn_end`). W902: a failed rollback is
+    // logged (W902 R1: on the log path of the caller, takt.rs); the caller
+    // gets the error that made the refresh fail.
     match refresh_locked(&mut tx, round, turn).await {
         Ok(revised) => {
             tx.commit().await?;
             Ok(revised)
         }
         Err(e) => {
-            tx.rollback().await?;
+            if let Err(r) = tx.rollback().await {
+                eprintln!("war: rollback of the annulment refresh failed: {r} (after: {e})");
+            }
             Err(e)
         }
     }
@@ -479,7 +517,7 @@ async fn refresh_locked(tx: &mut PgConnection, round: i16, turn: i16) -> Result<
     sqlx::query("LOCK TABLE meta.war IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
     // The season again under the lock (a turn change may have run).
     let (season, start) = super::meta_store::running_season_of(&mut *tx, round, turn).await?;
-    record(&mut *tx, season).await?;
+    record(&mut *tx, season, start).await?;
     let claimed: Vec<(DateTime<Utc>, i32, i16, i16)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH claim AS (
              INSERT INTO meta.turn_annulled (turn_end, result_id)
@@ -560,22 +598,31 @@ async fn fingerprint(c: &mut PgConnection, end: DateTime<Utc>) -> Result<String,
 /// the late results too, whether or not anything of T was annulled; after
 /// that only annulments change it ([`refresh_annulled`]).
 ///
-/// Called by the war step of turn (round, turn) of season `season`
-/// (`meta_store::decide_turn`, war lock held, after [`record`]): the stored
-/// turns of the season not final yet (`NOT meta.turn.finalized`) with an
-/// earlier round or at least `grace` + 1 turns before. As [`record`]: the
+/// Called by the war step of turn (round, turn) of season `season` that
+/// started at `start` (`meta_store::decide_turn`, war lock held, after
+/// [`record`]): the stored turns of the season ([`RUNNING_TURNS`], W902)
+/// not final yet (`NOT meta.turn.finalized`) with an earlier round or at
+/// least `grace` + 1 turns before. As [`record`]: the
 /// annulled rows are claimed before the results are read; the war sums of
 /// every pilot of such a turn are set again. Turns of earlier seasons are
 /// never computed again (their leaderboard is gone after a reset). Returns
 /// the turns made final.
-pub async fn finalize(c: &mut PgConnection, season: i16, round: i16, turn: i16, grace: u16) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
-    let due: Vec<(DateTime<Utc>, i32, i16, i16)> = sqlx::query_as(
-        "SELECT turn_end, war, round, turn FROM meta.turn
-         WHERE season = $1 AND pilots AND NOT finalized
-           AND (round < $2 OR (round = $2 AND $3::int - turn > $4::int))
-         ORDER BY turn_end",
-    )
+pub async fn finalize(
+    c: &mut PgConnection,
+    season: i16,
+    start: Option<DateTime<Utc>>,
+    round: i16,
+    turn: i16,
+    grace: u16,
+) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
+    let due: Vec<(DateTime<Utc>, i32, i16, i16)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT t.turn_end, t.war, t.round, t.turn FROM meta.turn t
+         WHERE {RUNNING_TURNS} AND t.pilots AND NOT t.finalized
+           AND (t.round < $3 OR (t.round = $3 AND $4::int - t.turn > $5::int))
+         ORDER BY t.turn_end"
+    )))
     .bind(season)
+    .bind(start)
     .bind(round)
     .bind(turn)
     .bind(i32::from(grace))
@@ -585,6 +632,8 @@ pub async fn finalize(c: &mut PgConnection, season: i16, round: i16, turn: i16, 
     let mut done = Vec::new();
     for (end, war, r, t) in due {
         mark_annulled(&mut *c, end, r, t).await?;
+        #[cfg(test)]
+        pause::point("finalize_read", end).await;
         let players = recompute(&mut *c, end, r, t).await?;
         sqlx::query("UPDATE meta.turn SET finalized = true WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
         touched.entry(war).or_default().extend(players);

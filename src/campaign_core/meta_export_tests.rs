@@ -1559,7 +1559,7 @@ async fn db_leaderboards_turn_round_war() {
     assert!(!t1_path.exists());
     assert_eq!(read_json(&dir.join("index.json"))["rounds"][0]["turns"][0]["leaderboard"], Value::Null);
     // Another season's turn change does not touch it.
-    super::leaderboard::record(&mut *conn(&pool).await, 2).await.unwrap();
+    super::leaderboard::record(&mut *conn(&pool).await, 2, None).await.unwrap();
     let filled: bool = sqlx::query_scalar("SELECT pilots FROM meta.turn WHERE turn_end = $1").bind(at(t, 1)).fetch_one(&pool).await.unwrap();
     assert!(!filled);
     meta_store::turn_end(&mut *conn(&pool).await, base + 1, 1, at(t, 9), 0).await.unwrap();
@@ -2189,11 +2189,11 @@ async fn db_n9_late_results_count_when_grace_over() {
             // The rule itself (the war step passes [gateway_steelbound.limits] turn_grace):
             // grace 2 at turn 4: turn 3 not due; grace 0: due; a later round: every turn.
             use super::leaderboard::finalize;
-            assert_eq!(finalize(&mut c, season, low, 4, 2).await.unwrap(), Vec::<DateTime<Utc>>::new());
-            assert_eq!(finalize(&mut c, season, low, 4, 0).await.unwrap(), vec![at(t, 3)]);
-            assert_eq!(finalize(&mut c, season, low + 1, 1, 7).await.unwrap(), vec![at(t, 4)]);
-            assert!(finalize(&mut c, season, low + 1, 1, 7).await.unwrap().is_empty(), "once");
-            assert!(finalize(&mut c, season + 1, low + 1, 1, 0).await.unwrap().is_empty(), "another season");
+            assert_eq!(finalize(&mut c, season, None, low, 4, 2).await.unwrap(), Vec::<DateTime<Utc>>::new());
+            assert_eq!(finalize(&mut c, season, None, low, 4, 0).await.unwrap(), vec![at(t, 3)]);
+            assert_eq!(finalize(&mut c, season, None, low + 1, 1, 7).await.unwrap(), vec![at(t, 4)]);
+            assert!(finalize(&mut c, season, None, low + 1, 1, 7).await.unwrap().is_empty(), "once");
+            assert!(finalize(&mut c, season + 1, None, low + 1, 1, 0).await.unwrap().is_empty(), "another season");
         }
     }
     assert_eq!(seen[0], seen[1], "the same with and without the annulment of another pilot");
@@ -2367,4 +2367,432 @@ async fn db_n9_refresh_window_and_side_change() {
     tides(&pool, low, 2, [0, 0, 1], [0, 0, 100]).await;
     meta_store::turn_end(&mut *conn(&pool).await, low, 2, at(t, 2), 0).await.unwrap();
     assert_eq!(war_sums_of(&mut *conn(&pool).await, 1, a.0).await, sums("rb", 500, 2));
+}
+
+// ---------------------------------------------------------------------------
+// W902 (review of W880 addendum 9, before the deploy).
+
+/// Whether the pilots of the turn ending at `end` are stored.
+async fn stored_pilots(c: &mut sqlx::PgConnection, end: DateTime<Utc>) -> bool {
+    sqlx::query_scalar("SELECT pilots FROM meta.turn WHERE turn_end = $1").bind(end).fetch_one(c).await.unwrap()
+}
+
+const LEGACY_CHECK: &str = include_str!("../../deploy/check_w880_legacy.sql");
+
+/// The SQL of `check` without comments (`-- ...` to the end of the line and
+/// `/* ... */`).
+fn sql_without_comments(check: &str) -> String {
+    let mut out = String::new();
+    let mut rest = check;
+    while !rest.is_empty() {
+        let line = rest.find("--");
+        let block = rest.find("/*");
+        match (line, block) {
+            (Some(l), b) if b.is_none_or(|b| l < b) => {
+                out.push_str(&rest[..l]);
+                rest = rest[l..].find('\n').map_or("", |n| &rest[l + n..]);
+            }
+            (_, Some(b)) => {
+                out.push_str(&rest[..b]);
+                rest = rest[b..].find("*/").map_or("", |e| &rest[b + e + 2..]);
+            }
+            _ => {
+                out.push_str(rest);
+                rest = "";
+            }
+        }
+    }
+    out
+}
+
+/// W902 R1, 2: the pre-deploy check is a read-only transaction that is
+/// rolled back and writes nothing: it starts with `BEGIN TRANSACTION READ
+/// ONLY;`, ends with `ROLLBACK;`, and outside comments no word (any case)
+/// writes or moves a sequence.
+fn assert_read_only_check(check: &str) {
+    let sql = sql_without_comments(check);
+    let sql = sql.trim();
+    assert!(sql.starts_with("BEGIN TRANSACTION READ ONLY;"), "starts with the read-only transaction");
+    assert!(sql.ends_with("ROLLBACK;"), "ends with the rollback");
+    const WRITES: [&str; 11] =
+        ["insert", "update", "delete", "create", "drop", "alter", "truncate", "copy", "setval", "nextval", "merge"];
+    for word in sql.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        let w = word.to_ascii_lowercase();
+        assert!(!WRITES.contains(&w.as_str()), "writing word outside comments: {word}");
+    }
+}
+
+#[test]
+fn w902_r1_legacy_check_file_is_read_only() {
+    assert_read_only_check(LEGACY_CHECK);
+    // The check of the check: each rule catches what it is for.
+    let ok = "-- insert, DROP in a comment\nBEGIN TRANSACTION READ ONLY;\n/* update */ SELECT 1 AS created_at;\nROLLBACK;\n";
+    assert_read_only_check(ok);
+    for bad in [
+        "SELECT 1;\nBEGIN TRANSACTION READ ONLY;\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT 1;\nCOMMIT;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT 1;\nROLLBACK;\nSELECT 2;\n",
+        "BEGIN TRANSACTION READ ONLY;\nInsert INTO x VALUES (1);\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT setval('s', 1);\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT 1; -- ok\nTRUNCATE x;\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\n/* a */ COPY x TO STDOUT;\nROLLBACK;\n",
+    ] {
+        assert!(std::panic::catch_unwind(|| assert_read_only_check(bad)).is_err(), "not caught: {bad}");
+    }
+}
+
+/// The read-only check before the deploy (`deploy/check_w880_legacy.sql`):
+/// its one row of counts, read on `c` (inside the caller's transaction: the
+/// check's own BEGIN/ROLLBACK taken out).
+async fn legacy_check(c: &mut sqlx::PgConnection) -> std::collections::BTreeMap<String, i64> {
+    assert_read_only_check(LEGACY_CHECK);
+    let check = LEGACY_CHECK
+        .replace("BEGIN TRANSACTION READ ONLY;", "")
+        .replace("ROLLBACK;", "");
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(check)).fetch_all(c).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    use sqlx::{Column, Row};
+    rows[0].columns().iter().map(|col| (col.name().to_owned(), rows[0].get::<i64, _>(col.ordinal()))).collect()
+}
+
+/// W902, 1: `record` and `finalize` look only at the turns of the running
+/// season that ended after `public.season.started_at` (the filter
+/// `RUNNING_TURNS` of the turn job): an old turn with the same season number
+/// that ended before the start is neither stored nor made final. The
+/// read-only check counts it (`last_season_turns_before_start`).
+#[tokio::test]
+async fn db_w902_turn_before_season_start_not_computed() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
+    let c: &mut sqlx::PgConnection = &mut tx;
+    isolate_meta(c).await;
+    let r = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    meta_store::open_war(c, t).await.unwrap();
+    let a = player(&pool, "hsd", Some(&format!("W902 S {tag}")), false, false).await;
+    result(&pool, a, r, 1, 0, "hsd", won_kp(300), 50, false).await;
+    tides(&pool, r, 1, [1, 0, 0], [100, 0, 0]).await;
+    result(&pool, a, r, 2, 0, "hsd", won_kp(300), 50, false).await;
+    tides(&pool, r, 2, [1, 0, 0], [100, 0, 0]).await;
+    let d1 = meta_store::turn_end(c, r, 1, at(t, 1), 0).await.unwrap();
+    let d2 = meta_store::turn_end(c, r, 2, at(t, 2), 0).await.unwrap();
+    assert_eq!((d1.season, d2.season), (1, 1));
+    assert!(!finalized(c, at(t, 1)).await && !finalized(c, at(t, 2)).await);
+    assert_eq!(legacy_check(c).await["last_season_turns_before_start"], 0, "the normal case");
+    // A running campaign season that started between the two turns; the meta season number stays 1.
+    let start = at(t, 1) + Duration::hours(1);
+    sqlx::query("UPDATE season SET status = 'done', ended_at = now() WHERE status = 'running'").execute(&mut *c).await.unwrap();
+    sqlx::query("INSERT INTO season (number, started_at) SELECT coalesce(max(number), 0) + 1, $1 FROM season")
+        .bind(start)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    assert_eq!(legacy_check(c).await["last_season_turns_before_start"], 1);
+    use super::leaderboard::{finalize, record};
+    // finalize: turn 2 is due, turn 1 (before the start) is not looked at.
+    assert_eq!(finalize(c, 1, Some(start), r, 8, 1).await.unwrap(), vec![at(t, 2)]);
+    assert!(!finalized(c, at(t, 1)).await);
+    // record: turn 1 not stored (as before addendum 6) stays so.
+    sqlx::query("DELETE FROM meta.turn_pilot WHERE turn_end = $1").bind(at(t, 1)).execute(&mut *c).await.unwrap();
+    sqlx::query("UPDATE meta.turn SET pilots = false WHERE turn_end = $1").bind(at(t, 1)).execute(&mut *c).await.unwrap();
+    record(c, 1, Some(start)).await.unwrap();
+    assert!(!stored_pilots(c, at(t, 1)).await, "ended before the start: not stored");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM meta.turn_pilot WHERE turn_end = $1").bind(at(t, 1)).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(rows, 0);
+    // Without the start (the filter alone kept it out): stored and made final.
+    record(c, 1, None).await.unwrap();
+    assert!(stored_pilots(c, at(t, 1)).await);
+    assert_eq!(finalize(c, 1, None, r, 8, 1).await.unwrap(), vec![at(t, 1)]);
+    tx.rollback().await.unwrap();
+}
+
+/// W902 R1, 1: a turn decided in the turn change that ended at or before the
+/// start of the running campaign season (a reset whose start lies after the
+/// turn) is left out by `record`; the turn change finds that
+/// (`leaderboard::unrecorded_turn`) and warns in the server log. A stored
+/// turn gives no warning.
+#[tokio::test]
+async fn db_w902_r1_turn_decided_before_season_start_warns() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
+    let c: &mut sqlx::PgConnection = &mut tx;
+    isolate_meta(c).await;
+    let r = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    meta_store::open_war(c, t).await.unwrap();
+    let a = player(&pool, "hsd", Some(&format!("W902 R {tag}")), false, false).await;
+    result(&pool, a, r, 1, 0, "hsd", won_kp(300), 50, false).await;
+    tides(&pool, r, 1, [1, 0, 0], [100, 0, 0]).await;
+    result(&pool, a, r, 2, 0, "hsd", won_kp(300), 50, false).await;
+    tides(&pool, r, 2, [1, 0, 0], [100, 0, 0]).await;
+    use super::leaderboard::unrecorded_turn;
+    // The normal case: stored, no warning.
+    meta_store::turn_end(c, r, 1, at(t, 1), 0).await.unwrap();
+    assert!(stored_pilots(c, at(t, 1)).await);
+    let start0: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT started_at FROM season WHERE status = 'running'").fetch_optional(&mut *c).await.unwrap();
+    assert_eq!(unrecorded_turn(c, at(t, 1), start0).await.unwrap(), None);
+    // A reset whose start lies after turn 2, decided afterwards.
+    let start = at(t, 2) + Duration::hours(1);
+    sqlx::query("UPDATE season SET status = 'done', ended_at = now() WHERE status = 'running'").execute(&mut *c).await.unwrap();
+    sqlx::query("INSERT INTO season (number, started_at) SELECT coalesce(max(number), 0) + 1, $1 FROM season")
+        .bind(start)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    meta_store::turn_end(c, r, 2, at(t, 2), 0).await.unwrap();
+    assert!(!stored_pilots(c, at(t, 2)).await, "ended before the start: not stored");
+    let w = unrecorded_turn(c, at(t, 2), Some(start)).await.unwrap().expect("a warning");
+    assert!(w.starts_with("war: pilots of the turn ending") && w.contains("not stored"), "{w}");
+    assert!(w.contains(&at(t, 2).to_rfc3339()) && w.contains(&start.to_rfc3339()), "{w}");
+    // The earlier turn stays stored, without a warning.
+    assert_eq!(unrecorded_turn(c, at(t, 1), Some(start)).await.unwrap(), None);
+    tx.rollback().await.unwrap();
+}
+
+/// W902, 5a: an annulment between claiming the annulled rows of a turn and
+/// reading its results in `finalize` (the final computation of turn 1 in the
+/// turn change of turn 3, grace 1): read after the annulment, so the pilot is
+/// out of the turn and the war; the row was not claimed, so the next turn job
+/// claims it and changes nothing more (same revision, the files stay).
+#[tokio::test]
+async fn db_w902_annulment_while_finalizing() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let low = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    let a = player(&pool, "hsd", Some(&format!("W902 A {tag}")), false, false).await;
+    let y = player(&pool, "rb", Some(&format!("W902 Y {tag}")), false, false).await;
+    result(&pool, a, low, 1, 0, "hsd", won_kp(300), 50, false).await;
+    result(&pool, y, low, 1, 1, "rb", won_kp(200), 50, false).await;
+    tides(&pool, low, 1, [1, 0, 1], [100, 0, 100]).await;
+    meta_store::turn_end(&mut *conn(&pool).await, low, 1, at(t, 1), 0).await.unwrap();
+    meta_store::turn_end(&mut *conn(&pool).await, low, 2, at(t, 2), 0).await.unwrap();
+    let mut c = conn(&pool).await;
+    assert!(!finalized(&mut c, at(t, 1)).await);
+    assert_eq!(war_sums_of(&mut c, 1, y.0).await, sums("rb", 200, 1));
+    drop(c);
+    let (reached, go) = super::leaderboard::pause::arm("finalize_read", at(t, 1)).await;
+    let job = {
+        let pool = pool.clone();
+        tokio::spawn(async move { meta_store::turn_end(&mut *conn(&pool).await, low, 3, at(t, 3), 0).await.unwrap() })
+    };
+    reached.await.unwrap();
+    annul(&pool, y.1).await;
+    go.send(()).unwrap();
+    job.await.unwrap();
+    let mut c = conn(&pool).await;
+    assert!(finalized(&mut c, at(t, 1)).await && !finalized(&mut c, at(t, 2)).await);
+    assert_eq!(war_sums_of(&mut c, 1, y.0).await, None, "read after the annulment");
+    assert_eq!(war_sums_of(&mut c, 1, a.0).await, sums("hsd", 300, 1));
+    let y_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn_pilot WHERE player = $1").bind(y.0).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(y_rows, 0);
+    assert_eq!(pilots_rev(&mut c, at(t, 1)).await, 1);
+    let claimed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM meta.turn_annulled WHERE turn_end = $1").bind(at(t, 1)).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(claimed, 0, "annulled after the claim");
+    // The next turn job claims it; the numbers and the files stay.
+    assert_eq!(super::leaderboard::refresh_annulled(&mut c, low, 4).await.unwrap(), vec![at(t, 1)]);
+    assert_eq!((war_sums_of(&mut c, 1, y.0).await, war_sums_of(&mut c, 1, a.0).await), (None, sums("hsd", 300, 1)));
+    assert_eq!(pilots_rev(&mut c, at(t, 1)).await, 1, "computed again, unchanged");
+    assert!(super::leaderboard::refresh_annulled(&mut c, low, 4).await.unwrap().is_empty());
+}
+
+/// W902, 5b: the migration with a war over a season reset and, in the
+/// running season, a result booked late and then annulled (p, a second
+/// identity) and a result annulled before its turn was decided (q). Neither
+/// was ever in the war sums of the old war step, so both drop out: p's base
+/// is exactly its season-1 share, q has no row. The read-only check counts
+/// neither as late nor as annulled after the decision, and nothing is cut at
+/// zero. A second run changes nothing; later turn changes keep the sums.
+#[tokio::test]
+async fn db_w902_migration_late_then_annulled_and_annulled_before_decision() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let low = base - 5_000;
+    let t = t0();
+    let tag = fresh() % 100_000;
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    let a = player(&pool, "hsd", Some(&format!("W902 L {tag}")), false, false).await;
+    let p = player(&pool, "prf", Some(&format!("W902 P {tag}")), false, false).await;
+    let q = player(&pool, "rb", Some(&format!("W902 Q {tag}")), false, false).await;
+    // Season 1: a and p fight in (base, 7); war 1 goes on over the reset.
+    result(&pool, a, base, 7, 0, "hsd", won_kp(300), 50, false).await;
+    result(&pool, p, base, 7, 1, "prf", won_kp(400), 50, false).await;
+    tides(&pool, base, 7, [1, 1, 0], [100, 100, 0]).await;
+    meta_store::turn_end(&mut *conn(&pool).await, base, 7, at(t, 1), 0).await.unwrap();
+    meta_store::turn_end(&mut *conn(&pool).await, base, 8, at(t, 2), 0).await.unwrap();
+    // Season 2, (low, 1): a fights; q's result is annulled before the decision.
+    result(&pool, a, low, 1, 0, "hsd", won_kp(300), 50, false).await;
+    result(&pool, q, low, 1, 1, "rb", won_kp(200), 50, false).await;
+    annul(&pool, q.1).await;
+    tides(&pool, low, 1, [1, 0, 0], [100, 0, 0]).await;
+    let d = meta_store::turn_end(&mut *conn(&pool).await, low, 1, at(t, 3), 0).await.unwrap();
+    assert_eq!((d.war, d.season), (1, 2));
+    // After the decision: p books a late result of (low, 1) with a second identity; it is annulled.
+    let late: Uuid = sqlx::query_scalar(
+        "INSERT INTO core.identity (provider_id, external_id, player_id, verified_by, suspended)
+         VALUES ('steelbound', $1, $2, 'ticket', false) RETURNING identity_id",
+    )
+    .bind(((fresh() % 4_000_000_000) as u32 | 1).to_string())
+    .bind(p.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    result(&pool, (p.0, late), low, 1, 2, "prf", won_kp(500), 50, false).await;
+    annul(&pool, late).await;
+    // What the old war step left in meta.war_pilot: neither result.
+    assert_eq!(war_sums_of(&mut *conn(&pool).await, 1, a.0).await, sums("hsd", 600, 2));
+    assert_eq!(war_sums_of(&mut *conn(&pool).await, 1, p.0).await, sums("prf", 400, 1));
+    assert_eq!(war_sums_of(&mut *conn(&pool).await, 1, q.0).await, None);
+    let n = legacy_check(&mut *conn(&pool).await).await;
+    let counts: Vec<i64> = [
+        "running_season_turns",
+        "wars_over_reset",
+        "pilots_in_those_wars",
+        "results_annulled_after_decision",
+        "results_booked_late",
+        "last_season_turns_before_start",
+        "pilots_legacy_cut_at_zero",
+    ]
+    .iter()
+    .map(|k| n[*k])
+    .collect();
+    assert_eq!(counts, vec![1, 1, 2, 0, 0, 0, 0]);
+    // A leaderboard write without a ledger row (as command::add_user_point): p's running-season share
+    // exceeds what war_pilot holds, the base would be cut at zero; counted (rolled back).
+    {
+        let mut cx = conn(&pool).await;
+        let mut tx = sqlx::Connection::begin(&mut *cx).await.unwrap();
+        sqlx::query("INSERT INTO leaderboard (xuid, faction, round, turn, \"map\", stat4) VALUES ($1, 'prf', $2, 1, 9, 900)")
+            .bind(p.0)
+            .bind(low)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let n = legacy_check(&mut tx).await;
+        assert_eq!((n["pilots_legacy_cut_at_zero"], n["results_booked_late"]), (1, 0));
+        tx.rollback().await.unwrap();
+    }
+    // The state before addenda 6-9: no stored pilots, nothing claimed.
+    for s in [
+        "DELETE FROM meta.turn_pilot",
+        "DELETE FROM meta.turn_annulled",
+        "UPDATE meta.turn SET pilots = false, pilots_rev = 0, finalized = false",
+    ] {
+        sqlx::query(s).execute(&pool).await.unwrap();
+    }
+    let sql = include_str!("../../sql/fork/w880_public_files.sql");
+    let dump = "SELECT 'war_pilot', (SELECT string_agg(concat_ws(',', war, player, side, points, kills, deaths, wins, sorties), ';' ORDER BY war, player) FROM meta.war_pilot)
+                UNION ALL SELECT 'legacy', (SELECT string_agg(concat_ws(',', war, player, side, points, kills, deaths, wins, sorties), ';' ORDER BY war, player) FROM meta.war_pilot_legacy)
+                UNION ALL SELECT 'turn', (SELECT string_agg(concat_ws(',', turn_end, pilots, pilots_rev, finalized), ';' ORDER BY turn_end) FROM meta.turn)";
+    let mut cx = conn(&pool).await;
+    let mut tx = sqlx::Connection::begin(&mut *cx).await.unwrap();
+    let c: &mut sqlx::PgConnection = &mut tx;
+    sqlx::query("DROP TABLE meta.war_pilot_legacy").execute(&mut *c).await.unwrap();
+    sqlx::raw_sql(sql).execute(&mut *c).await.unwrap();
+    let first: Vec<(String, Option<String>)> = sqlx::query_as(dump).fetch_all(&mut *c).await.unwrap();
+    sqlx::raw_sql(sql).execute(&mut *c).await.unwrap();
+    assert_eq!(sqlx::query_as::<_, (String, Option<String>)>(dump).fetch_all(&mut *c).await.unwrap(), first, "a second run changes nothing");
+    let legacy: Vec<(i32, Uuid, String, i64, i64, i64, i64, i64)> =
+        sqlx::query_as("SELECT war, player, side, points, kills, deaths, wins, sorties FROM meta.war_pilot_legacy ORDER BY player")
+            .fetch_all(&mut *c)
+            .await
+            .unwrap();
+    // a: 600 - 300 (leaderboard now) = 300; p: 400 - 0 = 400 (the late, annulled result is neither A nor L); q: none.
+    let mut want = vec![(1, a.0, "hsd".to_owned(), 300, 2, 1, 1, 1), (1, p.0, "prf".to_owned(), 400, 2, 1, 1, 1)];
+    want.sort_by_key(|w| w.1);
+    assert_eq!(legacy, want);
+    assert_eq!(war_sums_of(c, 1, a.0).await, sums("hsd", 600, 2));
+    assert_eq!(war_sums_of(c, 1, p.0).await, sums("prf", 400, 1));
+    assert_eq!(war_sums_of(c, 1, q.0).await, None);
+    // The turn job stores (low, 1) and claims both annulled rows; then (low, 1) becomes final: the sums stay.
+    assert!(super::leaderboard::refresh_annulled(c, low, 2).await.unwrap().is_empty());
+    meta_store::turn_end(c, low, 2, at(t, 4), 0).await.unwrap();
+    meta_store::turn_end(c, low, 3, at(t, 5), 0).await.unwrap();
+    assert!(finalized(c, at(t, 3)).await);
+    assert_eq!(
+        (war_sums_of(c, 1, a.0).await, war_sums_of(c, 1, p.0).await, war_sums_of(c, 1, q.0).await),
+        (sums("hsd", 600, 2), sums("prf", 400, 1), None)
+    );
+    tx.rollback().await.unwrap();
+}
+
+/// A configuration with `[gateway_steelbound.limits] turn_grace = grace`.
+fn grace_config(grace: u16) -> toml::Table {
+    let limits = toml::Table::from_iter([("turn_grace".to_owned(), toml::Value::Integer(grace.into()))]);
+    let gateway = toml::Table::from_iter([("limits".to_owned(), toml::Value::Table(limits))]);
+    toml::Table::from_iter([("gateway_steelbound".to_owned(), toml::Value::Table(gateway))])
+}
+
+/// W902, 5c: the turn grace of the configuration reaches the turn change.
+/// The settings as `meta_store::init` reads them (`Settings::from_toml`,
+/// the gateway's parser), for this task only (`TEST_SETTINGS`: the
+/// process-wide value is set once and other tests run with the default);
+/// grace 0 and 2 instead of the default 1. Turn 1 becomes final at the turn
+/// change of turn 1 + grace + 1, and a late result of turn 1 counts exactly
+/// from then on.
+#[tokio::test]
+async fn db_w902_turn_grace_from_the_configuration() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    for grace in [0i16, 2] {
+        let s = meta_store::Settings::from_toml(&grace_config(grace as u16)).unwrap();
+        assert_eq!((i16::try_from(s.turn_grace).unwrap(), s.grace_warning()), (grace, None));
+        let pool = pool.clone();
+        meta_store::TEST_SETTINGS
+            .scope(s, async move {
+                assert_eq!(i16::try_from(meta_store::turn_grace()).unwrap(), grace);
+                reset_meta(&pool).await;
+                let low = fresh_rounds();
+                let t = t0();
+                let tag = fresh() % 100_000;
+                meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+                let a = player(&pool, "hsd", Some(&format!("W902 G {tag}")), false, false).await;
+                let b = player(&pool, "prf", Some(&format!("W902 H {tag}")), false, false).await;
+                result(&pool, a, low, 1, 0, "hsd", won_kp(300), 50, false).await;
+                tides(&pool, low, 1, [1, 0, 0], [100, 0, 0]).await;
+                meta_store::turn_end(&mut *conn(&pool).await, low, 1, at(t, 1), 0).await.unwrap();
+                // During turn 2: b's late result of turn 1.
+                result(&pool, b, low, 1, 1, "prf", won_kp(500), 50, false).await;
+                for k in 2..=4i16 {
+                    meta_store::turn_end(&mut *conn(&pool).await, low, k, at(t, k.into()), 0).await.unwrap();
+                    let mut c = conn(&pool).await;
+                    let fin = finalized(&mut c, at(t, 1)).await;
+                    assert_eq!(fin, k - 1 > grace, "grace {grace}, turn change {k}");
+                    assert_eq!(war_sums_of(&mut c, 1, b.0).await, if fin { sums("prf", 500, 1) } else { None }, "grace {grace}, turn change {k}");
+                }
+            })
+            .await;
+    }
+}
+
+/// W902, 4: a turn grace longer than a round is valid (the gateway takes
+/// it), `init` warns about it at start.
+#[test]
+fn meta_store_turn_grace_longer_than_a_round_warns() {
+    let s = meta_store::Settings::from_toml(&toml::Table::new()).unwrap();
+    assert_eq!(s, meta_store::Settings { map_base: super::public::DEFAULT_MAP_BASE, turn_grace: 1 });
+    assert_eq!(s.grace_warning(), None);
+    for (grace, warns) in [(0u16, false), (7, false), (8, false), (9, true), (500, true)] {
+        let s = meta_store::Settings::from_toml(&grace_config(grace)).unwrap();
+        assert_eq!(s.turn_grace, grace, "valid");
+        let w = s.grace_warning();
+        assert_eq!(w.is_some(), warns, "grace {grace}");
+        if let Some(w) = w {
+            assert!(w.contains(&format!("turn_grace = {grace}")) && w.contains("8 turns"), "{w}");
+        }
+    }
 }
