@@ -28,6 +28,14 @@
 //!   side gets at most [`SIDE_WAR_POINTS_MAX`] per battle (reports in the
 //!   order they arrived, bots of a side without humans included).
 //!
+//! - **Lobby key** (W911): a report carries the lobby key its pilot sent for
+//!   this turn and map over the extension channel (`lobby_key`, drawn by the
+//!   host per mission). A battle only ever takes reports of its own key, so
+//!   two lobbies on the same map inside the window stay two battles (W910).
+//!   Reports without a key form battles among themselves only (clients
+//!   before W911); with `[server_checks] lobby_key_required` each gets a
+//!   battle of its own (never paired) and an audit row.
+//!
 //! The scored battles are the views `battle_scored` and `battle_scored_pilot`
 //! (W822 meta map, W823 Elo).
 
@@ -44,6 +52,10 @@ pub const SETTLE_GRACE_SECS: i64 = 10;
 /// humans of the winning side ⌊60/n⌋ (`FUN_0005C870` case 2, RE W848 §3),
 /// so a side never gets more than 60 (W849).
 pub const SIDE_WAR_POINTS_MAX: i64 = 60;
+
+/// W911: a lobby key claim applies to the pilot's reports this long (the
+/// sortie window, the longest battle the server takes).
+pub const LOBBY_KEY_WINDOW_MINUTES: i32 = crate::core_api::gateway::SORTIE_WINDOW_MINUTES as i32;
 
 /// Sides that can win the war tide.
 pub const WAR_SIDES: [&str; 3] = ["hsd", "prf", "rb"];
@@ -223,12 +235,33 @@ pub fn won_of(points: &[i64]) -> Option<bool> {
 /// lobby on the same map, and its bot result (bound by the plan,
 /// `bot_result::pending_for`) is never judged against a foreign battle.
 pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx::Error> {
-    let (round, turn, map, player, kind, faction, at): (i16, i16, i16, Uuid, String, String, DateTime<Utc>) = sqlx::query_as(
-        "SELECT round, turn, \"map\", player_id, kind, faction::text, at FROM gateway_result WHERE result_id = $1",
+    assign_with(conn, result_id, false).await
+}
+
+/// [`assign`] with the W911 switch `[server_checks] lobby_key_required`:
+/// a battle only ever holds reports of one lobby key (NULL = without key);
+/// with `require_key` a report without a key gets a battle of its own.
+pub async fn assign_with(conn: &mut PgConnection, result_id: i64, require_key: bool) -> Result<i64, sqlx::Error> {
+    type Row = (i16, i16, i16, Uuid, Uuid, String, String, DateTime<Utc>, Option<Vec<u8>>);
+    let (round, turn, map, identity, player, kind, faction, at, key): Row = sqlx::query_as(
+        "SELECT round, turn, \"map\", identity_id, player_id, kind, faction::text, at, lobby_key
+         FROM gateway_result WHERE result_id = $1",
     )
     .bind(result_id)
     .fetch_one(&mut *conn)
     .await?;
+    let alone = require_key && key.is_none();
+    if alone {
+        sqlx::query(
+            "INSERT INTO audit_log (source, action, identity_id, player_id, detail)
+             VALUES ('server-checks', 'result_without_lobby_key', $1, $2, $3)",
+        )
+        .bind(identity)
+        .bind(player)
+        .bind(format!("{kind} result {result_id} round {round} turn {turn} map {map}: battle of its own"))
+        .execute(&mut *conn)
+        .await?;
+    }
     // One battle per sector at a time: serialize the assignment per sector.
     sqlx::query("SELECT pg_advisory_xact_lock(820, $1)")
         .bind(i32::from(round) * 1000 + i32::from(turn) * 10 + i32::from(map))
@@ -239,6 +272,7 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
         "SELECT b.battle_id, b.plan_id FROM battle b
          WHERE b.settled_at IS NULL AND b.round = $1 AND b.turn = $2 AND b.\"map\" = $3
            AND b.opened_at <= $4 AND $4 - b.opened_at <= make_interval(secs => $5)
+           AND b.lobby_key IS NOT DISTINCT FROM $8 AND NOT $9
            AND NOT EXISTS (SELECT 1 FROM gateway_result g
                            WHERE g.battle_id = b.battle_id AND g.player_id = $6 AND g.kind = $7)
          ORDER BY b.opened_at DESC, b.battle_id DESC",
@@ -250,6 +284,8 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
     .bind(MATCH_WINDOW_SECS as f64)
     .bind(player)
     .bind(&kind)
+    .bind(key.as_deref())
+    .bind(alone)
     .fetch_all(&mut *conn)
     .await?;
     let mut chosen = None;
@@ -279,13 +315,15 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
         Some((id, _)) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO battle (round, turn, \"map\", opened_at, plan_id) VALUES ($1, $2, $3, $4, $5) RETURNING battle_id",
+                "INSERT INTO battle (round, turn, \"map\", opened_at, plan_id, lobby_key)
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING battle_id",
             )
             .bind(round)
             .bind(turn)
             .bind(map)
             .bind(at)
             .bind(plan_id)
+            .bind(key.as_deref())
             .fetch_one(&mut *conn)
             .await?
         }

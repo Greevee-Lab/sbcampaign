@@ -157,6 +157,31 @@ pub enum BotResultOutcome {
     NotCounted,
 }
 
+/// W911: length of a lobby key (`lobby_key`).
+pub const LOBBY_KEY_LEN: usize = 16;
+
+/// W911 `lobby_key`: the key of the lobby a pilot fights this mission in.
+/// The host draws it at random for every mission and hands it to the
+/// members over the lobby's own encrypted channel; each pilot sends it over
+/// his own extension connection. The server puts a pilot's result reports
+/// into a battle only with reports of the same key (`battle::assign`), so
+/// two lobbies on the same map stay two battles. The key is no proof of
+/// anything: a pilot can only file his **own** reports under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LobbyKeyClaim {
+    /// Never all zero.
+    pub key: [u8; LOBBY_KEY_LEN],
+}
+
+/// What the core did with a `lobby_key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LobbyKeyOutcome {
+    /// Stored; the pilot's next result reports carry it.
+    Recorded,
+    /// Not used (no campaign rules on this server).
+    NotUsed,
+}
+
 /// Active pilots of one side (#209, K14).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SideActivity {
@@ -200,4 +225,13 @@ pub trait ExtCore: Send + Sync + 'static {
 
     /// Active pilots per side; `None` if the campaign has no clock yet.
     fn side_counts(&self) -> impl Future<Output = Result<Option<SideCounts>, StoreError>> + Send;
+
+    /// W911: the lobby key of the pilot's current mission. `pilot` is the
+    /// identity of the ticket: a key only ever applies to the reports of
+    /// this identity.
+    fn lobby_key(
+        &self,
+        pilot: &ResolvedIdentity,
+        claim: &LobbyKeyClaim,
+    ) -> impl Future<Output = Result<LobbyKeyOutcome, StoreError>> + Send;
 }

@@ -51,9 +51,17 @@ impl GatewayCore for SbCampaignCore {
             tx.commit().await?;
             return Ok(());
         }
+        // W911: the report carries the lobby key of the pilot's newest claim
+        // inside the sortie window (NULL: none). A pilot fights one mission at
+        // a time; a stale key (claim of this mission lost) only takes his own
+        // report out of the lobby's battle, as if he had not reported.
         let result_id: i64 = sqlx::query_scalar(
-            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, applied_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END) RETURNING result_id",
+            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, applied_at, lobby_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END,
+                     (SELECT k.lobby_key FROM lobby_key_claim k
+                      WHERE k.player_id = $2 AND k.at > now() - make_interval(mins => $10)
+                      ORDER BY k.at DESC, k.claim_id DESC LIMIT 1))
+             RETURNING result_id",
         )
         .bind(r.identity_id)
         .bind(r.player_id)
@@ -64,6 +72,7 @@ impl GatewayCore for SbCampaignCore {
         .bind(r.faction)
         .bind(points)
         .bind(r.applied)
+        .bind(super::battle::LOBBY_KEY_WINDOW_MINUTES)
         .fetch_one(&mut *tx)
         .await?;
         if r.kind == ResultKind::UserPoints {
@@ -88,7 +97,7 @@ impl GatewayCore for SbCampaignCore {
             .await?;
         }
         // W820 K01: the battle of the result.
-        super::battle::assign(&mut tx, result_id).await?;
+        super::battle::assign_with(&mut tx, result_id, super::checks::config().lobby_key_required).await?;
         tx.commit().await?;
         super::battle::settle_due(self.pool(), super::checks::config(), chrono::Utc::now()).await?;
         Ok(())

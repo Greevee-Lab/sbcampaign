@@ -762,7 +762,8 @@ class Run:
         self.events = {"vt_add_tier_granted": 0, "honest_refused": [], "cheat": {}, "provenance": {},
                        "bot_plans": 0, "bot_results": {}, "carry_chosen": 0, "award_claims": 0,
                        "award_claim_failed": 0, "cheater_battles": 0, "farmer_bot_battles": 0,
-                       "api_errors": 0, "proto_errors": 0, "captures": 0, "captures_refused": 0}
+                       "api_errors": 0, "proto_errors": 0, "captures": 0, "captures_refused": 0,
+                       "lobby_keys": {}, "lobby_key_refused": 0}
         self.war_state = None       # W880 replay of the war: (war, sim Board, decided side or None, orders of the round)
         self.abs_turn = 0
         self.played_turns = 0
@@ -1094,6 +1095,24 @@ class Run:
         self.g(p, 0x5027, payload, 0x6027)
         p.reports += 1
 
+    def lobby_key(self, pilots, rnd, turn, mp):
+        """W911: every pilot of a lobby sends the lobby key of this mission (the host draws it, the
+        members get it over the rule channel) on his own extension connection before the results."""
+        key = secrets.token_bytes(16)
+        payload = key
+        for p in pilots:
+            try:
+                ans = self.net.ext(p, [(0x04, payload)])
+            except (OSError, ProtoError) as e:
+                log("lobby key error %s: %s" % (p.name, e))
+                self.events["proto_errors"] += 1
+                continue
+            if ans[0] != (0x84, bytes([0])):
+                log("lobby key refused for %s: type 0x%02X %s" % (p.name, ans[0][0], ans[0][1].hex()))
+                self.events["lobby_key_refused"] += 1
+        k = (rnd, turn)
+        self.events["lobby_keys"][k] = self.events["lobby_keys"].get(k, 0) + 1
+
     def human_battle(self, rnd, turn, mp, side_a, side_b, team_a, team_b):
         """Both teams sortie, the winner by skill, everybody reports; losses, captures and returns."""
         sortie = {}
@@ -1109,6 +1128,7 @@ class Run:
             for p in team_a + team_b:
                 self.g(p, 0x3047, vt_entries([sortie[p.account]]), 0x4047)
             return None
+        self.lobby_key(team_a + team_b, rnd, turn, mp)
         sa = sum(p.skill for p in team_a) / len(team_a)
         sb = sum(p.skill for p in team_b) / len(team_b)
         a_wins = self.rng.random() < sa ** 3 / (sa ** 3 + sb ** 3)
@@ -1246,6 +1266,7 @@ class Run:
             winner_side = 0 if self.rng.random() < s0 ** 3 / (s0 ** 3 + s1 ** 3) else 1
         bots, hk = self.bot_lineup(b["plan"], winner_side, humans)
         rnd, turn, mp = b["round"], b["turn"], b["map"]
+        self.lobby_key(side0 + foes, rnd, turn, mp)
         for i, p in enumerate(humans[winner_side]):
             p.sp += 8000
             self.save(p)
@@ -1544,6 +1565,14 @@ class Run:
         self.check("battles r%dt%d settled at the change" % (rnd, turn), open_ == "0", "%s open" % open_)
         due = self.pg.one("SELECT count(*) FROM battle WHERE round = %s AND turn = %s AND elo = 'due'", rnd, turn)
         self.check("battles r%dt%d rated" % (rnd, turn), int(due or 0) == 0, "%s with Elo due" % due)
+        # W911: each lobby key of the turn is exactly one battle (claim -> report -> battle), none split or shared.
+        played = self.events["lobby_keys"].get((rnd, turn), 0)
+        row = self.pg.one("SELECT count(*) || ' ' || count(DISTINCT lobby_key) FROM battle"
+                          " WHERE round = %s AND turn = %s AND lobby_key IS NOT NULL", rnd, turn) or "0 0"
+        n, distinct = (int(x) for x in row.split())
+        self.check("lobby keys r%dt%d one battle per lobby" % (rnd, turn),
+                   n == distinct == played and self.events["lobby_key_refused"] == 0,
+                   "%d lobbies, %d keyed battles, %d keys, %d refused" % (played, n, distinct, self.events["lobby_key_refused"]))
 
     def check_maps(self, rnd, turn):
         """Results must name a map of the turn (1..3 with [public] map_base = 1)."""

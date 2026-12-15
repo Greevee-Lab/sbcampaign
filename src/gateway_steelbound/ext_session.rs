@@ -119,6 +119,7 @@ fn write_name(kind: FrameType) -> Option<&'static str> {
     match kind {
         FrameType::BotPlanReq => Some("ExtBotPlan"),
         FrameType::BotResult => Some("ExtBotResult"),
+        FrameType::LobbyKey => Some("ExtLobbyKey"),
         _ => None,
     }
 }
@@ -183,6 +184,23 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 Ok(None) => (Answer::Error(ErrorCode::Unavailable), "ok"),
                 Err(e) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: side counts: {}", sid, e);
+                    (Answer::Error(ErrorCode::Unavailable), "error")
+                }
+            }
+        }
+        FrameType::LobbyKey => {
+            let Some(claim) = ext::parse_lobby_key(&frame.payload) else {
+                return (Answer::Error(ErrorCode::Malformed), "implausible");
+            };
+            // W911: only a campaign pilot (a result report needs one, too).
+            if matches!(client.faction, Faction::None) {
+                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: lobby key refused (no pilot)", sid, ticket.account);
+                return (Answer::Error(ErrorCode::Refused), "implausible");
+            }
+            match core.lobby_key(identity, &claim).await {
+                Ok(outcome) => (Answer::Frame(FrameType::LobbyKeyAck, ext::encode_lobby_key_ack(outcome)), "ok"),
+                Err(e) => {
+                    let _ = systemd_log!(3, "gateway {:08x}: ext: lobby key: {}", sid, e);
                     (Answer::Error(ErrorCode::Unavailable), "error")
                 }
             }

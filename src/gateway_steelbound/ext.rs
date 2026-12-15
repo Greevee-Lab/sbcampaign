@@ -40,8 +40,9 @@
 //! frame on an extension connection fails the magic.
 
 use crate::core_api::ext::{
-    BotOutcome, BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, MAX_BOTS, MAX_POWER, PlanHuman, PlanSide,
-    PlanSideRequest, SIDE_CAP, SideActivity, SideCounts, SideFaction, Winner, vt_playable,
+    BotOutcome, BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, LOBBY_KEY_LEN, LobbyKeyClaim, LobbyKeyOutcome,
+    MAX_BOTS, MAX_POWER, PlanHuman, PlanSide, PlanSideRequest, SIDE_CAP, SideActivity, SideCounts, SideFaction, Winner,
+    vt_playable,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -72,12 +73,16 @@ pub enum FrameType {
     BotResult = 0x02,
     /// Client -> server: no payload.
     SideCountsReq = 0x03,
+    /// Client -> server (W911): [`LobbyKeyClaim`].
+    LobbyKey = 0x04,
     /// Server -> client: [`BotPlan`].
     BotPlanResp = 0x81,
     /// Server -> client: `u8` 0 recorded, 1 not counted.
     BotResultAck = 0x82,
     /// Server -> client: [`SideCounts`].
     SideCountsResp = 0x83,
+    /// Server -> client (W911): `u8` 0 recorded, 1 not used.
+    LobbyKeyAck = 0x84,
     /// Server -> client: `u8` [`ErrorCode`].
     Error = 0xFF,
 }
@@ -88,9 +93,11 @@ impl FrameType {
             0x01 => FrameType::BotPlanReq,
             0x02 => FrameType::BotResult,
             0x03 => FrameType::SideCountsReq,
+            0x04 => FrameType::LobbyKey,
             0x81 => FrameType::BotPlanResp,
             0x82 => FrameType::BotResultAck,
             0x83 => FrameType::SideCountsResp,
+            0x84 => FrameType::LobbyKeyAck,
             0xFF => FrameType::Error,
             _ => return None,
         })
@@ -98,7 +105,7 @@ impl FrameType {
 
     /// Types a client may send.
     pub fn is_request(self) -> bool {
-        matches!(self, FrameType::BotPlanReq | FrameType::BotResult | FrameType::SideCountsReq)
+        matches!(self, FrameType::BotPlanReq | FrameType::BotResult | FrameType::SideCountsReq | FrameType::LobbyKey)
     }
 }
 
@@ -482,3 +489,29 @@ pub fn parse_side_counts(p: &[u8]) -> Option<SideCounts> {
 #[cfg(test)]
 #[path = "ext_tests.rs"]
 mod tests;
+
+/// W911 `lobby_key` payload: the 16-byte key, nothing else. It must not be
+/// all zero (a client without a key sends no frame).
+pub fn parse_lobby_key(p: &[u8]) -> Option<LobbyKeyClaim> {
+    let mut c = Cursor { b: p };
+    let mut key = [0u8; LOBBY_KEY_LEN];
+    for b in key.iter_mut() {
+        *b = c.u8()?;
+    }
+    c.end()?;
+    if key.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(LobbyKeyClaim { key })
+}
+
+pub fn encode_lobby_key(k: &LobbyKeyClaim) -> Vec<u8> {
+    k.key.to_vec()
+}
+
+pub fn encode_lobby_key_ack(outcome: LobbyKeyOutcome) -> Vec<u8> {
+    vec![match outcome {
+        LobbyKeyOutcome::Recorded => 0,
+        LobbyKeyOutcome::NotUsed => 1,
+    }]
+}

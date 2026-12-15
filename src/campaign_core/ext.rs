@@ -31,8 +31,8 @@ use crate::{
     core_api::{
         ResolvedIdentity,
         ext::{
-            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, PlanSide, SideActivity, SideCounts,
-            SideFaction,
+            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, LobbyKeyClaim, LobbyKeyOutcome, PlanSide,
+            SideActivity, SideCounts, SideFaction,
         },
         profile::StoreError,
     },
@@ -209,6 +209,14 @@ impl ExtCore for SbCampaignCore {
         }
     }
 
+    async fn lobby_key(&self, pilot: &ResolvedIdentity, claim: &LobbyKeyClaim) -> Result<LobbyKeyOutcome, StoreError> {
+        if !self.checks().rules.enabled {
+            return Ok(LobbyKeyOutcome::NotUsed);
+        }
+        record_lobby_key(self.pool(), pilot.player_id, claim).await?;
+        Ok(LobbyKeyOutcome::Recorded)
+    }
+
     async fn side_counts(&self) -> Result<Option<SideCounts>, StoreError> {
         let mut cache = self.side_counts_cache().lock().await;
         if let Some((at, c)) = *cache
@@ -220,6 +228,24 @@ impl ExtCore for SbCampaignCore {
         *cache = Some((Instant::now(), c));
         Ok(c)
     }
+}
+
+/// W911: store a pilot's lobby key claim (`sql/fork/w911_lobby_key.sql`) and
+/// drop his claims that no result can use any more (older than the sortie
+/// window, [`super::battle::LOBBY_KEY_WINDOW_MINUTES`]).
+pub async fn record_lobby_key(pool: &sqlx::PgPool, player: Uuid, claim: &LobbyKeyClaim) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM lobby_key_claim WHERE player_id = $1 AND at < now() - make_interval(mins => $2)")
+        .bind(player)
+        .bind(super::battle::LOBBY_KEY_WINDOW_MINUTES)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)")
+        .bind(player)
+        .bind(&claim.key[..])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 impl SbCampaignCore {

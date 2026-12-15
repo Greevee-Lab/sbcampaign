@@ -15,10 +15,11 @@
 //!   conflict (both battles annulled or one decided against its own
 //!   pilots), equal winners share the war points cap of one battle.
 //!
-//! The tests marked `#[ignore]` state the wanted behaviour; they fail until
-//! the server can tell lobbies apart (proposal in the W910 report: a match
-//! key of the lobby, sent by each pilot's own client). The other tests pass
-//! and document today's behaviour. Synthetic data only.
+//! W911: the reports of these tests carry no lobby key (clients before W911,
+//! `[server_checks] lobby_key_required` off); for them the grouping stays as
+//! described. The wanted test at the end gives each lobby its key, as
+//! Steelbound clients from W911 do, and passes (more in `w911_tests`).
+//! Synthetic data only.
 
 use super::{
     battle,
@@ -31,7 +32,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// The battles of a sector: (battle id, outcome, winner, note, user reports).
-async fn battles(pool: &PgPool, round: i16, turn: i16, map: i16) -> Vec<(i64, Option<String>, Option<String>, Option<String>, i64)> {
+pub(super) async fn battles(pool: &PgPool, round: i16, turn: i16, map: i16) -> Vec<(i64, Option<String>, Option<String>, Option<String>, i64)> {
     sqlx::query_as(
         "SELECT b.battle_id, b.outcome, b.winner::text, b.note,
                 (SELECT count(*) FROM gateway_result g WHERE g.battle_id = b.battle_id AND g.kind = 'user_points')
@@ -45,7 +46,7 @@ async fn battles(pool: &PgPool, round: i16, turn: i16, map: i16) -> Vec<(i64, Op
     .unwrap()
 }
 
-async fn tide(pool: &PgPool, round: i16, turn: i16, map: i16) -> (i32, i32, i32) {
+pub(super) async fn tide(pool: &PgPool, round: i16, turn: i16, map: i16) -> (i32, i32, i32) {
     sqlx::query_as("SELECT hsd, prf, rb FROM wartide WHERE round = $1 AND \"map\" = $2")
         .bind(round)
         .bind(map + (turn - 1) * 3)
@@ -60,6 +61,72 @@ async fn tide(pool: &PgPool, round: i16, turn: i16, map: i16) -> (i32, i32, i32)
 async fn fight(pool: &PgPool, key: (i16, i16, i16), p: Uuid, side: &str, won: bool, at: DateTime<Utc>) {
     report(pool, key, p, side, "mission_points", vec![if won { 60 } else { 0 }], at, false).await;
     report(pool, key, p, side, "user_points", stats(won, i64::from(won), 0), at + Duration::seconds(1), true).await;
+}
+
+/// W911: a ledger row with the lobby key the gateway took from the pilot's
+/// claim (`record_result`), assigned like the gateway with the switch
+/// `lobby_key_required` = `require`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn report_keyed(
+    pool: &PgPool,
+    (round, turn, map): (i16, i16, i16),
+    player: Uuid,
+    faction: &str,
+    kind: &str,
+    points: Vec<i64>,
+    at: DateTime<Utc>,
+    applied: bool,
+    lobby: Option<[u8; 16]>,
+    require: bool,
+) -> i64 {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, applied_at, lobby_key)
+         VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8, CASE WHEN $9 THEN $8 END, $10) RETURNING result_id",
+    )
+    .bind(player)
+    .bind(kind)
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(faction)
+    .bind(points)
+    .bind(at)
+    .bind(applied)
+    .bind(lobby.as_ref().map(|k| &k[..]))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    battle::assign_with(&mut tx, id, require).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+/// [`fight`] with a lobby key (None: a client without key).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fight_keyed(
+    pool: &PgPool,
+    key: (i16, i16, i16),
+    p: Uuid,
+    side: &str,
+    won: bool,
+    at: DateTime<Utc>,
+    lobby: Option<[u8; 16]>,
+    require: bool,
+) {
+    report_keyed(pool, key, p, side, "mission_points", vec![if won { 60 } else { 0 }], at, false, lobby, require).await;
+    report_keyed(pool, key, p, side, "user_points", stats(won, i64::from(won), 0), at + Duration::seconds(1), true, lobby, require)
+        .await;
+}
+
+/// A lobby key for the tests: unique per call (the host draws it at random).
+pub(super) fn lobby_key() -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let h = Sha256::new().chain_update(n.to_le_bytes()).chain_update(t.to_le_bytes()).finalize();
+    h[..16].try_into().unwrap()
 }
 
 /// Two lobbies, both 1 against 1 HSD - PRF: lobby A won by HSD, lobby B won
@@ -236,14 +303,21 @@ async fn db_w910_same_map_same_winner_merge_today() {
 
 /// Wanted: two lobbies on the same map at the same time are two battles,
 /// each scored with its own winner; both sides get their war points.
+/// W911: switched on; each lobby reports with its own lobby key.
 #[tokio::test]
-#[ignore = "W910: needs a lobby (match) key per report, see the W910 report"]
 async fn db_w910_same_map_parallel_lobbies_wanted() {
     let Some(pool) = test_pool().await else { return };
     let c = checks_on(Mode::Off);
     let round = own_round();
     let t0 = future();
-    two_lobbies(&pool, (round, 1, 1), 300, [0, 2, 1, 3], 20, t0).await;
+    let key = (round, 1, 1);
+    let pilots = [pl(round, 300), pl(round, 301), pl(round, 302), pl(round, 303)];
+    let who = [("hsd", true), ("prf", false), ("hsd", false), ("prf", true)];
+    let lobbies = [lobby_key(), lobby_key()];
+    for (k, &i) in [0usize, 2, 1, 3].iter().enumerate() {
+        let at = t0 + Duration::seconds(20 * k as i64);
+        fight_keyed(&pool, key, pilots[i], who[i].0, who[i].1, at, Some(lobbies[i / 2]), false).await;
+    }
     battle::settle_due_in(&pool, &c, t0 + Duration::seconds(400), Some(round)).await.unwrap();
     let b = battles(&pool, round, 1, 1).await;
     assert_eq!(b.len(), 2, "two lobbies, two battles: {b:?}");
