@@ -358,24 +358,69 @@ static MAP_BASE: std::sync::OnceLock<i16> = std::sync::OnceLock::new();
 /// a report for T is still accepted ([`turn_grace`]).
 static TURN_GRACE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
-/// Read `[public] map_base` and the gateway's `limits.turn_grace` once at
-/// start (defaults: [`public::DEFAULT_MAP_BASE`], the gateway's default).
+/// The settings of the war step read at start ([`init`]): `[public]
+/// map_base` and the gateway's `[gateway_steelbound.limits] turn_grace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub map_base: i16,
+    pub turn_grace: u16,
+}
+
+impl Settings {
+    /// Parse both values (defaults: [`public::DEFAULT_MAP_BASE`], the
+    /// gateway's default; the same parser as the gateway).
+    pub fn from_toml(root: &toml::Table) -> Result<Self, String> {
+        let map_base = public::parse_map_base(root)?;
+        let limits = root.get("gateway_steelbound").and_then(|g| g.get("limits")).and_then(|l| l.as_table());
+        let turn_grace = crate::gateway_steelbound::limits::Limits::from_toml(limits)
+            .map_err(|e| format!("gateway_steelbound.{e}"))?
+            .plausibility
+            .turn_grace;
+        Ok(Settings { map_base, turn_grace })
+    }
+
+    /// W902: a turn grace longer than a round is valid, but reports are
+    /// only accepted within their round and every turn becomes final at
+    /// the first turn change of the next round; a warning at start.
+    pub fn grace_warning(&self) -> Option<String> {
+        (i32::from(self.turn_grace) > i32::from(TURNS_PER_ROUND)).then(|| {
+            format!(
+                "gateway_steelbound.limits.turn_grace = {} is longer than a round ({} turns): reports are accepted \
+                 within their round only, each turn becomes final at the first turn change of the next round",
+                self.turn_grace, TURNS_PER_ROUND
+            )
+        })
+    }
+}
+
+/// Read [`Settings`] once at start; warn about a turn grace longer than a
+/// round (W902). Returns the map base.
 pub fn init(root: &toml::Table) -> Result<i16, String> {
-    let base = public::parse_map_base(root)?;
-    let _ = MAP_BASE.set(base);
-    let limits = root.get("gateway_steelbound").and_then(|g| g.get("limits")).and_then(|l| l.as_table());
-    let grace = crate::gateway_steelbound::limits::Limits::from_toml(limits)
-        .map_err(|e| format!("gateway_steelbound.{e}"))?
-        .plausibility
-        .turn_grace;
-    let _ = TURN_GRACE.set(grace);
-    Ok(base)
+    let s = Settings::from_toml(root)?;
+    if let Some(w) = s.grace_warning() {
+        let _ = systemd_log!(4, "{}", w);
+    }
+    let _ = MAP_BASE.set(s.map_base);
+    let _ = TURN_GRACE.set(s.turn_grace);
+    Ok(s.map_base)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests only (W902): the settings of [`init`] for the turn changes of
+    /// one task (`TEST_SETTINGS.scope`); the process-wide ones are set once,
+    /// and other tests run in parallel with the default.
+    pub(crate) static TEST_SETTINGS: Settings;
 }
 
 /// The turn grace for the final computation of a turn
 /// ([`super::leaderboard::finalize`]; [`init`], otherwise the gateway's
 /// default).
 pub fn turn_grace() -> u16 {
+    #[cfg(test)]
+    if let Ok(g) = TEST_SETTINGS.try_with(|s| s.turn_grace) {
+        return g;
+    }
     TURN_GRACE
         .get()
         .copied()
@@ -767,10 +812,10 @@ async fn decide_turn(
     record_sectors(&mut *tx, season, map_base).await?;
     // W880 addendum 6: the pilots of the turn (turn, round and war
     // leaderboards); addendum 8: and their war sums (`meta.war_pilot`).
-    super::leaderboard::record(&mut *tx, season).await?;
+    super::leaderboard::record(&mut *tx, season, start).await?;
     // W880 addendum 9: the turns of the season whose turn grace is over are
     // computed once more, finally (late results in).
-    super::leaderboard::finalize(&mut *tx, season, round, turn, turn_grace()).await?;
+    super::leaderboard::finalize(&mut *tx, season, start, round, turn, turn_grace()).await?;
     if out.ends_war {
         let w = war.decided.map(|d| d.side).or(out.decided).expect("ends only when decided");
         end_war(&mut *tx, war.war, turn_end, w).await?;
