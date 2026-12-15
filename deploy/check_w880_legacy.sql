@@ -32,8 +32,11 @@
 -- Runs on the schema before the migration (only columns of
 -- w822_meta_map.sql and the ledger) and after it; changes nothing (a
 -- read-only transaction, rolled back). Run by the operator with the user
--- before the deploy (deploy/README.md "War on fields (W880)").
+-- before the deploy (deploy/README.md "War on fields (W880)"). W902 R1:
+-- statement_timeout 30 s for the transaction (a slow check stops
+-- instead of holding a snapshot open on the live database).
 BEGIN TRANSACTION READ ONLY;
+SET LOCAL statement_timeout = '30s';
 WITH rs AS (
     -- The running season as the migration sees it.
     SELECT t.turn_end, t.war, t.round, t.turn, t.decided_at

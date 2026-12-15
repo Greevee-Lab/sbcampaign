@@ -287,6 +287,30 @@ pub async fn record(c: &mut PgConnection, season: i16, start: Option<DateTime<Ut
     Ok(())
 }
 
+/// W902 R1: after [`record`] in the turn change, whether the turn ending at
+/// `end` got its pilots. A turn that ended at or before the start of the
+/// running campaign season (`start`, e.g. a season reset whose start lies
+/// after a turn decided late) is outside [`RUNNING_TURNS`]: [`record`] leaves
+/// it out and its pilots are never stored. Returns the warning for the
+/// server log then, `None` when the turn was stored.
+pub(crate) async fn unrecorded_turn(
+    c: &mut PgConnection,
+    end: DateTime<Utc>,
+    start: Option<DateTime<Utc>>,
+) -> Result<Option<String>, sqlx::Error> {
+    let stored: Option<bool> =
+        sqlx::query_scalar("SELECT pilots FROM meta.turn WHERE turn_end = $1").bind(end).fetch_optional(&mut *c).await?;
+    if stored == Some(true) {
+        return Ok(None);
+    }
+    let start = start.map_or_else(|| "none".to_owned(), |s| s.to_rfc3339());
+    Ok(Some(format!(
+        "war: pilots of the turn ending {} not stored (season start {}): it ended at or before the start, so the turn, round and war leaderboards leave it out",
+        end.to_rfc3339(),
+        start
+    )))
+}
+
 /// Insert the pilots `rows` of the turn ending at `end` (one statement per
 /// table; review N5/N6, W880 addendum 7).
 async fn insert(c: &mut PgConnection, end: DateTime<Utc>, rows: &[PilotTurn]) -> Result<(), sqlx::Error> {
@@ -473,7 +497,8 @@ pub async fn refresh_annulled(c: &mut PgConnection, round: i16, turn: i16) -> Re
     // Commit or roll back explicitly (W880 addendum 9, review W898): a
     // dropped transaction would keep the war lock until the connection is
     // used again (as `meta_store::turn_end`). W902: a failed rollback is
-    // logged; the caller gets the error that made the refresh fail.
+    // logged (W902 R1: on the log path of the caller, takt.rs); the caller
+    // gets the error that made the refresh fail.
     match refresh_locked(&mut tx, round, turn).await {
         Ok(revised) => {
             tx.commit().await?;
@@ -481,7 +506,7 @@ pub async fn refresh_annulled(c: &mut PgConnection, round: i16, turn: i16) -> Re
         }
         Err(e) => {
             if let Err(r) = tx.rollback().await {
-                let _ = systemd_log!(3, "war: rollback of the annulment refresh failed: {} (after: {})", r, e);
+                eprintln!("war: rollback of the annulment refresh failed: {r} (after: {e})");
             }
             Err(e)
         }

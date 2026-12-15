@@ -505,6 +505,9 @@ deploy, with the user, run the read-only check
 (wars reaching back over a reset, their pilots, and the running season's
 results annulled after or booked after their turn's decision in those
 wars); no names or ids. All zero: the legacy part has nothing to do.
+The check sets `statement_timeout` to 30 s for its own transaction only
+(`SET LOCAL`, W902 R1): a slow run stops with an error instead of holding a
+snapshot open on the live database; then run it again at a quieter time.
 W902 adds two counts that should be 0: `last_season_turns_before_start`
 (turns of the last season that ended at or before `public.season.started_at`;
 no turn change, final computation or turn job looks at them; not 0 only
@@ -565,7 +568,11 @@ run. Only turns of the running season (ended after `public.season.started_at`)
 are looked at, by the turn job as by the turn change and the final
 computation below (one filter, W902). A failed rollback of the turn job is
 logged (`war: rollback of the annulment refresh failed`); the job reports
-the error that made it fail.
+the error that made it fail. A turn decided in a turn change that ended at
+or before the season start (e.g. a reset whose start lies after a turn
+decided late) is therefore never stored; the turn change says so in the
+journal (`war: pilots of the turn ending ... not stored`, W902 R1). Both lines
+go to stderr like the job's other `war:` lines.
 
 Late results (W880 addendum 9): a report for turn T is accepted while the
 running turn is at most T + `[gateway_steelbound.limits] turn_grace`

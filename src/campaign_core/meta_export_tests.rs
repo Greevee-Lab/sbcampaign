@@ -2377,11 +2377,76 @@ async fn stored_pilots(c: &mut sqlx::PgConnection, end: DateTime<Utc>) -> bool {
     sqlx::query_scalar("SELECT pilots FROM meta.turn WHERE turn_end = $1").bind(end).fetch_one(c).await.unwrap()
 }
 
+const LEGACY_CHECK: &str = include_str!("../../deploy/check_w880_legacy.sql");
+
+/// The SQL of `check` without comments (`-- ...` to the end of the line and
+/// `/* ... */`).
+fn sql_without_comments(check: &str) -> String {
+    let mut out = String::new();
+    let mut rest = check;
+    while !rest.is_empty() {
+        let line = rest.find("--");
+        let block = rest.find("/*");
+        match (line, block) {
+            (Some(l), b) if b.is_none_or(|b| l < b) => {
+                out.push_str(&rest[..l]);
+                rest = rest[l..].find('\n').map_or("", |n| &rest[l + n..]);
+            }
+            (_, Some(b)) => {
+                out.push_str(&rest[..b]);
+                rest = rest[b..].find("*/").map_or("", |e| &rest[b + e + 2..]);
+            }
+            _ => {
+                out.push_str(rest);
+                rest = "";
+            }
+        }
+    }
+    out
+}
+
+/// W902 R1, 2: the pre-deploy check is a read-only transaction that is
+/// rolled back and writes nothing: it starts with `BEGIN TRANSACTION READ
+/// ONLY;`, ends with `ROLLBACK;`, and outside comments no word (any case)
+/// writes or moves a sequence.
+fn assert_read_only_check(check: &str) {
+    let sql = sql_without_comments(check);
+    let sql = sql.trim();
+    assert!(sql.starts_with("BEGIN TRANSACTION READ ONLY;"), "starts with the read-only transaction");
+    assert!(sql.ends_with("ROLLBACK;"), "ends with the rollback");
+    const WRITES: [&str; 11] =
+        ["insert", "update", "delete", "create", "drop", "alter", "truncate", "copy", "setval", "nextval", "merge"];
+    for word in sql.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        let w = word.to_ascii_lowercase();
+        assert!(!WRITES.contains(&w.as_str()), "writing word outside comments: {word}");
+    }
+}
+
+#[test]
+fn w902_r1_legacy_check_file_is_read_only() {
+    assert_read_only_check(LEGACY_CHECK);
+    // The check of the check: each rule catches what it is for.
+    let ok = "-- insert, DROP in a comment\nBEGIN TRANSACTION READ ONLY;\n/* update */ SELECT 1 AS created_at;\nROLLBACK;\n";
+    assert_read_only_check(ok);
+    for bad in [
+        "SELECT 1;\nBEGIN TRANSACTION READ ONLY;\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT 1;\nCOMMIT;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT 1;\nROLLBACK;\nSELECT 2;\n",
+        "BEGIN TRANSACTION READ ONLY;\nInsert INTO x VALUES (1);\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT setval('s', 1);\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\nSELECT 1; -- ok\nTRUNCATE x;\nROLLBACK;\n",
+        "BEGIN TRANSACTION READ ONLY;\n/* a */ COPY x TO STDOUT;\nROLLBACK;\n",
+    ] {
+        assert!(std::panic::catch_unwind(|| assert_read_only_check(bad)).is_err(), "not caught: {bad}");
+    }
+}
+
 /// The read-only check before the deploy (`deploy/check_w880_legacy.sql`):
 /// its one row of counts, read on `c` (inside the caller's transaction: the
 /// check's own BEGIN/ROLLBACK taken out).
 async fn legacy_check(c: &mut sqlx::PgConnection) -> std::collections::BTreeMap<String, i64> {
-    let check = include_str!("../../deploy/check_w880_legacy.sql")
+    assert_read_only_check(LEGACY_CHECK);
+    let check = LEGACY_CHECK
         .replace("BEGIN TRANSACTION READ ONLY;", "")
         .replace("ROLLBACK;", "");
     let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(check)).fetch_all(c).await.unwrap();
@@ -2442,6 +2507,53 @@ async fn db_w902_turn_before_season_start_not_computed() {
     record(c, 1, None).await.unwrap();
     assert!(stored_pilots(c, at(t, 1)).await);
     assert_eq!(finalize(c, 1, None, r, 8, 1).await.unwrap(), vec![at(t, 1)]);
+    tx.rollback().await.unwrap();
+}
+
+/// W902 R1, 1: a turn decided in the turn change that ended at or before the
+/// start of the running campaign season (a reset whose start lies after the
+/// turn) is left out by `record`; the turn change finds that
+/// (`leaderboard::unrecorded_turn`) and warns in the server log. A stored
+/// turn gives no warning.
+#[tokio::test]
+async fn db_w902_r1_turn_decided_before_season_start_warns() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
+    let c: &mut sqlx::PgConnection = &mut tx;
+    isolate_meta(c).await;
+    let r = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    meta_store::open_war(c, t).await.unwrap();
+    let a = player(&pool, "hsd", Some(&format!("W902 R {tag}")), false, false).await;
+    result(&pool, a, r, 1, 0, "hsd", won_kp(300), 50, false).await;
+    tides(&pool, r, 1, [1, 0, 0], [100, 0, 0]).await;
+    result(&pool, a, r, 2, 0, "hsd", won_kp(300), 50, false).await;
+    tides(&pool, r, 2, [1, 0, 0], [100, 0, 0]).await;
+    use super::leaderboard::unrecorded_turn;
+    // The normal case: stored, no warning.
+    meta_store::turn_end(c, r, 1, at(t, 1), 0).await.unwrap();
+    assert!(stored_pilots(c, at(t, 1)).await);
+    let start0: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT started_at FROM season WHERE status = 'running'").fetch_optional(&mut *c).await.unwrap();
+    assert_eq!(unrecorded_turn(c, at(t, 1), start0).await.unwrap(), None);
+    // A reset whose start lies after turn 2, decided afterwards.
+    let start = at(t, 2) + Duration::hours(1);
+    sqlx::query("UPDATE season SET status = 'done', ended_at = now() WHERE status = 'running'").execute(&mut *c).await.unwrap();
+    sqlx::query("INSERT INTO season (number, started_at) SELECT coalesce(max(number), 0) + 1, $1 FROM season")
+        .bind(start)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    meta_store::turn_end(c, r, 2, at(t, 2), 0).await.unwrap();
+    assert!(!stored_pilots(c, at(t, 2)).await, "ended before the start: not stored");
+    let w = unrecorded_turn(c, at(t, 2), Some(start)).await.unwrap().expect("a warning");
+    assert!(w.starts_with("war: pilots of the turn ending") && w.contains("not stored"), "{w}");
+    assert!(w.contains(&at(t, 2).to_rfc3339()) && w.contains(&start.to_rfc3339()), "{w}");
+    // The earlier turn stays stored, without a warning.
+    assert_eq!(unrecorded_turn(c, at(t, 1), Some(start)).await.unwrap(), None);
     tx.rollback().await.unwrap();
 }
 

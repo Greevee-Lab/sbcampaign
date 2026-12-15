@@ -813,6 +813,11 @@ async fn decide_turn(
     // W880 addendum 6: the pilots of the turn (turn, round and war
     // leaderboards); addendum 8: and their war sums (`meta.war_pilot`).
     super::leaderboard::record(&mut *tx, season, start).await?;
+    // W902 R1: a turn that ended at or before the season start is not
+    // stored by `record`; say so in the server log (as the turn job, takt.rs).
+    if let Some(w) = super::leaderboard::unrecorded_turn(&mut *tx, turn_end, start).await? {
+        eprintln!("{w}");
+    }
     // W880 addendum 9: the turns of the season whose turn grace is over are
     // computed once more, finally (late results in).
     super::leaderboard::finalize(&mut *tx, season, start, round, turn, turn_grace()).await?;
