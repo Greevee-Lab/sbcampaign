@@ -1565,14 +1565,22 @@ class Run:
         self.check("battles r%dt%d settled at the change" % (rnd, turn), open_ == "0", "%s open" % open_)
         due = self.pg.one("SELECT count(*) FROM battle WHERE round = %s AND turn = %s AND elo = 'due'", rnd, turn)
         self.check("battles r%dt%d rated" % (rnd, turn), int(due or 0) == 0, "%s with Elo due" % due)
-        # W911: each lobby key of the turn is exactly one battle (claim -> report -> battle), none split or shared.
+        # W911: each lobby key of the turn is exactly one lobby battle (claim -> report -> battle), none shared.
+        # A later report of a pilot (e.g. the cheater's extra reports) carries his newest key; it may not join the
+        # lobby battle again (once per kind) and stays alone: such a battle has one pilot and is never scored.
         played = self.events["lobby_keys"].get((rnd, turn), 0)
-        row = self.pg.one("SELECT count(*) || ' ' || count(DISTINCT lobby_key) FROM battle"
-                          " WHERE round = %s AND turn = %s AND lobby_key IS NOT NULL", rnd, turn) or "0 0"
-        n, distinct = (int(x) for x in row.split())
+        row = self.pg.one(
+            "WITH b AS (SELECT b.battle_id, b.lobby_key, b.outcome,"
+            "  row_number() OVER (PARTITION BY b.lobby_key ORDER BY b.opened_at, b.battle_id) AS nth,"
+            "  (SELECT count(DISTINCT g.player_id) FROM gateway_result g WHERE g.battle_id = b.battle_id) AS pilots"
+            "  FROM battle b WHERE b.round = %s AND b.turn = %s AND b.lobby_key IS NOT NULL)"
+            " SELECT count(*) FILTER (WHERE nth = 1) || ' ' || count(*) FILTER (WHERE nth > 1) || ' ' ||"
+            " count(*) FILTER (WHERE nth > 1 AND (pilots > 1 OR outcome = 'scored')) FROM b", rnd, turn) or "0 0 0"
+        lobbies, extra, bad = (int(x) for x in row.split())
         self.check("lobby keys r%dt%d one battle per lobby" % (rnd, turn),
-                   n == distinct == played and self.events["lobby_key_refused"] == 0,
-                   "%d lobbies, %d keyed battles, %d keys, %d refused" % (played, n, distinct, self.events["lobby_key_refused"]))
+                   lobbies == played and bad == 0 and self.events["lobby_key_refused"] == 0,
+                   "%d lobbies, %d keys, %d extra single-pilot battles, %d bad, %d refused"
+                   % (played, lobbies, extra, bad, self.events["lobby_key_refused"]))
 
     def check_maps(self, rnd, turn):
         """Results must name a map of the turn (1..3 with [public] map_base = 1)."""
