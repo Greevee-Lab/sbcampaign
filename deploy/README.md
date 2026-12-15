@@ -348,6 +348,22 @@ WHERE source = 'gateway-steelbound' ORDER BY at DESC LIMIT 20;
 Log lines of the gateway carry a session number and the account id, never
 addresses, tickets or game data.
 
+### Lobby keys (W911)
+
+Steelbound clients from 0.10.0 send the lobby key of every mission over the
+extension channel (`lobby_key`); the server then never puts reports of two
+lobbies into one battle (W910 limit). Order:
+
+1. Deploy the server (migration `w911_lobby_key.sql`). Reports without a key
+   (older clients) are grouped among themselves exactly as before.
+2. Release the client and raise the minimum client version (steelnet) so
+   that only clients that send keys can play.
+3. Then set `[server_checks] lobby_key_required = true` and restart: a report
+   without a key gets a battle of its own (unpaired) and an audit row
+   `result_without_lobby_key`. Check with
+   `SELECT count(*) FROM audit_log WHERE action = 'result_without_lobby_key' AND at > now() - interval '1 day';`
+   (should stay near 0: only clients whose key frame got lost).
+
 ## Season reset
 
 A new season empties the campaign of one instance and keeps the core:

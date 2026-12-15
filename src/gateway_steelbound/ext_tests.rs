@@ -68,7 +68,7 @@ fn header_checks() {
     let mut b = good.clone();
     b[4] = 2;
     assert!(decode(&b).unwrap().is_some(), "version 2 (W852) is read");
-    for t in [0u8, 0x04, 0x7F, 0x80, 0x84, 0xFE] {
+    for t in [0u8, 0x05, 0x7F, 0x80, 0x85, 0xFE] { // W911: 0x04/0x84 = lobby_key
         let mut b = good.clone();
         b[5] = t;
         assert_eq!(decode(&b), Err(FrameError::UnknownType), "type {t:#04x}");
