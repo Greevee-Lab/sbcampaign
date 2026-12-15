@@ -49,6 +49,10 @@ pub struct ResultRecord {
     /// W820: the result was applied to the campaign when it arrived. False
     /// for war points that wait for the pairing of their battle.
     pub applied: bool,
+    /// W911: the lobby key of the pilot's newest claim
+    /// ([`GatewayCore::lobby_key_of`]); a result without one is refused
+    /// before it is applied or recorded.
+    pub lobby_key: [u8; crate::core_api::ext::LOBBY_KEY_LEN],
 }
 
 /// One row of the write audit. Who (identity, player), which command, when
@@ -107,6 +111,16 @@ pub trait GatewayCore: Send + Sync + 'static {
     /// W820: every result is assigned to its battle; battles whose window is
     /// over are settled (war points of scored battles, pay checks).
     fn record_result(&self, record: ResultRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// W911: the lobby key of the player's newest claim inside the sortie
+    /// window (`lobby_key` over the extension channel), None without one.
+    /// The gateway refuses a result report without a key (audit outcome
+    /// `no_lobby_key`): it would not tell its lobby, and two lobbies on the
+    /// same map would become one battle (W910).
+    fn lobby_key_of(
+        &self,
+        player_id: Uuid,
+    ) -> impl Future<Output = Result<Option<[u8; crate::core_api::ext::LOBBY_KEY_LEN]>, StoreError>> + Send;
 
     /// W531: remember the VTs of an accepted sortie (statistics only).
     fn record_sortie(&self, record: SortieRecord) -> impl Future<Output = Result<(), StoreError>> + Send;

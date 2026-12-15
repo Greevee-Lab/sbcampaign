@@ -15,9 +15,11 @@
 //!   conflict (both battles annulled or one decided against its own
 //!   pilots), equal winners share the war points cap of one battle.
 //!
-//! W911: the reports of these tests carry no lobby key (clients before W911,
-//! `[server_checks] lobby_key_required` off); for them the grouping stays as
-//! described. The wanted test at the end gives each lobby its key, as
+//! W911: every report now carries the lobby key of its mission (a report
+//! without one is refused at the gateway). The reports of these tests share
+//! ONE key (`battle_tests::report`), so they show what happens to reports of
+//! the same key, e.g. a key a lobby member passed on: the battle rules apply
+//! unchanged. The wanted test at the end gives each lobby its own key, as
 //! Steelbound clients from W911 do, and passes (more in `w911_tests`).
 //! Synthetic data only.
 
@@ -64,8 +66,7 @@ async fn fight(pool: &PgPool, key: (i16, i16, i16), p: Uuid, side: &str, won: bo
 }
 
 /// W911: a ledger row with the lobby key the gateway took from the pilot's
-/// claim (`record_result`), assigned like the gateway with the switch
-/// `lobby_key_required` = `require`.
+/// claim (`record_result`), assigned like the gateway.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn report_keyed(
     pool: &PgPool,
@@ -76,8 +77,7 @@ pub(super) async fn report_keyed(
     points: Vec<i64>,
     at: DateTime<Utc>,
     applied: bool,
-    lobby: Option<[u8; 16]>,
-    require: bool,
+    lobby: [u8; 16],
 ) -> i64 {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, applied_at, lobby_key)
@@ -92,17 +92,17 @@ pub(super) async fn report_keyed(
     .bind(points)
     .bind(at)
     .bind(applied)
-    .bind(lobby.as_ref().map(|k| &k[..]))
+    .bind(&lobby[..])
     .fetch_one(pool)
     .await
     .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    battle::assign_with(&mut tx, id, require).await.unwrap();
+    battle::assign(&mut tx, id).await.unwrap();
     tx.commit().await.unwrap();
     id
 }
 
-/// [`fight`] with a lobby key (None: a client without key).
+/// [`fight`] with a lobby key of its own.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fight_keyed(
     pool: &PgPool,
@@ -111,12 +111,10 @@ pub(super) async fn fight_keyed(
     side: &str,
     won: bool,
     at: DateTime<Utc>,
-    lobby: Option<[u8; 16]>,
-    require: bool,
+    lobby: [u8; 16],
 ) {
-    report_keyed(pool, key, p, side, "mission_points", vec![if won { 60 } else { 0 }], at, false, lobby, require).await;
-    report_keyed(pool, key, p, side, "user_points", stats(won, i64::from(won), 0), at + Duration::seconds(1), true, lobby, require)
-        .await;
+    report_keyed(pool, key, p, side, "mission_points", vec![if won { 60 } else { 0 }], at, false, lobby).await;
+    report_keyed(pool, key, p, side, "user_points", stats(won, i64::from(won), 0), at + Duration::seconds(1), true, lobby).await;
 }
 
 /// A lobby key for the tests: unique per call (the host draws it at random).
@@ -316,7 +314,7 @@ async fn db_w910_same_map_parallel_lobbies_wanted() {
     let lobbies = [lobby_key(), lobby_key()];
     for (k, &i) in [0usize, 2, 1, 3].iter().enumerate() {
         let at = t0 + Duration::seconds(20 * k as i64);
-        fight_keyed(&pool, key, pilots[i], who[i].0, who[i].1, at, Some(lobbies[i / 2]), false).await;
+        fight_keyed(&pool, key, pilots[i], who[i].0, who[i].1, at, lobbies[i / 2]).await;
     }
     battle::settle_due_in(&pool, &c, t0 + Duration::seconds(400), Some(round)).await.unwrap();
     let b = battles(&pool, round, 1, 1).await;

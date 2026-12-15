@@ -248,8 +248,8 @@ pub(super) async fn own(c: &mut PgConnection, player: Uuid, faction: Faction, vt
 pub(super) async fn battles(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16, turn: i16, n: u32) {
     for _ in 0..n {
         let battle_id: i64 = sqlx::query_scalar(
-            "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, draw, note)
-             VALUES ($1, $2, 1, now(), now(), 'scored', true, 'draw') RETURNING battle_id",
+            "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, draw, note, lobby_key)
+             VALUES ($1, $2, 1, now(), now(), 'scored', true, 'draw', decode(repeat('5a', 16), 'hex')) RETURNING battle_id",
         )
         .bind(round)
         .bind(turn)
@@ -257,8 +257,8 @@ pub(super) async fn battles(c: &mut PgConnection, player: Uuid, faction: Faction
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side)
-             VALUES ($1, $2, 'user_points', $3, $4, 1, $5, '{0,0,0,0,0,0,0,0,0,0}', $6, now(), $5)",
+            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side, lobby_key)
+             VALUES ($1, $2, 'user_points', $3, $4, 1, $5, '{0,0,0,0,0,0,0,0,0,0}', $6, now(), $5, decode(repeat('5a', 16), 'hex'))",
         )
         .bind(uid())
         .bind(player)

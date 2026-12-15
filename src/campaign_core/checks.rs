@@ -79,11 +79,6 @@ pub struct ServerChecks {
     pub rules: SteelboundRules,
     /// W835 (K17): how bot results count (`[campaign] bot_*`).
     pub bots: super::bot_result::BotRules,
-    /// W911 `[server_checks] lobby_key_required`: a result report without a
-    /// lobby key gets a battle of its own (never paired, audit row) instead
-    /// of the pre-W911 grouping with other reports without a key. Switch it
-    /// on once every client in use sends the key (minimum client version).
-    pub lobby_key_required: bool,
 }
 
 impl ServerChecks {
@@ -111,7 +106,6 @@ impl ServerChecks {
             }
         };
         c.paired_results = flag("paired_results")?;
-        c.lobby_key_required = flag("lobby_key_required")?;
         c.jar_war_points = flag("jar_war_points")?;
         if c.jar_war_points && !c.paired_results {
             return Err("server_checks.jar_war_points needs paired_results (the side of a JAR pilot comes from the pairing)".into());

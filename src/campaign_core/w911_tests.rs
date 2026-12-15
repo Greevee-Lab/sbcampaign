@@ -12,8 +12,10 @@
 //!   only separates the cheater's own reports (unpaired, as if he had not
 //!   reported), a guessed key reaches nobody, a known foreign key still meets
 //!   the majority rule and the once-per-battle rule of its battle;
-//! - reports without a key: grouped only with each other (old clients), or
-//!   with `lobby_key_required` a battle of their own plus an audit row;
+//! - reports without a key never reach the ledger: the gateway refuses them
+//!   (`lobby_key_of` None, audit outcome `no_lobby_key`; protocol test in
+//!   `gateway_tests::db_gateway_results_plausibility_annul`), and the schema
+//!   has no battle or ledger row without a key;
 //! - a rematch of the same lobby (new key) and a server restart (claims and
 //!   open battles live in the database);
 //! - the claim -> report link: only the pilot's own newest claim inside the
@@ -65,7 +67,7 @@ async fn db_w911_parallel_lobbies_keyed_every_order() {
         let gap = if i == 4 { 39 } else { 20 };
         for (k, &p) in order.iter().enumerate() {
             let at = t0 + Duration::seconds(gap * k as i64);
-            fight_keyed(&pool, (round, turn, 1), pilots[p], who[p].0, who[p].1, at, Some(keys[p / 2]), false).await;
+            fight_keyed(&pool, (round, turn, 1), pilots[p], who[p].0, who[p].1, at, keys[p / 2]).await;
         }
     }
     battle::settle_due_in(&pool, &c, t0 + Duration::seconds(600), Some(round)).await.unwrap();
@@ -95,19 +97,19 @@ async fn db_w911_same_map_same_winner_keyed() {
     let s = |sec: i64| t0 + Duration::seconds(sec);
     let p = |n| pl(round, n);
     for (base, at) in [(200u128, 0i64), (202, 30)] {
-        let k = Some(lobby_key());
-        fight_keyed(&pool, (round, 1, 1), p(base), "hsd", true, s(at), k, false).await;
-        fight_keyed(&pool, (round, 1, 1), p(base + 1), "prf", false, s(at + 2), k, false).await;
+        let k = lobby_key();
+        fight_keyed(&pool, (round, 1, 1), p(base), "hsd", true, s(at), k).await;
+        fight_keyed(&pool, (round, 1, 1), p(base + 1), "prf", false, s(at + 2), k).await;
     }
     for (base, at, hsd_wins) in [(210u128, 0i64, true), (212, 20, true), (214, 40, false)] {
-        let k = Some(lobby_key());
-        fight_keyed(&pool, (round, 2, 1), p(base), "hsd", hsd_wins, s(at), k, false).await;
-        fight_keyed(&pool, (round, 2, 1), p(base + 1), "prf", !hsd_wins, s(at + 2), k, false).await;
+        let k = lobby_key();
+        fight_keyed(&pool, (round, 2, 1), p(base), "hsd", hsd_wins, s(at), k).await;
+        fight_keyed(&pool, (round, 2, 1), p(base + 1), "prf", !hsd_wins, s(at + 2), k).await;
     }
-    let ka = Some(lobby_key());
-    fight_keyed(&pool, (round, 3, 1), p(220), "hsd", true, s(0), ka, false).await;
-    fight_keyed(&pool, (round, 3, 1), p(221), "prf", false, s(2), ka, false).await;
-    fight_keyed(&pool, (round, 3, 1), p(222), "hsd", true, s(30), Some(lobby_key()), false).await;
+    let ka = lobby_key();
+    fight_keyed(&pool, (round, 3, 1), p(220), "hsd", true, s(0), ka).await;
+    fight_keyed(&pool, (round, 3, 1), p(221), "prf", false, s(2), ka).await;
+    fight_keyed(&pool, (round, 3, 1), p(222), "hsd", true, s(30), lobby_key()).await;
     battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
 
     let b = battles(&pool, round, 1, 1).await;
@@ -139,15 +141,15 @@ async fn db_w911_wrong_key_only_separates_the_cheater() {
     let s = |sec: i64| t0 + Duration::seconds(sec);
     let p = |n| pl(round, n);
     // 1 against 1: HSD won honestly, the PRF loser claims the win under his own key.
-    let k = Some(lobby_key());
-    fight_keyed(&pool, (round, 1, 1), p(300), "hsd", true, s(0), k, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(301), "prf", true, s(5), Some(lobby_key()), false).await;
+    let k = lobby_key();
+    fight_keyed(&pool, (round, 1, 1), p(300), "hsd", true, s(0), k).await;
+    fight_keyed(&pool, (round, 1, 1), p(301), "prf", true, s(5), lobby_key()).await;
     // 2 against 2: HSD (two pilots) won; one PRF pilot reports his loss, the other claims the win under his own key.
-    let k = Some(lobby_key());
-    fight_keyed(&pool, (round, 2, 1), p(310), "hsd", true, s(0), k, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(311), "hsd", true, s(2), k, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(312), "prf", false, s(4), k, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(313), "prf", true, s(6), Some(lobby_key()), false).await;
+    let k = lobby_key();
+    fight_keyed(&pool, (round, 2, 1), p(310), "hsd", true, s(0), k).await;
+    fight_keyed(&pool, (round, 2, 1), p(311), "hsd", true, s(2), k).await;
+    fight_keyed(&pool, (round, 2, 1), p(312), "prf", false, s(4), k).await;
+    fight_keyed(&pool, (round, 2, 1), p(313), "prf", true, s(6), lobby_key()).await;
     battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
 
     let b = battles(&pool, round, 1, 1).await;
@@ -178,18 +180,18 @@ async fn db_w911_foreign_key_meets_the_battle_rules() {
     let s = |sec: i64| t0 + Duration::seconds(sec);
     let p = |n| pl(round, n);
     // Turn 1: lobby A (HSD won), lobby B (PRF won); B's PRF winner uses a guessed key.
-    let (ka, kb) = (Some(lobby_key()), Some(lobby_key()));
-    fight_keyed(&pool, (round, 1, 1), p(400), "hsd", true, s(0), ka, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(401), "prf", false, s(2), ka, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(402), "hsd", false, s(4), kb, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(403), "prf", true, s(6), Some(lobby_key()), false).await;
+    let (ka, kb) = (lobby_key(), lobby_key());
+    fight_keyed(&pool, (round, 1, 1), p(400), "hsd", true, s(0), ka).await;
+    fight_keyed(&pool, (round, 1, 1), p(401), "prf", false, s(2), ka).await;
+    fight_keyed(&pool, (round, 1, 1), p(402), "hsd", false, s(4), kb).await;
+    fight_keyed(&pool, (round, 1, 1), p(403), "prf", true, s(6), lobby_key()).await;
     // Turn 2: the same, but B's PRF winner knows lobby A's key and sends it twice.
-    let (ka, kb) = (Some(lobby_key()), Some(lobby_key()));
-    fight_keyed(&pool, (round, 2, 1), p(410), "hsd", true, s(0), ka, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(411), "prf", false, s(2), ka, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(412), "hsd", false, s(4), kb, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(413), "prf", true, s(6), ka, false).await;
-    fight_keyed(&pool, (round, 2, 1), p(413), "prf", true, s(8), ka, false).await;
+    let (ka, kb) = (lobby_key(), lobby_key());
+    fight_keyed(&pool, (round, 2, 1), p(410), "hsd", true, s(0), ka).await;
+    fight_keyed(&pool, (round, 2, 1), p(411), "prf", false, s(2), ka).await;
+    fight_keyed(&pool, (round, 2, 1), p(412), "hsd", false, s(4), kb).await;
+    fight_keyed(&pool, (round, 2, 1), p(413), "prf", true, s(6), ka).await;
+    fight_keyed(&pool, (round, 2, 1), p(413), "prf", true, s(8), ka).await;
     battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
 
     let b = battles(&pool, round, 1, 1).await;
@@ -208,55 +210,32 @@ async fn db_w911_foreign_key_meets_the_battle_rules() {
     assert_eq!(tide(&pool, round, 2, 1).await, (60, 0, 0));
 }
 
-/// Reports without a key. Default (old clients): grouped only with other
-/// reports without a key, never with a keyed lobby on the same map. With
-/// `lobby_key_required`: each report gets a battle of its own (unpaired)
-/// and an audit row.
+/// Reports without a key: the schema holds no ledger row and no battle
+/// without one (the gateway refuses such a report before it is recorded,
+/// `gateway_tests`), and no all-zero or short claim is stored.
 #[tokio::test]
 async fn db_w911_missing_key() {
     let Some(pool) = test_pool().await else { return };
-    let c = checks_on(Mode::Off);
     let round = own_round();
-    let t0 = future();
-    let s = |sec: i64| t0 + Duration::seconds(sec);
-    let p = |n| pl(round, n);
-    // Turn 1: keyed lobby A (HSD won) and an old lobby without keys (PRF won) on the same map.
-    let ka = Some(lobby_key());
-    fight_keyed(&pool, (round, 1, 1), p(500), "hsd", true, s(0), ka, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(501), "hsd", false, s(2), None, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(502), "prf", false, s(4), ka, false).await;
-    fight_keyed(&pool, (round, 1, 1), p(503), "prf", true, s(6), None, false).await;
-    // Turn 2: the same lobby without keys while the server requires them.
-    fight_keyed(&pool, (round, 2, 1), p(510), "hsd", false, s(0), None, true).await;
-    fight_keyed(&pool, (round, 2, 1), p(511), "prf", true, s(2), None, true).await;
-    battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
-
-    let b = battles(&pool, round, 1, 1).await;
-    assert_eq!(b.len(), 2, "{b:?}");
-    let mut w: Vec<_> = b.iter().map(|x| (x.1.as_deref(), x.2.as_deref(), x.4)).collect();
-    w.sort();
-    assert_eq!(w, vec![(Some("scored"), Some("hsd"), 2), (Some("scored"), Some("prf"), 2)]);
-    let keyless: i64 = sqlx::query_scalar("SELECT count(*) FROM battle WHERE round = $1 AND turn = 1 AND lobby_key IS NULL")
-        .bind(round)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(keyless, 1, "the old lobby has a battle of its own, without key");
-    assert_eq!(tide(&pool, round, 1, 1).await, (60, 60, 0));
-
-    let b = battles(&pool, round, 2, 1).await;
-    assert_eq!(b.len(), 4, "each report a battle of its own: {b:?}");
-    assert!(b.iter().all(|x| x.1.as_deref() == Some("unpaired")), "{b:?}");
-    assert_eq!(tide(&pool, round, 2, 1).await, (0, 0, 0));
-    let audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'result_without_lobby_key' AND player_id IN ($1, $2)",
+    let p = pl(round, 500);
+    let no_key = sqlx::query(
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points)
+         VALUES ($1, $1, 'user_points', $2, 1, 1, 'hsd', '{0,0,0,0,0,0,0,0,0,0}')",
     )
-    .bind(p(510))
-    .bind(p(511))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(audits, 4);
+    .bind(p)
+    .bind(round)
+    .execute(&pool)
+    .await;
+    assert!(no_key.is_err(), "ledger row without a key");
+    let no_key = sqlx::query("INSERT INTO battle (round, turn, \"map\", opened_at) VALUES ($1, 1, 1, now())")
+        .bind(round)
+        .execute(&pool)
+        .await;
+    assert!(no_key.is_err(), "battle without a key");
+    for bad in [vec![0u8; 16], vec![7u8; 15], vec![7u8; 17]] {
+        let r = sqlx::query("INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)").bind(p).bind(&bad).execute(&pool).await;
+        assert!(r.is_err(), "claim {bad:?}");
+    }
 }
 
 /// The same lobby plays twice on the same map inside the window (quick
@@ -271,16 +250,16 @@ async fn db_w911_rematch_same_lobby() {
     let t0 = future();
     let s = |sec: i64| t0 + Duration::seconds(sec);
     let (h, r) = (pl(round, 600), pl(round, 601));
-    let (k1, k2) = (Some(lobby_key()), Some(lobby_key()));
-    fight_keyed(&pool, (round, 1, 2), h, "hsd", true, s(0), k1, false).await;
-    fight_keyed(&pool, (round, 1, 2), r, "prf", false, s(2), k1, false).await;
-    fight_keyed(&pool, (round, 1, 2), h, "hsd", false, s(60), k2, false).await;
-    fight_keyed(&pool, (round, 1, 2), r, "prf", true, s(62), k2, false).await;
+    let (k1, k2) = (lobby_key(), lobby_key());
+    fight_keyed(&pool, (round, 1, 2), h, "hsd", true, s(0), k1).await;
+    fight_keyed(&pool, (round, 1, 2), r, "prf", false, s(2), k1).await;
+    fight_keyed(&pool, (round, 1, 2), h, "hsd", false, s(60), k2).await;
+    fight_keyed(&pool, (round, 1, 2), r, "prf", true, s(62), k2).await;
     // Turn 2: rematch with the old key on both clients.
-    fight_keyed(&pool, (round, 2, 2), h, "hsd", true, s(0), k1, false).await;
-    fight_keyed(&pool, (round, 2, 2), r, "prf", false, s(2), k1, false).await;
-    fight_keyed(&pool, (round, 2, 2), h, "hsd", false, s(60), k1, false).await;
-    fight_keyed(&pool, (round, 2, 2), r, "prf", true, s(62), k1, false).await;
+    fight_keyed(&pool, (round, 2, 2), h, "hsd", true, s(0), k1).await;
+    fight_keyed(&pool, (round, 2, 2), r, "prf", false, s(2), k1).await;
+    fight_keyed(&pool, (round, 2, 2), h, "hsd", false, s(60), k1).await;
+    fight_keyed(&pool, (round, 2, 2), r, "prf", true, s(62), k1).await;
     battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
     for turn in [1, 2] {
         let b = battles(&pool, round, turn, 2).await;
@@ -332,8 +311,13 @@ async fn db_w911_claim_link_and_restart() {
     // "Restart": a fresh pool and core.
     let Some(pool) = test_pool().await else { return };
     let core = super::tests::test_core(&pool).await;
+    assert_eq!(core.lobby_key_of(h).await.unwrap(), Some(k), "h: newest claim inside the window");
+    assert_eq!(core.lobby_key_of(r).await.unwrap(), Some(k), "r: his claim");
+    assert_eq!(core.lobby_key_of(x).await.unwrap(), None, "x: no claim of his own, the gateway refuses his report");
+    assert_eq!(core.lobby_key_of(y).await.unwrap(), Some(newer), "y: the newest claim");
     use crate::client::Faction;
-    for (p, faction) in [(h, Faction::Hsd), (r, Faction::Prf), (x, Faction::Prf), (y, Faction::Hsd)] {
+    for (p, faction) in [(h, Faction::Hsd), (r, Faction::Prf), (y, Faction::Hsd)] {
+        let lobby_key = core.lobby_key_of(p).await.unwrap().unwrap();
         core.record_result(ResultRecord {
             identity_id: p,
             player_id: p,
@@ -344,11 +328,12 @@ async fn db_w911_claim_link_and_restart() {
             faction,
             points: vec![1; 10],
             applied: true,
+            lobby_key,
         })
         .await
         .unwrap();
     }
-    let rows: Vec<(Uuid, Option<Vec<u8>>, Option<i64>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Vec<u8>, Option<i64>)> = sqlx::query_as(
         "SELECT player_id, lobby_key, battle_id FROM gateway_result WHERE player_id IN ($1, $2, $3, $4) ORDER BY result_id",
     )
     .bind(h)
@@ -358,33 +343,33 @@ async fn db_w911_claim_link_and_restart() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0].1.as_deref(), Some(&k[..]), "h: newest claim inside the window");
-    assert_eq!(rows[1].1.as_deref(), Some(&k[..]), "r: his claim");
-    assert_eq!(rows[2].1, None, "x: no claim of his own");
-    assert_eq!(rows[3].1.as_deref(), Some(&newer[..]), "y: the newest claim");
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[0].0, &rows[0].1[..]), (h, &k[..]));
+    assert_eq!((rows[1].0, &rows[1].1[..]), (r, &k[..]));
+    assert_eq!((rows[2].0, &rows[2].1[..]), (y, &newer[..]));
     assert_eq!(rows[0].2, rows[1].2, "same key, same battle");
-    assert!(rows[2].2 != rows[0].2 && rows[3].2 != rows[0].2 && rows[2].2 != rows[3].2, "other keys, other battles");
-    let key: Option<Vec<u8>> = sqlx::query_scalar("SELECT lobby_key FROM battle WHERE battle_id = $1")
+    assert!(rows[2].2 != rows[0].2, "other key, other battle");
+    let key: Vec<u8> = sqlx::query_scalar("SELECT lobby_key FROM battle WHERE battle_id = $1")
         .bind(rows[0].2)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(key.as_deref(), Some(&k[..]));
+    assert_eq!(key, k.to_vec());
 }
 
-/// The extension core: without campaign rules a key is not stored.
+/// The extension core stores a claim also without campaign rules: the key
+/// is required for every result report.
 #[tokio::test]
-async fn db_w911_core_without_rules_stores_nothing() {
+async fn db_w911_core_stores_the_claim() {
     use crate::core_api::ext::ExtCore;
     let Some(pool) = test_pool().await else { return };
     let core = super::tests::test_core(&pool).await.with_checks(Box::leak(Box::new(checks_on(Mode::Off))));
     let p = pl(own_round(), 800);
     let ident = super::bot_result_tests::identity(p);
     let out = core.lobby_key(&ident, &LobbyKeyClaim { key: lobby_key() }).await.unwrap();
-    assert_eq!(out, LobbyKeyOutcome::NotUsed);
+    assert_eq!(out, LobbyKeyOutcome::Recorded);
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM lobby_key_claim WHERE player_id = $1").bind(p).fetch_one(&pool).await.unwrap();
-    assert_eq!(n, 0);
+    assert_eq!(n, 1);
 }
 
 /// Wire format of `lobby_key` (16 bytes) and its answer.
@@ -406,8 +391,43 @@ fn w911_lobby_key_frame() {
     assert_eq!(FrameType::from_u8(0x84), Some(FrameType::LobbyKeyAck));
     assert!(!FrameType::LobbyKeyAck.is_request(), "the answer is never a request");
     assert_eq!(ext::encode_lobby_key_ack(LobbyKeyOutcome::Recorded), vec![0]);
-    assert_eq!(ext::encode_lobby_key_ack(LobbyKeyOutcome::NotUsed), vec![1]);
     let f = ext::encode(FrameType::LobbyKey, 9, &p);
     let (frame, used) = ext::decode(&f).unwrap().unwrap();
     assert_eq!((frame.kind, frame.request_id, used), (FrameType::LobbyKey, 9, 12 + 16));
+}
+
+/// W911 (user decision on W910, "in this or the last turn"): the active
+/// pilots of turn 1 include the last turn of the round before; later turns
+/// count this and the previous turn of the round only. Rounds of their own
+/// (negative, never used by a campaign), rolled back.
+#[tokio::test]
+async fn db_w911_active_pilots_over_the_round_change() {
+    let Some(pool) = test_pool().await else { return };
+    let mut tx = pool.begin().await.unwrap();
+    let r: i16 = -9911;
+    sqlx::query("DELETE FROM leaderboard WHERE round IN ($1, $1 - 1)").bind(r).execute(&mut *tx).await.unwrap();
+    let last = super::public::TURNS_PER_ROUND;
+    let p = |n| pl(r, n);
+    for (who, side, round, turn) in [(p(1), "hsd", r - 1, last), (p(2), "prf", r - 1, last), (p(3), "rb", r - 1, last - 1), (p(4), "hsd", r, 1)] {
+        sqlx::query("INSERT INTO leaderboard (xuid, faction, round, turn, \"map\") VALUES ($1, $2::faction, $3, $4, 1)")
+            .bind(who)
+            .bind(side)
+            .bind(round)
+            .bind(turn)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let s = |v: &[(&str, i64)]| v.iter().map(|(f, n)| (f.to_string(), *n)).collect::<Vec<_>>();
+    for (round, turn, want, why) in [
+        (r, 1, s(&[("hsd", 2), ("prf", 1)]), "turn 1: also the last turn of the round before"),
+        (r, 2, s(&[("hsd", 1)]), "turn 2: this round only"),
+        (r, 3, s(&[]), "turn 3: nobody"),
+        (r - 1, last, s(&[("hsd", 1), ("prf", 1), ("rb", 1)]), "last turn: this and the turn before"),
+    ] {
+        let mut got = super::public::active_by_side(&mut tx, round, turn).await.unwrap();
+        got.sort();
+        assert_eq!(got, want, "{why}");
+    }
+    tx.rollback().await.unwrap();
 }

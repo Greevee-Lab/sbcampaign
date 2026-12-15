@@ -512,6 +512,5 @@ pub fn encode_lobby_key(k: &LobbyKeyClaim) -> Vec<u8> {
 pub fn encode_lobby_key_ack(outcome: LobbyKeyOutcome) -> Vec<u8> {
     vec![match outcome {
         LobbyKeyOutcome::Recorded => 0,
-        LobbyKeyOutcome::NotUsed => 1,
     }]
 }

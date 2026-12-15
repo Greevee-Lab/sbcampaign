@@ -484,6 +484,25 @@ pub(super) async fn meta_extras(
 pub(crate) const HIDDEN: &str = "(SELECT xuid FROM public.accounts WHERE banned \
      UNION SELECT player_id FROM core.identity WHERE suspended)";
 
+/// Active pilots per side: played for the side in this or the last turn.
+/// W911 (user decision on W910): in turn 1 of a round the last turn is the
+/// last turn of the round before, as the launcher and the website say ("in
+/// this or the last turn"); before, every round started with 0/0/0. Hidden
+/// pilots never count.
+pub(super) async fn active_by_side(c: &mut sqlx::PgConnection, round: i16, turn: i16) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT faction::text, count(DISTINCT xuid) FROM public.leaderboard
+         WHERE ((round = $1 AND turn >= $2 - 1) OR ($2 = 1 AND round = $1 - 1 AND turn = $3))
+           AND faction IN ('hsd', 'prf', 'rb') AND xuid NOT IN {HIDDEN}
+         GROUP BY faction"
+    )))
+    .bind(round)
+    .bind(turn)
+    .bind(TURNS_PER_ROUND)
+    .fetch_all(c)
+    .await
+}
+
 /// Read the snapshot in one read-only transaction.
 /// `round` overrides the current round (tests); the period still comes from `settings`.
 /// From `cfg`: `battles` (the recent battles) and `leaderboard_size` (the war
@@ -579,16 +598,7 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
     for (f, n) in enlisted {
         sides.entry(f).or_default().enlisted = n;
     }
-    // Active: played for the side in the current or the previous turn of this round.
-    let active: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT faction::text, count(DISTINCT xuid) FROM public.leaderboard
-         WHERE round = $1 AND turn >= $2 - 1 AND faction IN ('hsd', 'prf', 'rb') AND xuid NOT IN {HIDDEN}
-         GROUP BY faction"
-    )))
-    .bind(round)
-    .bind(turn)
-    .fetch_all(&mut *tx)
-    .await?;
+    let active = active_by_side(&mut tx, round, turn).await?;
     for (f, n) in active {
         sides.entry(f).or_default().active = n;
     }

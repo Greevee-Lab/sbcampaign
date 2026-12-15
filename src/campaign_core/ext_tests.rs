@@ -484,8 +484,8 @@ fn db_ext_k17_plan_result_battle_elo() {
             sqlx::query_as("SELECT round, turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(&mut *tx).await.unwrap();
         let now = chrono::Utc::now();
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at)
-             VALUES ($1, $2, 'user_points', $3, $4, 1, 'hsd', $5, $6) RETURNING result_id",
+            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, lobby_key)
+             VALUES ($1, $2, 'user_points', $3, $4, 1, 'hsd', $5, $6, decode(repeat('5a', 16), 'hex')) RETURNING result_id",
         )
         .bind(player)
         .bind(player)
@@ -499,8 +499,8 @@ fn db_ext_k17_plan_result_battle_elo() {
         // Its own battle (other tests report in the same global round, turn and map at the same time),
         // W862: the battle of the plan, as `battle::assign` makes it for the host's report.
         let battle_id: i64 = sqlx::query_scalar(
-            "INSERT INTO battle (round, turn, \"map\", opened_at, plan_id)
-             VALUES ($1, $2, 1, $3, (SELECT plan_id FROM battle_plan WHERE wire_id = $4)) RETURNING battle_id",
+            "INSERT INTO battle (round, turn, \"map\", opened_at, plan_id, lobby_key)
+             VALUES ($1, $2, 1, $3, (SELECT plan_id FROM battle_plan WHERE wire_id = $4), decode(repeat('5a', 16), 'hex')) RETURNING battle_id",
         )
             .bind(round)
             .bind(turn as i16)

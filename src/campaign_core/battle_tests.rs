@@ -140,8 +140,8 @@ pub(super) async fn report(
     applied: bool,
 ) -> i64 {
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, applied_at)
-         VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8, CASE WHEN $9 THEN $8 END) RETURNING result_id",
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, applied_at, lobby_key)
+         VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8, CASE WHEN $9 THEN $8 END, decode(repeat('5a', 16), 'hex')) RETURNING result_id",
     )
     .bind(player)
     .bind(kind)
@@ -430,6 +430,7 @@ async fn db_record_result_assigns_battle() {
             faction: crate::client::Faction::Hsd,
             points,
             applied,
+            lobby_key: [0x5A; 16],
         })
         .await
         .unwrap();

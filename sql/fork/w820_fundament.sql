@@ -38,6 +38,8 @@ CREATE TABLE battle (
     draw        boolean     NOT NULL DEFAULT false,
     -- Short reason code: consistent, majority, tie, one_side, no_result.
     note        text,
+    -- W911: the lobby key of every report in the battle (see lobby_key_claim).
+    lobby_key   bytea       NOT NULL CHECK (octet_length(lobby_key) = 16),
     CHECK ((settled_at IS NULL) = (outcome IS NULL))
 );
 
@@ -50,12 +52,38 @@ ALTER TABLE gateway_result
     ADD COLUMN applied_at timestamptz,
     -- The side a pilot fought for (user_points), set at settlement. Equal to
     -- faction except for JAR mercenaries, whose side comes from the pairing.
-    ADD COLUMN side       faction;
+    ADD COLUMN side       faction,
+    -- W911: the lobby key the pilot claimed for this mission (the result is
+    -- refused without one); a battle only takes reports of its own key.
+    ADD COLUMN lobby_key  bytea CHECK (octet_length(lobby_key) = 16);
 
 -- Every row before this migration was applied when it arrived.
 UPDATE gateway_result SET applied_at = at;
+-- W911: a row of an older release belongs to no known lobby: a key of its own.
+UPDATE gateway_result SET lobby_key = decode(md5('w911:' || result_id), 'hex');
+ALTER TABLE gateway_result ALTER COLUMN lobby_key SET NOT NULL;
 
 CREATE INDEX gateway_result_battle_idx ON gateway_result (battle_id);
+
+-- W911: lobby keys. The original result reports carry nothing that tells the
+-- lobby, so two lobbies on the same map inside the match window would become
+-- one battle (W910). A Steelbound host draws a random 16-byte key for every
+-- mission and hands it to its members over the lobby's encrypted rule
+-- channel; every pilot sends it over his own extension connection
+-- (`lobby_key`, bound to the ticket identity) and it lands here. The
+-- gateway refuses a result report of a pilot without a claim inside the
+-- sortie window (audit 'no_lobby_key'); the report carries the newest claim
+-- (gateway_result.lobby_key) and a battle only takes reports of its own key
+-- (battle.lobby_key, src/campaign_core/battle.rs). The key is random, not
+-- personal, never exported. Claims older than the sortie window are deleted
+-- when the pilot sends a new one; a season reset empties the table.
+CREATE TABLE lobby_key_claim (
+    claim_id   bigserial   PRIMARY KEY,
+    player_id  uuid        NOT NULL,
+    lobby_key  bytea       NOT NULL CHECK (octet_length(lobby_key) = 16 AND lobby_key <> '\x00000000000000000000000000000000'::bytea),
+    at         timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX lobby_key_claim_player_idx ON lobby_key_claim (player_id, at DESC);
 
 -- ---- K01: scored battles, the interface for W822 (map) and W823 (Elo) ----
 

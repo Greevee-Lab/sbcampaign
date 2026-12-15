@@ -178,8 +178,6 @@ pub struct LobbyKeyClaim {
 pub enum LobbyKeyOutcome {
     /// Stored; the pilot's next result reports carry it.
     Recorded,
-    /// Not used (no campaign rules on this server).
-    NotUsed,
 }
 
 /// Active pilots of one side (#209, K14).

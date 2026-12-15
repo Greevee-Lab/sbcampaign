@@ -395,8 +395,8 @@ pub(super) fn stats(won: bool, kills: i64) -> Vec<i64> {
 
 pub(super) async fn report(c: &mut PgConnection, key: (i16, i16, i16), player: Uuid, faction: &str, kind: &str, points: Vec<i64>, at: DateTime<Utc>) -> i64 {
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at)
-         VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8) RETURNING result_id",
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, lobby_key)
+         VALUES ($1, $1, $2, $3, $4, $5, $6::faction, $7, $8, decode(repeat('5a', 16), 'hex')) RETURNING result_id",
     )
     .bind(player)
     .bind(kind)

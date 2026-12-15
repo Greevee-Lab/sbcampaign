@@ -317,6 +317,16 @@ fn db_gateway_results_plausibility_annul() {
         let tide_before = wartide().await;
 
         let ok = |cmd: u16| (cmd + 0x1000, 0u8);
+        // W911: without a lobby key claim a result is refused: answered like a
+        // success, nothing applied or recorded, audit outcome no_lobby_key.
+        sqlx::query("DELETE FROM lobby_key_claim WHERE player_id = $1").bind(player).execute(&pool).await.unwrap();
+        let (cmd, p) = transact(&gw, &ticket, 0, 0x5026, &add_user_point(round, turn, map, [5; 10])).await;
+        assert_eq!((cmd, p[0]), ok(0x5026));
+        let (cmd, p) = transact(&gw, &ticket, 0, 0x5027, &add_mission_point(round, turn, map, 60, HSD)).await;
+        assert_eq!((cmd, p[0]), ok(0x5027));
+        assert_eq!(stat1().await, 0);
+        assert_eq!(wartide().await, tide_before);
+        super::ext::record_lobby_key(&pool, player, &crate::core_api::ext::LobbyKeyClaim { key: [0x5A; 16] }).await.unwrap();
         let (cmd, p) = transact(&gw, &ticket, 0, 0x5026, &add_user_point(round, turn, map, [5; 10])).await;
         assert_eq!((cmd, p[0]), ok(0x5026));
         let (cmd, p) = transact(&gw, &ticket, 0, 0x5027, &add_mission_point(round, turn, map, 60, HSD)).await;
@@ -339,6 +349,8 @@ fn db_gateway_results_plausibility_annul() {
             audit_outcomes(&pool, player).await,
             pairs(&[
                 ("NewUserInfo", "ok"),
+                ("AddUserPoint", "no_lobby_key"),
+                ("AddMissionPoint", "no_lobby_key"),
                 ("AddUserPoint", "ok"),
                 ("AddMissionPoint", "ok"),
                 ("AddUserPoint", "implausible"),
@@ -417,6 +429,7 @@ fn db_gateway_battle_vt() {
         let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("GwVt", "x", HSD)).await;
         assert_eq!(p[0], 0);
         let player = player_of(&pool, acc).await.unwrap();
+        super::ext::record_lobby_key(&pool, player, &crate::core_api::ext::LobbyKeyClaim { key: [0x5A; 16] }).await.unwrap();
         let other = Uuid::from_u128(0x5331_0000_0000_0000_0000_0000_0000_0013);
         // Garage: Vitzh (0) and Vortex (2) of the pilot, a Scare Face (8) of someone else.
         // Rerunnable on the same database: the serials are fixed.

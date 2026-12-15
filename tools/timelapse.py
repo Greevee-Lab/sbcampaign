@@ -1095,9 +1095,11 @@ class Run:
         self.g(p, 0x5027, payload, 0x6027)
         p.reports += 1
 
-    def lobby_key(self, pilots, rnd, turn, mp):
+    def lobby_key(self, pilots, rnd, turn, mp, counted=True):
         """W911: every pilot of a lobby sends the lobby key of this mission (the host draws it, the
-        members get it over the rule channel) on his own extension connection before the results."""
+        members get it over the rule channel) on his own extension connection before the results;
+        the gateway refuses a result without one. counted=False: a lobby whose results the server
+        refuses anyway (no battle expected)."""
         key = secrets.token_bytes(16)
         payload = key
         for p in pilots:
@@ -1110,8 +1112,9 @@ class Run:
             if ans[0] != (0x84, bytes([0])):
                 log("lobby key refused for %s: type 0x%02X %s" % (p.name, ans[0][0], ans[0][1].hex()))
                 self.events["lobby_key_refused"] += 1
-        k = (rnd, turn)
-        self.events["lobby_keys"][k] = self.events["lobby_keys"].get(k, 0) + 1
+        if counted:
+            k = (rnd, turn)
+            self.events["lobby_keys"][k] = self.events["lobby_keys"].get(k, 0) + 1
 
     def human_battle(self, rnd, turn, mp, side_a, side_b, team_a, team_b):
         """Both teams sortie, the winner by skill, everybody reports; losses, captures and returns."""
@@ -1316,6 +1319,8 @@ class Run:
         The war tide stores map + (turn - 1) x 3, so map 0 would land in the last sector of the previous turn."""
         win = self.stats(True, 1, 0)
         loss = self.stats(False, 0, 1)
+        # A current client with a key of its own: the map check (W862) must refuse, not the key check.
+        self.lobby_key([cheater, mate], rnd, turn, 0, counted=False)
         self.report(cheater, rnd, turn, 0, win, 400)
         self.report(mate, rnd, turn, 0, loss, 0)
         cheater.battles += 1
@@ -1573,7 +1578,7 @@ class Run:
             "WITH b AS (SELECT b.battle_id, b.lobby_key, b.outcome,"
             "  row_number() OVER (PARTITION BY b.lobby_key ORDER BY b.opened_at, b.battle_id) AS nth,"
             "  (SELECT count(DISTINCT g.player_id) FROM gateway_result g WHERE g.battle_id = b.battle_id) AS pilots"
-            "  FROM battle b WHERE b.round = %s AND b.turn = %s AND b.lobby_key IS NOT NULL)"
+            "  FROM battle b WHERE b.round = %s AND b.turn = %s)"
             " SELECT count(*) FILTER (WHERE nth = 1) || ' ' || count(*) FILTER (WHERE nth > 1) || ' ' ||"
             " count(*) FILTER (WHERE nth > 1 AND (pilots > 1 OR outcome = 'scored')) FROM b", rnd, turn) or "0 0 0"
         lobbies, extra, bad = (int(x) for x in row.split())
@@ -2077,6 +2082,9 @@ class Run:
         imp = int(self.pg.one("SELECT count(*) FROM audit_log WHERE player_id = %s AND outcome = 'implausible'", cid) or 0)
         want = sum(ev["cheat"].get(k, 0) for k in ("stat_too_high", "points_too_high", "wrong_period", "bad_map"))
         self.check("cheater: absurd results refused (implausible)", imp >= want, "%d implausible audits, %d sent" % (imp, want))
+        # W911: every pilot sends the key before his results, so no result may be refused for a missing key.
+        nokey = int(self.pg.one("SELECT count(*) FROM audit_log WHERE outcome = 'no_lobby_key'") or 0)
+        self.check("lobby keys: no result refused for a missing key", nokey == 0, "%d refused" % nokey)
         lb = self.pg.q("SELECT coalesce(max(stat3), 0), coalesce(sum(stat7), 0) FROM leaderboard WHERE xuid = %s", cid)
         max_kills, missions = int(lb[0][0]), int(lb[0][1])
         self.check("cheater: no absurd stats in the leaderboard", max_kills < 1000, "max kills per row %d" % max_kills)

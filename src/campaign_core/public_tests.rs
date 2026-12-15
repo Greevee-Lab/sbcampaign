@@ -1261,8 +1261,8 @@ pub(super) async fn result(
     for (kind, points) in [("user_points", stats.to_vec()), ("mission_points", vec![war])] {
         sqlx::query(
             // W835: booked like the gateway books a result without the pairing (applied_at).
-            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, annulled_at, applied_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::faction, $8, $9, now())",
+            "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, annulled_at, applied_at, lobby_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::faction, $8, $9, now(), decode(repeat('5a', 16), 'hex'))",
         )
         .bind(who.1)
         .bind(who.0)

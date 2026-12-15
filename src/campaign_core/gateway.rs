@@ -9,6 +9,7 @@
 use super::SbCampaignCore;
 use crate::core_api::{
     Provider,
+    ext::LOBBY_KEY_LEN,
     gateway::{AnnulReport, GameWrite, GatewayCore, ResultKind, ResultRecord, SORTIE_WINDOW_MINUTES, SortieRecord},
     profile::StoreError,
 };
@@ -51,16 +52,11 @@ impl GatewayCore for SbCampaignCore {
             tx.commit().await?;
             return Ok(());
         }
-        // W911: the report carries the lobby key of the pilot's newest claim
-        // inside the sortie window (NULL: none). A pilot fights one mission at
-        // a time; a stale key (claim of this mission lost) only takes his own
-        // report out of the lobby's battle, as if he had not reported.
+        // W911: the key the gateway checked for this report (the pilot's newest
+        // claim, `lobby_key_of`); a battle only takes reports of its own key.
         let result_id: i64 = sqlx::query_scalar(
             "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, applied_at, lobby_key)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END,
-                     (SELECT k.lobby_key FROM lobby_key_claim k
-                      WHERE k.player_id = $2 AND k.at > now() - make_interval(mins => $10)
-                      ORDER BY k.at DESC, k.claim_id DESC LIMIT 1))
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END, $10)
              RETURNING result_id",
         )
         .bind(r.identity_id)
@@ -72,7 +68,7 @@ impl GatewayCore for SbCampaignCore {
         .bind(r.faction)
         .bind(points)
         .bind(r.applied)
-        .bind(super::battle::LOBBY_KEY_WINDOW_MINUTES)
+        .bind(&r.lobby_key[..])
         .fetch_one(&mut *tx)
         .await?;
         if r.kind == ResultKind::UserPoints {
@@ -97,10 +93,26 @@ impl GatewayCore for SbCampaignCore {
             .await?;
         }
         // W820 K01: the battle of the result.
-        super::battle::assign_with(&mut tx, result_id, super::checks::config().lobby_key_required).await?;
+        super::battle::assign(&mut tx, result_id).await?;
         tx.commit().await?;
         super::battle::settle_due(self.pool(), super::checks::config(), chrono::Utc::now()).await?;
         Ok(())
+    }
+
+    async fn lobby_key_of(&self, player_id: Uuid) -> Result<Option<[u8; LOBBY_KEY_LEN]>, StoreError> {
+        // W911: the newest claim inside the sortie window. A pilot fights one
+        // mission at a time; a stale key (the claim of this mission lost)
+        // only takes his own report out of the lobby's battle.
+        let key: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT lobby_key FROM lobby_key_claim
+             WHERE player_id = $1 AND at > now() - make_interval(mins => $2)
+             ORDER BY at DESC, claim_id DESC LIMIT 1",
+        )
+        .bind(player_id)
+        .bind(super::battle::LOBBY_KEY_WINDOW_MINUTES)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(key.and_then(|k| <[u8; LOBBY_KEY_LEN]>::try_from(k.as_slice()).ok()))
     }
 
     async fn record_sortie(&self, r: SortieRecord) -> Result<(), StoreError> {

@@ -183,8 +183,8 @@ async fn begin_turn(c: &mut PgConnection, round: i16, turn: i16) {
 /// (W820, view `battle_scored_pilot`) with the pilot's user_points result.
 async fn battle(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16, turn: i16, map: i16) -> i64 {
     let battle_id: i64 = sqlx::query_scalar(
-        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, draw, note)
-         VALUES ($1, $2, $3, now(), now(), 'scored', true, 'draw') RETURNING battle_id",
+        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, draw, note, lobby_key)
+         VALUES ($1, $2, $3, now(), now(), 'scored', true, 'draw', decode(repeat('5a', 16), 'hex')) RETURNING battle_id",
     )
     .bind(round)
     .bind(turn)
@@ -193,8 +193,8 @@ async fn battle(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16
     .await
     .unwrap();
     sqlx::query_scalar(
-        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side)
-         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}', $7, now(), $6) RETURNING result_id",
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side, lobby_key)
+         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}', $7, now(), $6, decode(repeat('5a', 16), 'hex')) RETURNING result_id",
     )
     .bind(uid())
     .bind(player)
@@ -212,8 +212,8 @@ async fn battle(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16
 /// is not a rated battle.
 async fn unpaired(c: &mut PgConnection, player: Uuid, faction: Faction, round: i16, turn: i16, map: i16) -> i64 {
     let battle_id: i64 = sqlx::query_scalar(
-        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, note)
-         VALUES ($1, $2, $3, now(), now(), 'unpaired', 'one_side') RETURNING battle_id",
+        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, note, lobby_key)
+         VALUES ($1, $2, $3, now(), now(), 'unpaired', 'one_side', decode(repeat('5a', 16), 'hex')) RETURNING battle_id",
     )
     .bind(round)
     .bind(turn)
@@ -222,8 +222,8 @@ async fn unpaired(c: &mut PgConnection, player: Uuid, faction: Faction, round: i
     .await
     .unwrap();
     sqlx::query_scalar(
-        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side)
-         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}', $7, now(), $6) RETURNING result_id",
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, applied_at, side, lobby_key)
+         VALUES ($1, $2, 'user_points', $3, $4, $5, $6, '{0,0,0,0,0,0,0,0,0,0}', $7, now(), $6, decode(repeat('5a', 16), 'hex')) RETURNING result_id",
     )
     .bind(uid())
     .bind(player)

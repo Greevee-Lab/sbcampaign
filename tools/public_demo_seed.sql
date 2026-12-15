@@ -59,8 +59,8 @@ BEGIN
                 at := now() - (4 - t) * INTERVAL '7 days' - random() * INTERVAL '46 hours';
                 IF names[i] IS NOT DISTINCT FROM 'Annulled Demo' THEN
                     -- Annulled: the ledger keeps the rows (marked), the sums never had them.
-                    INSERT INTO gateway_result (at, identity_id, player_id, kind, round, turn, "map", faction, points, annulled_at)
-                    VALUES (at, iid, pid, 'user_points', 1, t, m, side::faction, st::bigint[], now());
+                    INSERT INTO gateway_result (at, identity_id, player_id, kind, round, turn, "map", faction, points, annulled_at, lobby_key)
+                    VALUES (at, iid, pid, 'user_points', 1, t, m, side::faction, st::bigint[], now(), decode(repeat('5a', 16), 'hex'));
                     CONTINUE;
                 END IF;
                 INSERT INTO leaderboard (xuid, faction, round, turn, "map",
@@ -75,9 +75,9 @@ BEGIN
                 EXECUTE format('INSERT INTO wartide (round, "map", %1$I) VALUES (1, $1, $2)
                                 ON CONFLICT (round, "map") DO UPDATE SET %1$I = wartide.%1$I + excluded.%1$I', side)
                     USING (m + (t - 1) * 3)::smallint, war;
-                INSERT INTO gateway_result (at, identity_id, player_id, kind, round, turn, "map", faction, points)
-                VALUES (at, iid, pid, 'user_points', 1, t, m, side::faction, st::bigint[]),
-                       (at, iid, pid, 'mission_points', 1, t, m, side::faction, ARRAY[war]::bigint[]);
+                INSERT INTO gateway_result (at, identity_id, player_id, kind, round, turn, "map", faction, points, lobby_key)
+                VALUES (at, iid, pid, 'user_points', 1, t, m, side::faction, st::bigint[], decode(repeat('5a', 16), 'hex')),
+                       (at, iid, pid, 'mission_points', 1, t, m, side::faction, ARRAY[war]::bigint[], decode(repeat('5a', 16), 'hex'));
             END LOOP;
         END LOOP;
     END LOOP;
@@ -104,10 +104,10 @@ DECLARE
     st bigint[] := ARRAY[kills * 9 + 4, kills * 20 + 30, kills, kp, (NOT win)::int, win::int, 1, 0, 0, 0];
 BEGIN
     SELECT identity_id INTO iid FROM core.identity WHERE player_id = pid;
-    INSERT INTO gateway_result (at, identity_id, player_id, kind, round, turn, "map", faction, points)
-    VALUES (now() - mins * INTERVAL '1 minute', iid, pid, 'user_points', 1, 4, m, side::faction, st),
+    INSERT INTO gateway_result (at, identity_id, player_id, kind, round, turn, "map", faction, points, lobby_key)
+    VALUES (now() - mins * INTERVAL '1 minute', iid, pid, 'user_points', 1, 4, m, side::faction, st, decode(repeat('5a', 16), 'hex')),
            (now() - mins * INTERVAL '1 minute', iid, pid, 'mission_points', 1, 4, m, side::faction,
-            ARRAY[CASE WHEN win THEN 60 ELSE 10 END]::bigint[]);
+            ARRAY[CASE WHEN win THEN 60 ELSE 10 END]::bigint[], decode(repeat('5a', 16), 'hex'));
 END $$;
 -- One match: winners and losers (pilot numbers), minutes ago, map; reports 4 s apart.
 CREATE FUNCTION pg_temp.demo_match(mins int, m int, winners int[], losers int[]) RETURNS void

@@ -166,6 +166,7 @@ async fn db_w862_record_result_only_the_maps_of_the_turn() {
         faction: crate::client::Faction::Hsd,
         points: vec![60],
         applied: false,
+        lobby_key: [0x5A; 16],
     };
     core.record_result(record(0)).await.unwrap();
     core.record_result(record(4)).await.unwrap();

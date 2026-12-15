@@ -160,13 +160,37 @@ async fn command<C: CampaignCore + GatewayCore>(
         return Ok(not_applied_answer(&rx).expect("results have an answer"));
     }
 
+    // W911: a result names its lobby by the key the pilot claimed over his
+    // own extension connection (`lobby_key`). Without one the report is
+    // refused before anything is applied: it cannot tell its lobby, and two
+    // lobbies on the same map would become one battle (W910). Clients
+    // before 0.10.0 send no key (the minimum version keeps them out anyway).
+    let lobby_key = if is_result {
+        match core.lobby_key_of(identity.player_id).await {
+            Ok(Some(key)) => Some(key),
+            Ok(None) => {
+                let _ = systemd_log!(5, "gateway {:08x} account {}: {} without lobby key refused",
+                    client.session_id, ticket.account, write.unwrap_or("result"));
+                audit(gw, identity, write, "no_lobby_key").await;
+                return Ok(not_applied_answer(&rx).expect("results have an answer"));
+            }
+            Err(e) => {
+                let _ = systemd_log!(3, "gateway {:08x}: lobby key lookup: {}", client.session_id, e);
+                audit(gw, identity, write, "error").await;
+                return Ok(not_applied_answer(&rx).expect("results have an answer"));
+            }
+        }
+    } else {
+        None
+    };
+
     let paired = crate::campaign_core::checks::config().paired_results;
     // W832 K13: under the campaign rules the ranking points wait for the
     // settlement of their battle too (farm brake, campaign_core::scoring).
     let ranked_later = crate::campaign_core::scoring::deferred(crate::campaign_core::checks::config());
     // What the ledger needs, taken before the command is moved.
-    let record = match &rx {
-        RxCommand::AddUserPoint { round, turn, map, points } => Some(ResultRecord {
+    let record = match (&rx, lobby_key) {
+        (RxCommand::AddUserPoint { round, turn, map, points }, Some(lobby_key)) => Some(ResultRecord {
             identity_id: identity.identity_id,
             player_id: identity.player_id,
             kind: ResultKind::UserPoints,
@@ -176,8 +200,9 @@ async fn command<C: CampaignCore + GatewayCore>(
             faction: client.faction,
             points: points.to_vec(),
             applied: !ranked_later,
+            lobby_key,
         }),
-        RxCommand::AddMissionPoint { round, turn, map, points, faction } => Some(ResultRecord {
+        (RxCommand::AddMissionPoint { round, turn, map, points, faction }, Some(lobby_key)) => Some(ResultRecord {
             identity_id: identity.identity_id,
             player_id: identity.player_id,
             kind: ResultKind::MissionPoints,
@@ -188,6 +213,7 @@ async fn command<C: CampaignCore + GatewayCore>(
             points: vec![*points],
             // W820 K01: war points wait for the pairing of their battle.
             applied: !paired,
+            lobby_key,
         }),
         _ => None,
     };
