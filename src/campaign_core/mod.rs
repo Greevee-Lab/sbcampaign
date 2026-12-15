@@ -20,9 +20,11 @@ pub mod faction_swap;
 pub mod gateway;
 pub mod hangar;
 pub mod identity;
+pub mod leaderboard;
 pub mod meta_export;
 pub mod meta_map;
 pub mod meta_store;
+pub mod operation;
 pub mod profile;
 pub mod public;
 pub mod rating;
@@ -34,11 +36,16 @@ pub mod trade_market;
 mod trade_view;
 pub mod supply;
 pub mod takt;
+pub mod theatre;
 pub mod turn;
 pub mod vt_combat;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod theatre_tests;
+#[cfg(test)]
+mod leaderboard_tests;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -89,6 +96,7 @@ mod w862_fix_tests;
 mod w852_tests;
 #[cfg(test)]
 mod w865_tests;
+#[cfg(test)]
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;

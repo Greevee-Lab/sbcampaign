@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Meta campaign in the database (W822, K20): wars, ownership, decided turns.
+//! Meta campaign in the database (W822, K20; fields and rule b W880): wars,
+//! the board, decided turns.
 //!
-//! Tables: `sql/fork/w822_meta_map.sql` (schema `meta`, untouched by the
-//! season reset). Rules: `meta_map.rs` (KONZEPT_KAMPAGNE.md 11.5, open war).
+//! Tables: `sql/fork/w822_meta_map.sql` and `sql/fork/w880_war_fields.sql`
+//! (schema `meta`, untouched by the season reset). Rules: `meta_map.rs`
+//! (open war on a board of fields, rule b).
 //!
 //! **Hooks for the turn-change job (W821, `takt.rs`):**
 //! - [`turn_hook`] is the body of a turn-end hook `(c, round, turn, turn_end)`:
@@ -25,10 +27,30 @@
 //!
 //! The live state (the running turn as it stands) is not stored; the export
 //! computes it from `wartide` ([`live_turn`]).
+//!
+//! **Orders** (KRIEG_UND_KAMPAGNE.md 8.2): the orders of a round follow from
+//! the board before its first turn ([`round_orders`]); they are not stored,
+//! every reader derives them the same way.
+//!
+//! **Island memory** (8.5): the winner of every played sector of a decided
+//! turn (`meta.turn_sector`, from `wartide` like the score), over all wars
+//! and seasons; [`island`]. Turns of the running season decided before W880
+//! are filled in from `wartide` by the next turn change (earlier seasons'
+//! sectors are gone with the season reset).
+//!
+//! **Rule b** ([`decide_turn`]): the turn that gives one side every field
+//! decides the war (`meta.war.decided_*`); later turns are stored as frozen
+//! and move nothing. The decided war ends with the last turn of its round
+//! (`war_ended`), and the next war starts on the start board with the next
+//! round. Should a round end without its last turn being decided here (the
+//! round counter started over), the decided war ends before the first turn
+//! of the new round instead.
 
 use super::meta_map::{
-    Change, MetaMap, Owner, Quota, SIDES, TurnScore, alive_after, play_turn, possible_in_turn, rank_turn,
+    Board, Change, FIELDS_PER_REGION, Fields, MetaMap, Order, Owner, Quota, SIDES, Take, TurnScore, orders,
+    play_turn, possible_in_turn, rank_turn,
 };
+use super::operation::{Operations, running_season_at};
 use super::public::{self, SECTORS_PER_TURN, TURNS_PER_ROUND};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -47,6 +69,34 @@ fn rule<T>(msg: impl Into<String>) -> Result<T, MetaError> {
     Err(MetaError::Rule(msg.into()))
 }
 
+/// How a war is fought: whole regions (before W880) or fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WarModel {
+    Regions,
+    #[default]
+    Fields,
+}
+
+impl WarModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regions => "regions",
+            Self::Fields => "fields",
+        }
+    }
+}
+
+/// Rule b: the turn after which one side held every field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub side: usize,
+    pub turn_end: DateTime<Utc>,
+    pub week: i32,
+    pub season: i16,
+    pub round: i16,
+    pub turn: i16,
+}
+
 /// A war.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarRow {
@@ -54,6 +104,16 @@ pub struct WarRow {
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub winner: Option<usize>,
+    pub model: WarModel,
+    /// Decided (rule b); ends with the round of the decision.
+    pub decided: Option<Decision>,
+}
+
+impl WarRow {
+    /// A new war of the field model.
+    pub fn new(war: i32, started_at: DateTime<Utc>) -> Self {
+        Self { war, started_at, ended_at: None, winner: None, model: WarModel::Fields, decided: None }
+    }
 }
 
 /// A decided turn.
@@ -70,8 +130,18 @@ pub struct DecidedTurn {
     pub score: TurnScore,
     /// Compared sides, first to last.
     pub rank: Vec<usize>,
+    /// Region model (turns before W880): the region that changed owner.
     pub change: Option<Change>,
+    /// Field model: fields due to place 1 (0: none) and the fields taken.
+    pub k: i16,
+    pub takes: Vec<Take>,
+    /// A side holds every field (region) after this turn: field model, the
+    /// war was decided by it; region model, the war ended with it.
     pub war_won: bool,
+    /// The war was decided before this turn: nothing moved (rule b).
+    pub frozen: bool,
+    /// The war ended with this turn.
+    pub war_ended: bool,
     pub battles: i32,
     pub decided_at: DateTime<Utc>,
 }
@@ -81,6 +151,8 @@ pub struct DecidedTurn {
 pub struct LiveTurn {
     pub war: i32,
     pub week: i32,
+    /// Season of the running round (as `meta.turn` counts it).
+    pub season: i16,
     pub round: i16,
     pub turn: i16,
     pub ends_at: DateTime<Utc>,
@@ -101,25 +173,56 @@ fn opt_side(s: Option<String>) -> Result<Owner, MetaError> {
 pub fn score_from_tides(tides: &[(i16, [i64; 3])], map_base: i16, turn: i16) -> TurnScore {
     let mut won = [0i16; 3];
     let mut points = [0i64; 3];
-    let first = (turn - 1) * SECTORS_PER_TURN;
-    for (m, p) in tides {
-        let idx = m - map_base;
-        if !(first..first + SECTORS_PER_TURN).contains(&idx) {
-            continue;
-        }
-        let mut p = *p;
+    for (_, leader, p) in turn_sectors(tides, map_base, turn) {
         for s in 0..3 {
-            if possible_in_turn(s, turn) == 0 {
-                p[s] = i64::MIN;
-            } else {
+            if possible_in_turn(s, turn) > 0 {
                 points[s] += p[s];
             }
         }
-        if let Some(l) = public::leader(&p) {
+        if let Some(l) = leader {
             won[l] += 1;
         }
     }
     TurnScore::new(turn, won, points).expect("won <= possible by construction")
+}
+
+/// The played sectors of turn `turn` in the war tide rows of its round:
+/// (sector index of the round 0..24, strict leader, points). A side that is
+/// not in the war in this turn (RB before turn 3) cannot lead.
+pub fn turn_sectors(tides: &[(i16, [i64; 3])], map_base: i16, turn: i16) -> Vec<(i16, Option<usize>, [i64; 3])> {
+    let first = (turn - 1) * SECTORS_PER_TURN;
+    let mut out: Vec<(i16, Option<usize>, [i64; 3])> = tides
+        .iter()
+        .filter(|(m, _)| (first..first + SECTORS_PER_TURN).contains(&(m - map_base)))
+        .map(|(m, p)| {
+            let mut q = *p;
+            for s in 0..3 {
+                if possible_in_turn(s, turn) == 0 {
+                    q[s] = i64::MIN;
+                }
+            }
+            (m - map_base, public::leader(&q), *p)
+        })
+        .collect();
+    out.sort_by_key(|x| x.0);
+    out
+}
+
+/// The orders of round (season, round) of a war from its decided turns: from
+/// the board before the war's first turn of that round, or from `now` (the
+/// board as it stands) when the round has no decided turn of this war yet.
+pub fn round_orders(map: &MetaMap, turns: &[DecidedTurn], now: &Board, season: i16, round: i16) -> Vec<Order> {
+    orders(map, &round_start_board(map, turns, now, season, round))
+}
+
+/// The board before the war's first turn of round (season, round) (`now`
+/// when the round has no decided turn of this war yet).
+pub fn round_start_board(map: &MetaMap, turns: &[DecidedTurn], now: &Board, season: i16, round: i16) -> Board {
+    match turns.iter().position(|t| (t.season, t.round) == (season, round)) {
+        None => now.clone(),
+        Some(0) => Board::start(map),
+        Some(i) => boards_after(map, &turns[..i]).pop().expect("i > 0"),
+    }
 }
 
 /// Input of the meta map: the score of (round, turn) as `wartide` stands now.
@@ -136,37 +239,79 @@ pub async fn turn_score(c: &mut PgConnection, round: i16, turn: i16, map_base: i
     Ok(score_from_tides(&tides, map_base, turn))
 }
 
-const WAR_COLS: &str = "war, started_at, ended_at, winner";
+const WAR_COLS: &str = "war, started_at, ended_at, winner, model, decided_side, decided_turn_end, decided_week, \
+     decided_season, decided_round, decided_turn";
 
-type WarTuple = (i32, DateTime<Utc>, Option<DateTime<Utc>>, Option<String>);
+#[derive(sqlx::FromRow)]
+struct WarDbRow {
+    war: i32,
+    started_at: DateTime<Utc>,
+    ended_at: Option<DateTime<Utc>>,
+    winner: Option<String>,
+    model: String,
+    decided_side: Option<String>,
+    decided_turn_end: Option<DateTime<Utc>>,
+    decided_week: Option<i32>,
+    decided_season: Option<i16>,
+    decided_round: Option<i16>,
+    decided_turn: Option<i16>,
+}
 
-fn decode_war((war, started_at, ended_at, winner): WarTuple) -> Result<WarRow, MetaError> {
-    Ok(WarRow { war, started_at, ended_at, winner: opt_side(winner)? })
+fn decode_war(r: WarDbRow) -> Result<WarRow, MetaError> {
+    let model = match r.model.as_str() {
+        "regions" => WarModel::Regions,
+        "fields" => WarModel::Fields,
+        m => return rule(format!("war {}: unknown model {m:?}", r.war)),
+    };
+    let decided = match (r.decided_side, r.decided_turn_end, r.decided_week, r.decided_season, r.decided_round, r.decided_turn)
+    {
+        (Some(s), Some(turn_end), Some(week), Some(season), Some(round), Some(turn)) => {
+            Some(Decision { side: side_index(&s)?, turn_end, week, season, round, turn })
+        }
+        _ => None,
+    };
+    Ok(WarRow { war: r.war, started_at: r.started_at, ended_at: r.ended_at, winner: opt_side(r.winner)?, model, decided })
 }
 
 /// The newest war (locked when `lock`).
 async fn latest_war(c: &mut PgConnection, lock: bool) -> Result<Option<WarRow>, MetaError> {
     let sql = format!("SELECT {WAR_COLS} FROM meta.war ORDER BY war DESC LIMIT 1{}", if lock { " FOR UPDATE" } else { "" });
-    let r: Option<WarTuple> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_optional(&mut *c).await?;
+    let r: Option<WarDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_optional(&mut *c).await?;
     r.map(decode_war).transpose()
 }
 
-/// Create war `war` with the start ownership.
+/// War `war`.
+pub async fn war_row(c: &mut PgConnection, war: i32) -> Result<Option<WarRow>, MetaError> {
+    let r: Option<WarDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {WAR_COLS} FROM meta.war WHERE war = $1")))
+        .bind(war)
+        .fetch_optional(&mut *c)
+        .await?;
+    r.map(decode_war).transpose()
+}
+
+/// Create war `war` (field model) on the start board.
 async fn create_war(c: &mut PgConnection, war: i32, started_at: DateTime<Utc>) -> Result<(), MetaError> {
     let map = MetaMap::hai_shi_dao();
-    sqlx::query("INSERT INTO meta.war (war, map, started_at) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO meta.war (war, map, started_at, model) VALUES ($1, $2, $3, 'fields')")
         .bind(war)
         .bind(&map.id)
         .bind(started_at)
         .execute(&mut *c)
         .await?;
-    for r in &map.regions {
-        sqlx::query("INSERT INTO meta.region (war, region, owner) VALUES ($1, $2, $3)")
-            .bind(war)
-            .bind(&r.id)
-            .bind(r.start.map(|s| SIDES[s]))
-            .execute(&mut *c)
-            .await?;
+    let board = Board::start(map);
+    for (r, f) in map.regions.iter().zip(&board.fields) {
+        sqlx::query(
+            "INSERT INTO meta.region (war, region, owner, hsd, prf, rb, neutral) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(war)
+        .bind(&r.id)
+        .bind(r.start.map(|s| SIDES[s]))
+        .bind(f.sides[0])
+        .bind(f.sides[1])
+        .bind(f.sides[2])
+        .bind(f.neutral)
+        .execute(&mut *c)
+        .await?;
     }
     Ok(())
 }
@@ -208,12 +353,33 @@ pub async fn ensure_war(c: &mut PgConnection, at: DateTime<Utc>) -> Result<(), s
 /// (`[public] map_base`, the same value the export uses).
 static MAP_BASE: std::sync::OnceLock<i16> = std::sync::OnceLock::new();
 
-/// Read `[public] map_base` once at start (default
-/// [`public::DEFAULT_MAP_BASE`]).
+/// W880 addendum 9: the turn grace of the gateway
+/// (`[gateway_steelbound.limits] turn_grace`): how many turns after turn T
+/// a report for T is still accepted ([`turn_grace`]).
+static TURN_GRACE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// Read `[public] map_base` and the gateway's `limits.turn_grace` once at
+/// start (defaults: [`public::DEFAULT_MAP_BASE`], the gateway's default).
 pub fn init(root: &toml::Table) -> Result<i16, String> {
     let base = public::parse_map_base(root)?;
     let _ = MAP_BASE.set(base);
+    let limits = root.get("gateway_steelbound").and_then(|g| g.get("limits")).and_then(|l| l.as_table());
+    let grace = crate::gateway_steelbound::limits::Limits::from_toml(limits)
+        .map_err(|e| format!("gateway_steelbound.{e}"))?
+        .plausibility
+        .turn_grace;
+    let _ = TURN_GRACE.set(grace);
     Ok(base)
+}
+
+/// The turn grace for the final computation of a turn
+/// ([`super::leaderboard::finalize`]; [`init`], otherwise the gateway's
+/// default).
+pub fn turn_grace() -> u16 {
+    TURN_GRACE
+        .get()
+        .copied()
+        .unwrap_or_else(|| crate::gateway_steelbound::limits::Plausibility::default().turn_grace)
 }
 
 /// The map base for the war step ([`init`], otherwise the default).
@@ -221,25 +387,40 @@ pub fn map_base() -> i16 {
     MAP_BASE.get().copied().unwrap_or(public::DEFAULT_MAP_BASE)
 }
 
+/// The board of a war now: fields and owner of every region in map order.
+pub async fn board(c: &mut PgConnection, war: i32) -> Result<Board, MetaError> {
+    let map = MetaMap::hai_shi_dao();
+    let rows: Vec<(String, Option<String>, i16, i16, i16, i16)> =
+        sqlx::query_as("SELECT region, owner, hsd, prf, rb, neutral FROM meta.region WHERE war = $1")
+            .bind(war)
+            .fetch_all(&mut *c)
+            .await?;
+    let mut out: Vec<Option<(Owner, Fields)>> = vec![None; map.regions.len()];
+    for (region, owner, h, p, r, n) in rows {
+        let Some(i) = map.index(&region) else { return rule(format!("unknown region {region:?} in war {war}")) };
+        let f = Fields { sides: [h, p, r], neutral: n };
+        if f.total() != FIELDS_PER_REGION {
+            return rule(format!("region {region} of war {war} has {} fields", f.total()));
+        }
+        out[i] = Some((opt_side(owner)?, f));
+    }
+    let mut b = Board { fields: Vec::with_capacity(out.len()), owners: Vec::with_capacity(out.len()) };
+    for (i, o) in out.into_iter().enumerate() {
+        let Some((owner, f)) = o else { return rule(format!("region {} missing in war {war}", map.regions[i].id)) };
+        b.owners.push(owner);
+        b.fields.push(f);
+    }
+    Ok(b)
+}
+
 /// Ownership of the war's regions in map order.
 pub async fn owners(c: &mut PgConnection, war: i32) -> Result<Vec<Owner>, MetaError> {
-    let map = MetaMap::hai_shi_dao();
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT region, owner FROM meta.region WHERE war = $1").bind(war).fetch_all(&mut *c).await?;
-    let mut out: Vec<Option<Owner>> = vec![None; map.regions.len()];
-    for (region, owner) in rows {
-        let Some(i) = map.index(&region) else { return rule(format!("unknown region {region:?} in war {war}")) };
-        out[i] = Some(opt_side(owner)?);
-    }
-    out.into_iter()
-        .enumerate()
-        .map(|(i, o)| o.map_or_else(|| rule(format!("region {} missing in war {war}", map.regions[i].id)), Ok))
-        .collect()
+    Ok(board(c, war).await?.owners)
 }
 
 const TURN_COLS: &str = "turn_end, war, week, season, round, turn, hsd_won, hsd_possible, prf_won, prf_possible, \
      rb_won, rb_possible, hsd_points, prf_points, rb_points, placement, change_region, change_from, change_to, \
-     change_hq, war_won, battles, decided_at";
+     change_hq, war_won, battles, decided_at, fields_due, frozen, war_ended";
 
 #[derive(sqlx::FromRow)]
 struct TurnRow {
@@ -266,6 +447,9 @@ struct TurnRow {
     war_won: bool,
     battles: i32,
     decided_at: DateTime<Utc>,
+    fields_due: i16,
+    frozen: bool,
+    war_ended: bool,
 }
 
 fn decode_turn(r: TurnRow) -> Result<DecidedTurn, MetaError> {
@@ -293,10 +477,35 @@ fn decode_turn(r: TurnRow) -> Result<DecidedTurn, MetaError> {
         },
         rank: r.placement.iter().map(|s| side_index(s)).collect::<Result<_, _>>()?,
         change,
+        k: r.fields_due,
+        takes: Vec::new(),
         war_won: r.war_won,
+        frozen: r.frozen,
+        war_ended: r.war_ended,
         battles: r.battles,
         decided_at: r.decided_at,
     })
+}
+
+/// Fill the fields taken (`meta.turn_take`) into decided turns.
+async fn with_takes(c: &mut PgConnection, mut turns: Vec<DecidedTurn>) -> Result<Vec<DecidedTurn>, MetaError> {
+    let map = MetaMap::hai_shi_dao();
+    let ends: Vec<DateTime<Utc>> = turns.iter().map(|t| t.turn_end).collect();
+    let rows: Vec<(DateTime<Utc>, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT turn_end, region, from_side, to_side FROM meta.turn_take WHERE turn_end = ANY($1) ORDER BY turn_end, seq",
+    )
+    .bind(&ends)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut by_end: HashMap<DateTime<Utc>, Vec<Take>> = HashMap::new();
+    for (end, region, from, to) in rows {
+        let region = map.index(&region).map_or_else(|| rule(format!("unknown region {region:?}")), Ok)?;
+        by_end.entry(end).or_default().push(Take { region, from: opt_side(from)?, to: side_index(&to)? });
+    }
+    for t in &mut turns {
+        t.takes = by_end.remove(&t.turn_end).unwrap_or_default();
+    }
+    Ok(turns)
 }
 
 /// The decided turns of a war, in order.
@@ -306,12 +515,26 @@ pub async fn turns_of(c: &mut PgConnection, war: i32) -> Result<Vec<DecidedTurn>
             .bind(war)
             .fetch_all(&mut *c)
             .await?;
-    rows.into_iter().map(decode_turn).collect()
+    let turns = rows.into_iter().map(decode_turn).collect::<Result<Vec<_>, _>>()?;
+    with_takes(c, turns).await
 }
 
-/// Sides still in the war after the decided turns `turns` of one war.
-pub fn alive_of(turns: &[DecidedTurn]) -> [bool; 3] {
-    alive_after(turns.iter().filter_map(|t| t.change.filter(|c| c.hq).and_then(|c| c.from)))
+/// The board after each decided turn of one war, from the start board:
+/// region changes (region model) and fields taken (field model) replayed.
+pub fn boards_after(map: &MetaMap, turns: &[DecidedTurn]) -> Vec<Board> {
+    let mut b = Board::start(map);
+    turns
+        .iter()
+        .map(|t| {
+            if let Some(c) = &t.change {
+                b.apply_change(c);
+            }
+            for tk in &t.takes {
+                b.apply(tk);
+            }
+            b.clone()
+        })
+        .collect()
 }
 
 /// Body of a turn-end hook in W821's turn-change job: decide the turn that
@@ -387,7 +610,8 @@ async fn decide_turn(
         .bind(turn_end)
         .fetch_all(&mut *tx)
         .await?;
-        rows.into_iter().map(decode_turn).collect::<Result<_, _>>()?
+        let turns = rows.into_iter().map(decode_turn).collect::<Result<Vec<_>, _>>()?;
+        with_takes(&mut *tx, turns).await?
     };
     if let Some(d) = done.first() {
         if d.turn_end == turn_end && (d.round, d.turn) == (round, turn) {
@@ -399,17 +623,16 @@ async fn decide_turn(
             d.round, d.turn, d.turn_end
         ));
     }
-    let last: Option<(i16, i16, i16)> =
-        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
+    let last: Option<(i16, i16, i16, DateTime<Utc>)> =
+        sqlx::query_as("SELECT season, round, turn, turn_end FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
             .fetch_optional(&mut *tx)
             .await?;
-    let season = match last {
-        None => 1,
-        Some((s, r, t)) if (round, turn) > (r, t) => s,
-        // The round counter started over: a new campaign season (season reset).
-        Some((s, _, _)) => s + 1,
-    };
-    let war = match latest_war(&mut *tx, true).await? {
+    let start = running_season_start(&mut *tx).await?;
+    // The round counter started over, or the last decided turn ended before
+    // the running campaign season started: a new season (season reset;
+    // W880 addendum 9: the same two rules as [`running_season_of`]).
+    let season = super::operation::season_of_turn(last, start, round, turn);
+    let mut war = match latest_war(&mut *tx, true).await? {
         Some(w) => w,
         None => {
             create_war(&mut *tx, 1, turn_end).await?;
@@ -419,12 +642,23 @@ async fn decide_turn(
     if war.ended_at.is_some() {
         return rule(format!("war {} has ended and no next war was opened", war.war));
     }
-    let before_turns = turns_of(&mut *tx, war.war).await?;
-    let week = before_turns.len() as i32 + 1;
-    let alive = alive_of(&before_turns);
-    let before = owners(&mut *tx, war.war).await?;
+    if let Some(d) = war.decided.filter(|d| (d.season, d.round) != (season, round)) {
+        // Rule b: a decided war ends with its round. Its last turn was not
+        // decided here (the round counter started over): end it at the last
+        // decided turn, and this turn belongs to the next war.
+        let last_end: DateTime<Utc> = sqlx::query_scalar("SELECT max(turn_end) FROM meta.turn WHERE war = $1")
+            .bind(war.war)
+            .fetch_one(&mut *tx)
+            .await?;
+        end_war(&mut *tx, war.war, last_end, d.side).await?;
+        war = latest_war(&mut *tx, true).await?.expect("just created");
+    }
+    let war_turns = turns_of(&mut *tx, war.war).await?;
+    let week = war_turns.len() as i32 + 1;
+    let before = board(&mut *tx, war.war).await?;
     let score = turn_score(&mut *tx, round, turn, map_base).await?;
-    let out = play_turn(map, &before, alive, &score);
+    let ords = round_orders(map, &war_turns, &before, season, round);
+    let out = play_turn(map, &before, war.decided.map(|d| d.side), turn, &score, &ords);
     let open = open_results();
     let battles: i64 =
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM public.gateway_result g WHERE {open}")))
@@ -434,13 +668,12 @@ async fn decide_turn(
             .fetch_one(&mut *tx)
             .await?;
     let side = |s: usize| SIDES[s];
-    let ch = out.change;
     let q = score.quotas;
     sqlx::query(
         "INSERT INTO meta.turn (turn_end, war, week, season, round, turn, hsd_won, hsd_possible, prf_won,
-             prf_possible, rb_won, rb_possible, hsd_points, prf_points, rb_points, placement, change_region,
-             change_from, change_to, change_hq, war_won, battles)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+             prf_possible, rb_won, rb_possible, hsd_points, prf_points, rb_points, placement, war_won, battles,
+             fields_due, frozen, war_ended)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(turn_end)
     .bind(war.war)
@@ -458,45 +691,50 @@ async fn decide_turn(
     .bind(score.points[1])
     .bind(score.points[2])
     .bind(out.rank.iter().map(|&s| side(s)).collect::<Vec<_>>())
-    .bind(ch.map(|c| map.regions[c.region].id.clone()))
-    .bind(ch.and_then(|c| c.from).map(side))
-    .bind(ch.map(|c| side(c.to)))
-    .bind(ch.is_some_and(|c| c.hq))
-    .bind(out.war_won.is_some())
+    .bind(out.decided.is_some())
     .bind(i32::try_from(battles).unwrap_or(i32::MAX))
+    .bind(out.k)
+    .bind(out.frozen)
+    .bind(out.ends_war)
     .execute(&mut *tx)
     .await?;
-    if let Some(c) = ch {
-        sqlx::query("UPDATE meta.region SET owner = $3, since_turn_end = $4 WHERE war = $1 AND region = $2")
-            .bind(war.war)
-            .bind(&map.regions[c.region].id)
-            .bind(side(c.to))
+    for (i, t) in out.takes.iter().enumerate() {
+        sqlx::query("INSERT INTO meta.turn_take (turn_end, seq, region, from_side, to_side) VALUES ($1, $2, $3, $4, $5)")
             .bind(turn_end)
+            .bind(i as i16 + 1)
+            .bind(&map.regions[t.region].id)
+            .bind(t.from.map(side))
+            .bind(side(t.to))
             .execute(&mut *tx)
             .await?;
     }
-    // War sums: pilots of the turn (leaderboard) and VTs (battle_vt).
-    sqlx::query(
-        "INSERT INTO meta.war_pilot (war, player, side, points, kills, deaths, wins, sorties)
-         SELECT $1, l.xuid, (array_agg(l.faction::text ORDER BY l.\"map\" DESC))[1],
-                SUM(l.stat4), SUM(l.stat3), SUM(l.stat5), SUM(l.stat6), SUM(l.stat7)
-         FROM public.leaderboard l
-         WHERE l.round = $2 AND l.turn = $3 AND l.faction::text IN ('hsd', 'prf', 'rb')
-         GROUP BY l.xuid
-         HAVING SUM(abs(l.stat3) + abs(l.stat4) + abs(l.stat5) + abs(l.stat6) + abs(l.stat7)) > 0
-         ON CONFLICT (war, player) DO UPDATE SET
-             side = EXCLUDED.side,
-             points = meta.war_pilot.points + EXCLUDED.points,
-             kills = meta.war_pilot.kills + EXCLUDED.kills,
-             deaths = meta.war_pilot.deaths + EXCLUDED.deaths,
-             wins = meta.war_pilot.wins + EXCLUDED.wins,
-             sorties = meta.war_pilot.sorties + EXCLUDED.sorties",
-    )
-    .bind(war.war)
-    .bind(round)
-    .bind(turn)
-    .execute(&mut *tx)
-    .await?;
+    // The regions whose fields changed: new fields, and the owner since this turn when it changed.
+    for r in 0..map.regions.len() {
+        let (a, b) = (&before.fields[r], &out.board_after.fields[r]);
+        if a == b {
+            continue;
+        }
+        let owner = out.board_after.owners[r];
+        sqlx::query(
+            "UPDATE meta.region SET hsd = $3, prf = $4, rb = $5, neutral = $6,
+                 since_turn_end = CASE WHEN owner IS DISTINCT FROM $7 THEN $8 ELSE since_turn_end END, owner = $7
+             WHERE war = $1 AND region = $2",
+        )
+        .bind(war.war)
+        .bind(&map.regions[r].id)
+        .bind(b.sides[0])
+        .bind(b.sides[1])
+        .bind(b.sides[2])
+        .bind(b.neutral)
+        .bind(owner.map(side))
+        .bind(turn_end)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // War sums: the VTs (battle_vt) here; the pilots of the turn with its
+    // stored pilots below (`leaderboard::record`, W880 addendum 8: the war
+    // sums are the shares of the stored turns, so an annulment later sets
+    // them again exactly).
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO meta.war_vt (war, side, vt_type, battles)
          SELECT $1, g.faction::text, v.vt_type, count(*)
@@ -510,24 +748,168 @@ async fn decide_turn(
     .bind(turn)
     .execute(&mut *tx)
     .await?;
-    if let Some(w) = out.war_won {
-        sqlx::query("UPDATE meta.war SET ended_at = $2, winner = $3 WHERE war = $1")
-            .bind(war.war)
-            .bind(turn_end)
-            .bind(side(w))
-            .execute(&mut *tx)
-            .await?;
-        // The next war starts with the next turn, on the start map.
-        create_war(&mut *tx, war.war + 1, turn_end).await?;
+    if let Some(w) = out.decided {
+        sqlx::query(
+            "UPDATE meta.war SET decided_side = $2, decided_turn_end = $3, decided_week = $4, decided_season = $5,
+                 decided_round = $6, decided_turn = $7
+             WHERE war = $1",
+        )
+        .bind(war.war)
+        .bind(side(w))
+        .bind(turn_end)
+        .bind(week)
+        .bind(season)
+        .bind(round)
+        .bind(turn)
+        .execute(&mut *tx)
+        .await?;
+    }
+    record_sectors(&mut *tx, season, map_base).await?;
+    // W880 addendum 6: the pilots of the turn (turn, round and war
+    // leaderboards); addendum 8: and their war sums (`meta.war_pilot`).
+    super::leaderboard::record(&mut *tx, season).await?;
+    // W880 addendum 9: the turns of the season whose turn grace is over are
+    // computed once more, finally (late results in).
+    super::leaderboard::finalize(&mut *tx, season, round, turn, turn_grace()).await?;
+    if out.ends_war {
+        let w = war.decided.map(|d| d.side).or(out.decided).expect("ends only when decided");
+        end_war(&mut *tx, war.war, turn_end, w).await?;
     }
     let stored = turns_of(&mut *tx, war.war).await?.pop().expect("just inserted");
-    debug_assert_eq!(stored.rank, rank_turn(&score, alive));
+    debug_assert_eq!(stored.rank, rank_turn(&score, before.alive()));
     Ok(stored)
+}
+
+/// Island memory: store the played sectors (winner) of every decided turn of
+/// season `season` that has none yet (`meta.turn.sectors`), from `wartide`.
+/// The turn just decided, and after W880's migration the earlier turns of
+/// the running season. Idempotent.
+async fn record_sectors(c: &mut PgConnection, season: i16, map_base: i16) -> Result<(), MetaError> {
+    let todo: Vec<(DateTime<Utc>, i16, i16)> =
+        sqlx::query_as("SELECT turn_end, round, turn FROM meta.turn WHERE season = $1 AND NOT sectors ORDER BY turn_end")
+            .bind(season)
+            .fetch_all(&mut *c)
+            .await?;
+    for (end, round, turn) in todo {
+        let rows: Vec<(i16, i32, i32, i32)> =
+            sqlx::query_as("SELECT \"map\", hsd, prf, rb FROM public.wartide WHERE round = $1")
+                .bind(round)
+                .fetch_all(&mut *c)
+                .await?;
+        let tides: Vec<(i16, [i64; 3])> = rows.into_iter().map(|(m, h, p, b)| (m, [h.into(), p.into(), b.into()])).collect();
+        for (sector, leader, _) in turn_sectors(&tides, map_base, turn) {
+            sqlx::query(
+                "INSERT INTO meta.turn_sector (turn_end, sector, winner) VALUES ($1, $2, $3)
+                 ON CONFLICT (turn_end, sector) DO NOTHING",
+            )
+            .bind(end)
+            .bind(sector)
+            .bind(leader.map(|s| SIDES[s]))
+            .execute(&mut *c)
+            .await?;
+        }
+        sqlx::query("UPDATE meta.turn SET sectors = true WHERE turn_end = $1").bind(end).execute(&mut *c).await?;
+    }
+    Ok(())
+}
+
+/// One sector in the island memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SectorMemory {
+    /// Sector index of a round, 0..24 (as in the campaign export).
+    pub sector: i16,
+    /// Decided turns in which the sector was played.
+    pub fought: i64,
+    pub wins: [i64; 3],
+    /// Winner of the latest fight; None: no fight yet or the latest had no
+    /// strict leader.
+    pub last: Option<usize>,
+    /// Fights in a row (latest first) that `last` won.
+    pub streak: i64,
+}
+
+/// The island memory from the played sectors `(sector, winner)` of every
+/// decided turn, oldest first: all 24 sectors in order.
+pub fn island_memory(rows: &[(i16, Option<usize>)]) -> Vec<SectorMemory> {
+    let mut out: Vec<SectorMemory> = (0..(SECTORS_PER_TURN * TURNS_PER_ROUND))
+        .map(|sector| SectorMemory { sector, ..Default::default() })
+        .collect();
+    for &(sector, winner) in rows {
+        let Some(m) = usize::try_from(sector).ok().and_then(|i| out.get_mut(i)) else { continue };
+        m.fought += 1;
+        if let Some(w) = winner {
+            m.wins[w] += 1;
+        }
+        m.streak = match (winner, m.last) {
+            (Some(w), Some(l)) if w == l => m.streak + 1,
+            (Some(_), _) => 1,
+            (None, _) => 0,
+        };
+        m.last = winner;
+    }
+    out
+}
+
+/// The island memory over all wars and seasons, oldest fight first.
+pub async fn island(c: &mut PgConnection) -> Result<Vec<SectorMemory>, MetaError> {
+    let rows: Vec<(i16, Option<String>)> = sqlx::query_as(
+        "SELECT s.sector, s.winner FROM meta.turn_sector s JOIN meta.turn t ON t.turn_end = s.turn_end
+         ORDER BY t.turn_end, s.sector",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let rows = rows.into_iter().map(|(s, w)| Ok((s, opt_side(w)?))).collect::<Result<Vec<_>, MetaError>>()?;
+    Ok(island_memory(&rows))
+}
+
+/// The meta map's season of the running period (round, turn) and the start
+/// of the running campaign season (`public.season`, None without one).
+/// Review N7 (W880 addendum 8): with a start, the last decided turn belongs
+/// to the running season exactly when it ended after the start
+/// ([`running_season_at`]; right after a season reset the new R1T1 is not
+/// the old one).
+pub async fn running_season_of(c: &mut PgConnection, round: i16, turn: i16) -> Result<(i16, Option<DateTime<Utc>>), sqlx::Error> {
+    let last: Option<(i16, i16, i16, DateTime<Utc>)> =
+        sqlx::query_as("SELECT season, round, turn, turn_end FROM meta.turn ORDER BY turn_end DESC LIMIT 1")
+            .fetch_optional(&mut *c)
+            .await?;
+    let start = running_season_start(&mut *c).await?;
+    Ok((running_season_at(last, start, round, turn), start))
+}
+
+/// The start of the running campaign season (`public.season.started_at`),
+/// None without one.
+async fn running_season_start(c: &mut PgConnection) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT started_at FROM public.season WHERE status = 'running'").fetch_optional(&mut *c).await
+}
+
+/// The operations of the campaign instance and the season of the running
+/// period (round, turn): every (season, round) of `meta.turn`, plus the
+/// running round.
+pub async fn operations(c: &mut PgConnection, round: i16, turn: i16) -> Result<(Operations, i16), MetaError> {
+    let keys: Vec<(i16, i16, i16)> =
+        sqlx::query_as("SELECT season, round, turn FROM meta.turn ORDER BY turn_end").fetch_all(&mut *c).await?;
+    let (season, _) = running_season_of(&mut *c, round, turn).await?;
+    let ops = Operations::from_turns(keys.iter().map(|&(s, r, _)| (s, r))).with_running(season, round);
+    Ok((ops, season))
+}
+
+/// End war `war` after the turn ending `at`, won by `winner`, and open the
+/// next war on the start board (it starts with the next turn, the first of a
+/// round).
+async fn end_war(c: &mut PgConnection, war: i32, at: DateTime<Utc>, winner: usize) -> Result<(), MetaError> {
+    sqlx::query("UPDATE meta.war SET ended_at = $2, winner = $3 WHERE war = $1")
+        .bind(war)
+        .bind(at)
+        .bind(SIDES[winner])
+        .execute(&mut *c)
+        .await?;
+    create_war(c, war + 1, at).await
 }
 
 /// All wars, oldest first.
 pub async fn wars(pool: &PgPool) -> Result<Vec<WarRow>, MetaError> {
-    let rows: Vec<WarTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {WAR_COLS} FROM meta.war ORDER BY war")))
+    let rows: Vec<WarDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {WAR_COLS} FROM meta.war ORDER BY war")))
         .fetch_all(pool)
         .await?;
     rows.into_iter().map(decode_war).collect()
@@ -541,10 +923,12 @@ pub async fn decided_turns(pool: &PgPool, war: i32) -> Result<Vec<DecidedTurn>, 
 
 /// Every decided turn of every war, oldest first.
 pub async fn all_turns(pool: &PgPool) -> Result<Vec<DecidedTurn>, MetaError> {
+    let mut c = pool.acquire().await?;
     let rows: Vec<TurnRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {TURN_COLS} FROM meta.turn ORDER BY turn_end")))
-        .fetch_all(pool)
+        .fetch_all(&mut *c)
         .await?;
-    rows.into_iter().map(decode_turn).collect()
+    let turns = rows.into_iter().map(decode_turn).collect::<Result<Vec<_>, _>>()?;
+    with_takes(&mut c, turns).await
 }
 
 /// The current campaign period from `settings`: (round, turn, end of the turn).
@@ -555,8 +939,9 @@ pub async fn current_period(pool: &PgPool) -> Result<(i16, i16, DateTime<Utc>), 
 }
 
 /// The running turn (round, turn, ending at `ends_at`) of the running war as
-/// it stands. None: no war, the war has ended (the next one is not open), or
-/// the turn is decided already.
+/// it stands (also while the war is decided: the export shows it frozen).
+/// None: no war, the war has ended (the next one is not open), or the turn
+/// is decided already.
 pub async fn live_turn(
     pool: &PgPool,
     (round, turn, ends_at): (i16, i16, DateTime<Utc>),
@@ -575,8 +960,9 @@ pub async fn live_turn(
         return Ok(None);
     }
     let weeks: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn WHERE war = $1").bind(war.war).fetch_one(&mut *c).await?;
+    let (season, _) = running_season_of(&mut *c, round, turn).await?;
     let score = turn_score(&mut c, round, turn, map_base).await?;
-    Ok(Some(LiveTurn { war: war.war, week: weeks as i32 + 1, round, turn, ends_at, score }))
+    Ok(Some(LiveTurn { war: war.war, week: weeks as i32 + 1, season, round, turn, ends_at, score }))
 }
 
 /// VT names by type (`shop.name`).

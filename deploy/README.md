@@ -29,6 +29,7 @@ script takes the ssh target from the environment.
 | `/var/lib/steelcore/status/` | collected status and table fingerprints | service |
 | `/var/lib/steelcore/public/` | public campaign data `<campaign>.json` (0755/0644, read by steelnet) | service |
 | `/var/lib/steelcore/public-name.key` | secret key of the `Pilot #NNNN` placeholders (0600) | service |
+| `/var/lib/steelcore/theatre-tables.bin` | W880: the game's theatre tables from the operator's `loc.xbe` (0640, never in a repository; optional, see "Theatre tables") | admin, read by service |
 
 The services run as user `steelcore` in `steelcore.slice` (one core, 512 MB in
 total) and may only write `/var/lib/steelcore` and `/etc/steelcore`. The
@@ -50,7 +51,7 @@ database work runs inside the services below.
 | `steelcore-restore` | oneshot, by hand | restore a decrypted dump from the drop folder |
 | `steelcore-annul` | oneshot, by hand | annul the reported results of one identity (request file) |
 | `steelcore-status` + `.timer` | oneshot, every 10 min | database ping, migrations, newest backup, fingerprints |
-| `steelcore-public` + `.timer` | oneshot, every 2 min | public campaign data of the production database (read only, see "Public campaign data") |
+| `steelcore-public` + `.timer` | oneshot, every 2 min | public campaign data of the production database (reads only; W880 addendum 7: writes `meta.public_file`, the bookkeeping of its own files; see "Public campaign data") |
 | `steelcore-calibration` + `.timer` | oneshot, weekly Monday 06:30 UTC | calibration report of the bot plans into the status directory (admin only, 0640; FORK.md "Internal Elo and bot plans") |
 
 The original protocol listens on loopback only (`bind_ip = "127.0.0.1"`): it
@@ -421,6 +422,102 @@ Core API audit rows are in `core.audit_log`, game audit rows stay in
   `deploy/deploy.sh --rollback <release before the split>`. Everything since
   the backup is lost.
 
+## War on fields (W880)
+
+`sql/fork/w880_war_fields.sql` (a `once` migration) moves the open war from
+whole regions to fields: new columns in `meta.war`, `meta.region` and
+`meta.turn` (the region fields without defaults, `NOT NULL`, with a check
+that owner and fields agree), new tables `meta.turn_take` and
+`meta.turn_sector`, the running war gets 3 fields of its owner per region. It
+writes only schema `meta` (it reads `public.wartide`).
+
+**Not backwards compatible.** A release from before W880 cannot run on the
+migrated schema: it opens new wars without fields (refused by `NOT NULL`) and
+moves whole regions without their fields (refused by the check), so
+`deploy/deploy.sh --rollback` alone does not lead back. No defaults are added
+to make that work: they would let owners and fields drift apart.
+
+Before the deploy, on the server, back up schema `meta` of each database
+(`steelcore` and `steelcore_test`):
+
+```sh
+pg_dump --format=custom -n meta -f meta-before-w880-<db>.dump <db>
+```
+
+The daily backup contains `meta` too, but `steelcore-restore` restores only
+`public` (and `core`), so keep this dump until the W880 release has run
+for a while.
+
+**Way back** only with this dump (everything in `meta` since the deploy is
+lost; campaign and core are not affected): stop the instance, then
+
+```sh
+psql -d <db> -c 'DROP SCHEMA meta CASCADE'   -c "DELETE FROM fork_migrations WHERE name = 'fork/w880_war_fields.sql'"
+pg_restore -d <db> meta-before-w880-<db>.dump
+```
+
+and `deploy/deploy.sh --rollback <release before W880>` (starts it again).
+Deleting the `fork_migrations` row makes a later W880 deploy migrate again.
+(With addendum 6 also delete the row `fork/w880_leaderboards.sql`, with
+addendum 7 `fork/w880_public_files.sql`.)
+
+**Leaderboards (W880 addendum 6).** `sql/fork/w880_leaderboards.sql` (a
+`once` migration, schema `meta` only, additive): `meta.turn.pilots`
+(default `false`) and the tables `meta.turn_pilot`, `meta.turn_pilot_vt`,
+one row per pilot and decided turn, written at every turn change. A release
+with W880 but without addendum 6 runs on it unchanged (it ignores them). The
+turns decided before the deploy in the running season are filled in at the
+next turn change; until then they have no turn file and the war list counts
+only the known weeks (`pilot_weeks`). The public export writes new files
+below `war/`: `rounds/season-<s>-round-<r>/` (a directory per round with
+`leaderboard*.json` and `turn-<t>*.json`), `<n>/leaderboard*.json` and
+`live/`; whatever serves `war/` must serve these paths too (docs/SCHEMA2.md
+"Leaderboards", "Serving").
+
+**Rewritten files (W880 addendum 7).** `sql/fork/w880_public_files.sql` (a
+`once` migration after `w880_leaderboards.sql`; schema `meta` plus one
+partial index on `public.gateway_result`): `meta.public_file` (per written
+file below `war/`: its players, the turns it covers and their revision),
+`meta.turn.pilots_rev` (default 0) and `meta.turn_annulled` (the annulled
+ledger rows already reflected in a decided turn). Addendum 8 (same file, not
+deployed before): the war sums are derived, `meta.war_pilot` = the legacy
+base `meta.war_pilot_legacy` (turns decided before this migration whose
+pilots are not stored, i.e. earlier seasons) + the war shares of the stored
+turns (new columns `meta.turn_pilot.war_side`, `war_sums`). The migration
+fills the shares of the running season's stored turns and the legacy base
+from the leaderboard and sets `meta.war_pilot` of the running season's wars
+once again; a war that ended in an earlier season keeps its sums. It marks
+no annulled row: the next turn change stores the running season's turns and
+claims their annulled rows itself.
+
+Addendum 9 (same file): the legacy base of a war that reaches back over a
+season reset is what the old war step added beyond the running season, so
+the running season's part is taken off *as it was added*: each turn as the
+leaderboard stood at its decision (`meta.turn.decided_at`). From the results
+ledger (`gateway_result`, `applied_points`, the three sides) the migration
+adds back what was annulled after a decision and takes off what was booked
+after it (late results); the base is never below zero and a pilot with
+nothing left has no base row. **Not reconstructible**: results of an
+earlier season annulled after their turn was decided (that season's ledger
+went with the reset); they stay in the base of such a war. Before the
+deploy, with the user, run the read-only check
+`psql -X -d <db> -f deploy/check_w880_legacy.sql`: it prints only counts
+(wars reaching back over a reset, their pilots, and the running season's
+results annulled after or booked after their turn's decision in those
+wars); no names or ids. All zero: the legacy part has nothing to do.
+New column `meta.turn.finalized` (default `false`, see "Annul results").
+The data part runs only on the first run (when `meta.war_pilot_legacy`
+does not exist yet); a second run creates nothing and changes no row.
+Addenda 6 to 9 go out together. Back up `meta` before the
+deploy as above (`pg_dump -n meta`); the way back is the same (also delete
+the `fork_migrations` row `fork/w880_public_files.sql`). After the deploy the
+first export writes every turn and round leaderboard once more (they have no
+record yet) and records them; a round archive of an earlier season is only
+recorded, unless one of the pilots of its wars is hidden now: then its pilot
+parts are withdrawn (docs/SCHEMA2.md "Rewritten files"). **The export writes
+one table now**: `meta.public_file` (upserts after a file is written); its
+reads stay as before (read-only snapshots).
+
 ## Annul results
 
 Takes back the results an identity reported through the gateway (leaderboard
@@ -439,11 +536,80 @@ its log.) Running it again takes nothing back twice. Awards already handed
 out at a turn or round end are not recomputed. Reinstate a suspended identity
 with the Core API (`AdminService.SetIdentitySuspended`).
 
+The war's own records (W880 addendum 7): the annulment corrects
+`public.leaderboard` and the war tide at once. Turns of the running season
+that were decided before it are corrected by the next run of the turn job
+(`steelcore`, `leaderboard::refresh_annulled`, journal line `war: N decided
+turn(s) computed again after an annulment`): the stored pilots of those turns
+(`meta.turn_pilot`) are computed again from the remaining results and the war
+sums of their pilots (`meta.war_pilot`) are set again from the stored turns
+(W880 addendum 8: absolute, nothing is subtracted; a pilot with nothing left
+in the war loses the row). The job claims the annulled rows first (only the
+turns of rows it claimed are computed again) and works under the war lock
+(`LOCK TABLE meta.war IN SHARE ROW EXCLUSIVE MODE`, like the turn change), so
+a turn change, a second job run and an annulment at the same time count
+nothing twice; an annulment in the middle of either is claimed by the next
+run. Only turns of the running season (ended after `public.season.started_at`)
+are looked at.
+
+Late results (W880 addendum 9): a report for turn T is accepted while the
+running turn is at most T + `[gateway_steelbound.limits] turn_grace`
+(default 1, same round). The turn change of T stores the turn as it stands
+then; the turn change of T + grace + 1 (or the first one of a later round)
+computes it **once more, finally** (`meta.turn.finalized`), with every late
+result in, and sets the war sums of its pilots again. So the numbers of a
+turn do not depend on whether something in it was annulled; after that only
+annulments change it. A turn whose stored pilots did not change keeps its
+files (`pilots_rev` only grows on a change). Turns still open at a season
+reset are not computed again (their leaderboard is gone): reset after the
+first turn change of the round after the season's last round if the late
+results of its last turns should count.
+The next export then writes the affected files again: the turn files, the
+round leaderboard, the war leaderboard, the round archive (running season)
+and the `war.json` of an ended war (docs/SCHEMA2.md "Rewritten files"). Not
+corrected: the VT mix of a war (`meta.war_vt`, side totals only), the
+decided board (turns already decided by the war tide stay decided) and turns
+of an earlier season. With `suspend` the pilot is hidden as well and leaves
+every public file at the next export.
+
 ## Campaign off (emergency)
 
 `sudo steelnet-admin svc stop steelcore` stops the campaign; clients cannot
 connect until it is started again. To keep it off across reboots also run
 `sudo steelnet-admin svc disable steelcore`. Data stays untouched.
+
+## Theatre tables (W880)
+
+The public export hands out the fields of the theatre map ("War situation"
+screen) with the game's own priority lists and swaps
+(`src/campaign_core/theatre.rs`). They are game data and are **not** in this
+repository; the server reads them from a data file, `[public]
+theatre_tables` (default `/var/lib/steelcore/theatre-tables.bin`), at every
+export run. Without the file, or with a file that is not the game's table
+block (length 0x488, SHA-256 checked), the export logs one line
+(`theatre tables not loaded`) and writes `theatre: null`; nothing else
+changes and nothing fails.
+
+Making the file needs the operator's own `loc.xbe` (Line of Contact); the
+tool only reads it and checks the block, it contains no game bytes itself:
+
+```sh
+python3 tools/theatre_tables.py /path/to/loc.xbe theatre-tables.bin   # exit 0: written, 1: no match
+```
+
+Copy it to the server and place it as `/var/lib/steelcore/theatre-tables.bin`,
+readable by user `steelcore` (for example `root:steelcore`, mode 0640; the
+host admin does this, like the TLS files). The next export run picks it up;
+no restart needed. It must be a regular file at that path: a symbolic link
+(also one to a valid file), a directory, a FIFO or a device is refused
+(logged, `theatre: null`). Only the admin can write that path; between the
+check and the open there is no guard against swapping in a FIFO, so keep
+the directory writable for root only.
+
+Only the `steelcore` user (the export) has to read it. The file never goes
+into a repository, a release artifact or a backup outside the server. A new
+release needs no new file; the tables only change with another game version
+(the check then refuses them, logged).
 
 ## Public campaign data
 
@@ -510,6 +676,9 @@ W531: `battles[].vt`, `matches[].sides[].pilots[].vt`, pilot files
 3), `vts_since` (UTC day of the first recorded sortie or `null`), pilot files
 `vts[] {vt, driven, lost, wins, kills, points}`, `favorite_vt {vt, battles} |
 null`, `killed_by_type[] {vt, kills}`.
+W880 addendum 5: `theatre {owners[103]}` and `turns[].theatre` (owner of
+every field of the theatre map, `null` without the game's tables; see
+"Theatre tables (W880)" and docs/SCHEMA2.md).
 W835: `battles[].unrated` and pilot files `battles[].unrated` (`true` only for
 a result whose stats were never booked for the rankings: unpaired, annulled
 battle, battle against bots only; absent otherwise); the battle entries show
@@ -681,18 +850,21 @@ purchases without voucher or over the limit, a round prize, captures outside
 a battle, forged, early, duplicate and wrong bot results).
 
 Checks after every turn: the turn-change steps, every battle settled and
-rated, the open war recounted from `wartide` and replayed with `take_open`
-of `meta_karte_sim.py` (placement, change, owners, war end), purchase limits,
+rated, the open war recounted from `wartide` and replayed with `step` of
+`meta_karte_hex_sim.py` (W880: placement, k, every field taken, the board
+with fields and owners, decision, frozen turns and the end with the round,
+rule b), purchase limits,
 weak Gen 2 per garage, round prizes, vouchers (validity, tier, side, one
 used voucher per bought tier VT), circulation (no tier VT without voucher,
 award, capture or carry-over; top-ups within the limit), claims (+1 x
 underdog at most, only pilots with a counted battle: scored or a bot battle
 up to the cap, W852/W865), turn awards (scored battles only),
 bot-only cap per host, export schema 1 and 2 (valid JSON, < 256 KiB, no key
-material, player ids or private fields, war owners = `meta.region`, round
-archive). At the end: the cheater's results without effect, honest bot
-results counted, Elo finite and following the hidden skill, at least one war
-won, carry-over and award claims, no protocol errors, a clean server log.
+material, player ids or private fields, war owners and fields =
+`meta.region`, round archive). At the end: the cheater's results without
+effect, honest bot results counted, Elo finite and following the hidden
+skill, at least one war decided and every decided war ended with its round,
+carry-over and award claims, no protocol errors, a clean server log.
 Report: per turn battles, purchases, vouchers, Elo spread, war state, and
 the database statements and duration of every turn change
 (`pg_stat_statements`).
@@ -701,12 +873,19 @@ the database statements and duration of every turn change
 cargo build --release --no-default-features
 python3 tools/timelapse.py --binary target/release/sbcampaign \
     --pg-bin /usr/lib/postgresql/16/bin \
-    --meta-sim <steelbound>/orchestra/kampagne/werkzeuge/meta_karte_sim.py \
+    --meta-sim <steelbound>/orchestra/kampagne/werkzeuge/meta_karte_hex_sim.py \
     --report /tmp/timelapse.json
 ```
 
-- Defaults: 2 rounds of 12-minute turns (about 3 h 20 min; the war ends in
-  round 1 because HSD is the strong side), 30 pilots, seed 843. `--rounds`,
+- Defaults: 2 rounds of 12-minute turns (about 3 h 20 min; HSD is the strong
+  side, so the war is usually decided in round 2 and, rule b, ends with it),
+  30 pilots, seed 843. `--stop-after-war` (W880) ends the run after the first
+  turn of the round that follows a war's end, so `--rounds 4
+  --stop-after-war` covers a whole decided war without playing on.
+  `--snapshots <dir>` (W880) copies the public export after every turn to
+  `<dir>/r<round>t<turn>` (website preview). The replay also checks the
+  orders, the stakes of the live turn, the stored sectors of every turn and
+  the island memory (W880 addenda). `--rounds`,
   `--turn-minutes` (at least 10, the server minimum), `--pilots`,
   `--start-turn` (shorter runs), `--keep` (keep the work directory and the
   database for a look afterwards).

@@ -23,7 +23,7 @@ Synthetic data only (pilots "TL..." with account ids 843001..). Nothing is
 sent anywhere but 127.0.0.1. Inputs are generated, never recorded.
 
 Why Python: the existing test clients (tools/gateway_client.py,
-tools/core_api_client.py) and the war simulation (meta_karte_sim.py) are
+tools/core_api_client.py) and the war simulation (meta_karte_hex_sim.py) are
 Python; the tool needs only the standard library, the "cryptography" package
 (Ed25519 tickets, certificates) and the PostgreSQL client programs. It drives
 the release binary from outside, exactly like a deployment, so it can also
@@ -33,7 +33,7 @@ Typical run (about 2 h 45 min for 2 rounds of 10-minute turns):
 
     python tools/timelapse.py --binary target/release/sbcampaign \
         --pg-bin "C:/Program Files/PostgreSQL/18/bin" \
-        --meta-sim ../SteelBattalion/orchestra/kampagne/werkzeuge/meta_karte_sim.py
+        --meta-sim ../SteelBattalion/orchestra/kampagne/werkzeuge/meta_karte_hex_sim.py
 
 See deploy/README.md, "Time lapse of a season".
 """
@@ -81,6 +81,12 @@ MAX_FILE = 262144
 US, RS = "\x1f", "\x1e"
 UNDERDOG_MAX = 1.2
 
+
+
+# W880: operation code words (src/campaign_core/operation.rs), for the export check (first pass only).
+CODE_WORDS = ["Ashfall", "Basalt", "Cobalt", "Drumfire", "Emberline", "Foxglove", "Graphite", "Halyard", "Ironbark",
+              "Jadeite", "Kittiwake", "Lodestone", "Meridian", "Nightjar", "Obsidian", "Pumice", "Quarry", "Rimfrost",
+              "Saltmarsh", "Tamarack", "Ullage", "Verdigris", "Wolfram", "Xenolith", "Yardarm", "Zephyr"]
 
 class SetupError(Exception):
     pass
@@ -430,6 +436,9 @@ out_dir = "{fwd(os.path.join(workdir, "public"))}"
 name_key = "{fwd(os.path.join(workdir, "public-name.key"))}"
 map_base = 1
 '''
+    if a.theatre_tables:
+        # W880 addendum 5: the game's theatre tables (operator's data file, never in the repository).
+        cfg += 'theatre_tables = "%s"\n' % fwd(os.path.abspath(a.theatre_tables))
     # The placeholder key of the export (32 random bytes). The server creates it itself on every
     # platform since W862; the tool writes it first so that the leak check knows the key.
     name_key = secrets.token_bytes(32)
@@ -710,6 +719,18 @@ def vt_entries(lst):
     return struct.pack("<H", len(lst)) + b"".join(struct.pack("<HI", t, s) for t, s in lst)
 
 
+def competition_ranks(rows):
+    """Ranks 1, 1, 3 of rows sorted by (points, kills) descending; None when unsorted."""
+    out, last = [], None
+    for i, r in enumerate(rows):
+        key = (int(r.get("points") or 0), int(r.get("kills") or 0))
+        if last is not None and key > last[0]:
+            return None
+        out.append(last[1] if last is not None and key == last[0] else i + 1)
+        last = (key, out[-1])
+    return out
+
+
 def parse_entries(p, off):
     n = struct.unpack_from("<H", p, off)[0]
     off += 2
@@ -742,8 +763,9 @@ class Run:
                        "bot_plans": 0, "bot_results": {}, "carry_chosen": 0, "award_claims": 0,
                        "award_claim_failed": 0, "cheater_battles": 0, "farmer_bot_battles": 0,
                        "api_errors": 0, "proto_errors": 0, "captures": 0, "captures_refused": 0}
-        self.war_state = None       # replay of the meta map: (war, owners {code: owner}, alive)
+        self.war_state = None       # W880 replay of the war: (war, sim Board, decided side or None, orders of the round)
         self.abs_turn = 0
+        self.played_turns = 0
         self.change_stats = []
         self.export_stats = []
         self.claims_before = {}
@@ -765,7 +787,7 @@ class Run:
     def build_roster(self):
         n = self.a.pilots
         shares = {"hsd": 0.40, "prf": 0.33, "rb": 0.27}
-        # HSD is clearly the strongest side, so the open war ends within the first round or two.
+        # HSD is clearly the strongest side, so the war is decided within the first rounds (W880: ends with that round).
         skill = {"hsd": 1.6, "prf": 1.0, "rb": 0.9}
         sides = []
         for s in SIDES:
@@ -1556,6 +1578,7 @@ class Run:
         # Recount the sector wins from the war tide (strict leader; RB not before turn 3).
         tides = self.pg.q("SELECT map, hsd, prf, rb FROM wartide WHERE round = %s", rnd)
         mywon, mypts = [0, 0, 0], [0, 0, 0]
+        myleaders = []
         for m, h, pf, rb in tides:
             idx = int(m) - 1
             if not ((turn - 1) * 3 <= idx < turn * 3):
@@ -1566,48 +1589,203 @@ class Run:
             for i in range(3):
                 if p[i] is not None:
                     mypts[i] += p[i]
-            vals = [x for x in p if x is not None]
+            lead = None
             for i in range(3):
                 if p[i] is not None and all(p[i] > p[j] for j in range(3) if j != i and p[j] is not None):
                     mywon[i] += 1
+                    lead = SIDES[i]
+            myleaders.append((idx, lead))
         mypossible = [3, 3, 3 if turn >= 3 else 0]
+        # W880 island memory: the stored sectors of the turn are the recount's leaders.
+        stored = [(int(a), b or None) for a, b in self.pg.q(
+            "SELECT s.sector, s.winner FROM meta.turn_sector s WHERE s.turn_end = (SELECT max(turn_end) FROM meta.turn "
+            "WHERE round = %s AND turn = %s) ORDER BY s.sector", rnd, turn)]
+        self.check("war r%dt%d island memory (meta.turn_sector)" % (rnd, turn), stored == sorted(myleaders),
+                   "server %s, recount %s" % (stored, sorted(myleaders)))
         self.check("war r%dt%d sector wins" % (rnd, turn), mywon == won and mypts == points and mypossible == possible,
                    "server won %s possible %s points %s, recount %s %s %s" % (won, possible, points, mywon,
                                                                             mypossible, mypts))
-        # Replay with meta_karte_sim.take_open.
+        # W880: replay with meta_karte_hex_sim.step (fields, k, front, rule b).
         if self.war_state is None or self.war_state[0] != war:
-            self.war_state = (war, dict(self.sim_start), list(SIDES))
-        _, owners, alive = self.war_state
-        comp = [s for s in SIDES if s in alive and possible[SIDES.index(s)] > 0]
-        rank = sorted(comp, key=lambda s: (-won[SIDES.index(s)] / possible[SIDES.index(s)],
-                                           -points[SIDES.index(s)], SIDES.index(s)))
+            self.war_state = (war, self.sim.Board(3), None, None)
+        _, board, decided, ords = self.war_state
+        if not decided and (turn == 1 or ords is None):
+            # W880 §8.2: the orders of the round from the board at its start.
+            ords = self.sim.orders(board)
         server_rank = (r[11] or "").split(",") if r[11] else []
-        change = None
-        if any(won[SIDES.index(s)] > 0 for s in comp) and rank:
-            reg = self.sim.take_open(owners, rank)
-            if reg:
-                change = (reg, owners[reg], rank[0])
-        server_change = None
-        if r[12]:
-            server_change = (self.region_code[r[12]], r[13] or "neu", r[14])
-        ok = server_rank == rank and server_change == change
-        self.check("war r%dt%d placement and change = meta_karte_sim.take_open" % (rnd, turn), ok,
-                   "server %s %s, sim %s %s" % (server_rank, server_change, rank, change))
-        if change:
-            reg, prev, to = change
-            owners[reg] = to
-            if reg in self.sim.HQ and self.sim.HQ[reg] == prev and prev in alive:
-                alive.remove(prev)
-        ended = len(alive) == 1 and all(v == alive[0] for v in owners.values())
-        self.check("war r%dt%d war_won" % (rnd, turn), (r[16] == "t") == ended, "server %s, replay %s" % (r[16], ended))
-        db_owners = {self.region_code[a]: (b or "neu") for a, b in self.pg.q("SELECT region, owner FROM meta.region WHERE war = %s", war)}
-        self.check("war r%dt%d owners" % (rnd, turn), db_owners == owners, "differ: %s" % {
-            k: (db_owners.get(k), owners.get(k)) for k in owners if db_owners.get(k) != owners.get(k)})
+        ex = self.pg.q("SELECT fields_due, frozen, war_ended FROM meta.turn WHERE round = %s AND turn = %s "
+                       "ORDER BY turn_end DESC LIMIT 1", rnd, turn)[0]
+        server_k, server_frozen, server_ended = int(ex[0]), ex[1] == "t", ex[2] == "t"
+        server_takes = [(self.region_code[a], b or "neu", c) for a, b, c in self.pg.q(
+            "SELECT k.region, k.from_side, k.to_side FROM meta.turn_take k JOIN meta.turn t USING (turn_end) "
+            "WHERE t.round = %s AND t.turn = %s AND t.turn_end = (SELECT max(turn_end) FROM meta.turn WHERE round = %s "
+            "AND turn = %s) ORDER BY k.seq", rnd, turn, rnd, turn)]
+        wonmap = dict(zip(SIDES, won))
+        ptsmap = dict(zip(SIDES, points))
+        if decided:
+            alive = [f for f in SIDES if board.total(f) > 0 and possible[SIDES.index(f)] > 0]
+            rank = sorted(alive, key=lambda f: (-won[SIDES.index(f)] / 3, -points[SIDES.index(f)], SIDES.index(f)))
+            k, log_ = 0, []
+            newly = None
+        else:
+            rank, k, log_ = self.sim.step(board, turn, wonmap, points=ptsmap, ords=ords)
+            newly = self.sim.holder(board)
+            decided = newly
+        ended = decided is not None and turn == TURNS_PER_ROUND
+        takes = [(reg, src, att) for reg, src, att in log_]
+        ok = server_rank == rank and server_k == k and server_takes == takes
+        self.check("war r%dt%d placement, k and fields = meta_karte_hex_sim.step" % (rnd, turn), ok,
+                   "server %s k=%d %s, sim %s k=%d %s" % (server_rank, server_k, server_takes, rank, k, takes))
+        self.check("war r%dt%d decided / frozen / ended (rule b)" % (rnd, turn),
+                   ((r[16] == "t") == (newly is not None)) and server_frozen == (k == 0 and self.war_state[2] is not None)
+                   and server_ended == ended,
+                   "server decided %s frozen %s ended %s, replay %s %s %s" % (r[16], server_frozen, server_ended, newly,
+                                                                       self.war_state[2] is not None, ended))
+        db = {self.region_code[a]: ((b or "neu"), [int(h), int(p), int(x), int(n)]) for a, b, h, p, x, n in self.pg.q(
+            "SELECT region, owner, hsd, prf, rb, neutral FROM meta.region WHERE war = %s", war)}
+        mine = {reg: (board.own[reg], [board.hexes[reg][f] for f in SIDES + ["neu"]]) for reg in board.hexes}
+        self.check("war r%dt%d board (fields and owners)" % (rnd, turn), db == mine, "differ: %s" % {
+            k2: (db.get(k2), mine.get(k2)) for k2 in mine if db.get(k2) != mine.get(k2)})
+        self.war_state = (war, board, decided, ords)
+        if newly:
+            self.events["wars_decided"] = self.events.get("wars_decided", 0) + 1
+            log("war %d decided by %s in round %d turn %d" % (war, newly, rnd, turn))
         if ended:
             self.events["wars_ended"] = self.events.get("wars_ended", 0) + 1
-            log("war %d won by %s in round %d turn %d" % (war, alive[0], rnd, turn))
+            log("war %d won by %s, ends with round %d" % (war, decided, rnd))
             self.war_state = None
-        self.last_war = (war, {s: sum(1 for v in owners.values() if v == s) for s in SIDES + ["neu"]}, rank, change)
+        self.last_war = (war, {s2: board.total(s2) for s2 in SIDES + ["neu"]}, rank, takes)
+
+    HIDDEN_SQL = ("(SELECT xuid FROM public.accounts WHERE banned "
+                  "UNION SELECT player_id FROM core.identity WHERE suspended)")
+
+    def leaderboard_problems(self, war_dir):
+        """W880 addendum 6: the leaderboard files against the database. Every
+        decided turn has its turn file (linked in index.json) whose sums equal
+        the leaderboard table and the booked battles; the war leaderboard has
+        every pilot of its turn files; the live files show the running turn."""
+        problems = []
+
+        def load(rel):
+            path = os.path.join(war_dir, rel)
+            if not os.path.exists(path):
+                problems.append("leaderboard %s missing" % rel)
+                return None
+            j = json.load(open(path, encoding="utf-8"))
+            if j.get("schema") != 2 or j.get("kind") != "leaderboard":
+                problems.append("%s is not a leaderboard" % rel)
+            return j
+
+        def all_pages(rel):
+            rows, j = [], load(rel)
+            first = j
+            while j is not None:
+                rows.extend(j.get("pilots") or [])
+                nxt = j.get("next")
+                j = load(nxt) if nxt else None
+            if first is not None and len(rows) != first.get("pilots_total"):
+                problems.append("%s: %d rows, pilots_total %s" % (rel, len(rows), first.get("pilots_total")))
+            return first, rows
+
+        idx = json.load(open(os.path.join(war_dir, "index.json"), encoding="utf-8"))
+        links = {(r["round"], t["turn"]): t.get("leaderboard") for r in idx.get("rounds") or [] for t in r.get("turns") or []}
+        cur = idx.get("current")
+        decided = self.pg.q("SELECT round, turn, war, pilots FROM meta.turn ORDER BY turn_end")
+        war_sum = [0, 0, 0]
+        for rnd, turn, war, stored in decided:
+            rnd, turn = int(rnd), int(turn)
+            if stored != "t":
+                problems.append("round %d turn %d: pilots not stored" % (rnd, turn))
+                continue
+            rel = links.get((rnd, turn))
+            if not rel:
+                problems.append("round %d turn %d: no leaderboard link" % (rnd, turn))
+                continue
+            head, rows = all_pages(rel)
+            if head is None:
+                continue
+            got = [sum(int(r.get(k) or 0) for r in rows) for k in ("points", "kills", "battles")]
+            want = self.pg.q(
+                "SELECT (SELECT coalesce(sum(stat4), 0) FROM public.leaderboard WHERE round = %s AND turn = %s"
+                " AND xuid NOT IN " + self.HIDDEN_SQL + "),"
+                " (SELECT coalesce(sum(stat3), 0) FROM public.leaderboard WHERE round = %s AND turn = %s"
+                " AND xuid NOT IN " + self.HIDDEN_SQL + "),"
+                " (SELECT count(*) FROM public.gateway_result g WHERE g.kind = 'user_points' AND g.applied_at IS NOT NULL"
+                " AND g.annulled_at IS NULL AND g.round = %s AND g.turn = %s AND g.player_id NOT IN " + self.HIDDEN_SQL +
+                " AND NOT EXISTS (SELECT 1 FROM core.identity i WHERE i.identity_id = g.identity_id AND i.suspended))",
+                rnd, turn, rnd, turn, rnd, turn)[0]
+            if got != [int(v) for v in want]:
+                problems.append("turn file r%dt%d sums %s, database %s" % (rnd, turn, got, want))
+            if str(war) == str(cur):
+                war_sum = [a + b for a, b in zip(war_sum, got)]
+        if cur is not None:
+            head, rows = all_pages("%s/leaderboard.json" % cur)
+            if head is not None:
+                got = [sum(int(r.get(k) or 0) for r in rows) for k in ("points", "kills", "battles")]
+                if got != war_sum:
+                    problems.append("war %s leaderboard sums %s, turn files %s" % (cur, got, war_sum))
+                if head.get("pilot_weeks") != head.get("weeks"):
+                    problems.append("war %s: pilot_weeks %s of %s" % (cur, head.get("pilot_weeks"), head.get("weeks")))
+                # W880 addendum 7: competition ranks (1, 1, 3) by kill points and
+                # kills, overall and per side (side_rank).
+                if [r.get("rank") for r in rows] != competition_ranks(rows):
+                    problems.append("war %s ranks not the competition ranks of points, kills" % cur)
+                for side in ("hsd", "prf", "rb"):
+                    mine = [r for r in rows if r.get("side") == side]
+                    if [r.get("side_rank") for r in mine] != competition_ranks(mine):
+                        problems.append("war %s side_rank of %s not the competition ranks" % (cur, side))
+        live = idx.get("live") or {}
+        if live.get("turn"):
+            j = load(live["turn"])
+            if j is not None and not j.get("live"):
+                problems.append("live turn file not marked live")
+        return problems
+
+    def w880_export_problems(self, w, top):
+        """W880 addenda: operation (code word, orders), live stakes and the island memory against the replay
+        (meta_karte_hex_sim.orders / stakes) and meta.turn_sector."""
+        out = []
+        sim = self.sim
+        live = w.get("live")
+        op = w.get("operation")
+        if live and op:
+            word = op.get("name")
+            if not (isinstance(word, str) and 1 <= len(word) <= 24 and not word.startswith("Operation")):
+                out.append("operation name %r is not a code word" % word)
+            if live.get("operation") != word:
+                out.append("live.operation %r != operation.name %r" % (live.get("operation"), word))
+            if self.war_state and self.war_state[0] == w["war"]["number"]:
+                _, board, decided, ords = self.war_state
+            else:
+                board, decided, ords = sim.Board(3), None, None
+            if live["turn"] == 1 or ords is None:
+                ords = {} if decided else sim.orders(board)
+            want = sorted((f, z, t) for f, (z, t) in ords.items())
+            got = sorted((o["side"], self.region_code[o["zone"]], o["from_turn"]) for o in op.get("orders", [])
+                         if o["kind"] == "attack")
+            if not decided and want != got:
+                out.append("orders %s != replay %s" % (got, want))
+            st = [] if decided else sim.stakes(ords, board, live["turn"])
+            got_st = [s2["attacker"] for s2 in live.get("stakes", [])]
+            if got_st != st:
+                out.append("live.stakes %s != replay %s" % (got_st, st))
+            for s2 in live.get("stakes", []):
+                if self.region_code[s2["zone"]] != ords[s2["attacker"]][0]:
+                    out.append("stake zone %s is not the order of %s" % (s2["zone"], s2["attacker"]))
+        if os.path.exists(top):
+            j = json.load(open(top, encoding="utf-8"))
+            isl = j.get("island") or {}
+            rounds = {int(x[0]) for x in self.pg.q("SELECT DISTINCT round FROM meta.turn")}
+            rounds.add(int(j["period"]["round"]))
+            if isl.get("landings") != len(rounds):
+                out.append("island.landings %s != %d operations" % (isl.get("landings"), len(rounds)))
+            fought = sum(x["fought"] for x in isl.get("sectors", []))
+            n = int(self.pg.q("SELECT count(*) FROM meta.turn_sector")[0][0])
+            if fought != n or len(isl.get("sectors", [])) != 24:
+                out.append("island fought %d != %d stored sectors" % (fought, n))
+            if j["period"].get("operation") != CODE_WORDS[(len(rounds) - 1) % 26]:
+                out.append("period.operation %r" % j["period"].get("operation"))
+        return out
 
     def check_purchases(self, rnd, turn):
         rows = self.pg.q(
@@ -1753,6 +1931,10 @@ class Run:
             self.check("export r%dt%d" % (rnd, turn), False, out)
             return
         base = os.path.join(self.a.workdir, "public")
+        if self.a.snapshots:
+            # W880: the export as it stands after this turn (website preview).
+            import shutil
+            shutil.copytree(base, os.path.join(self.a.snapshots, "r%dt%d" % (rnd, turn)), dirs_exist_ok=True)
         problems = []
         files = 0
         biggest = 0
@@ -1789,6 +1971,13 @@ class Run:
             j = json.load(open(top, encoding="utf-8"))
             if j.get("schema") != 1:
                 problems.append("schema 1 file has schema %s" % j.get("schema"))
+            # W880 addendum 5: the theatre map with the tables, null without them.
+            maps = [j.get("theatre")] + [t.get("theatre") for t in j.get("turns") or []]
+            if self.a.theatre_tables:
+                if not all(isinstance(m, dict) and len(m.get("owners") or []) == 103 for m in maps):
+                    problems.append("theatre map missing or not 103 fields")
+            elif any(m is not None for m in maps):
+                problems.append("theatre map without tables")
         idx = os.path.join(base, CAMPAIGN_ID, "war", "index.json")
         if not os.path.exists(idx):
             problems.append("war/index.json missing")
@@ -1801,8 +1990,14 @@ class Run:
                 db = {a: b for a, b in self.pg.q("SELECT region, owner FROM meta.region WHERE war = %s", cur)}
                 if w.get("owners") != db:
                     problems.append("war %s owners differ from meta.region" % cur)
+                dbf = {a: {"hsd": int(h), "prf": int(p), "rb": int(x), "neutral": int(n)} for a, h, p, x, n in self.pg.q(
+                    "SELECT region, hsd, prf, rb, neutral FROM meta.region WHERE war = %s", cur)}
+                if w.get("fields") != dbf:
+                    problems.append("war %s fields differ from meta.region" % cur)
+                problems.extend(self.w880_export_problems(w, top))
             else:
                 problems.append("war/%s/war.json missing" % cur)
+        problems.extend(self.leaderboard_problems(os.path.join(base, CAMPAIGN_ID, "war")))
         if turn == TURNS_PER_ROUND:
             arch = [n for n in os.listdir(os.path.join(base, CAMPAIGN_ID, "war", "rounds"))] if os.path.isdir(
                 os.path.join(base, CAMPAIGN_ID, "war", "rounds")) else []
@@ -1907,10 +2102,14 @@ class Run:
             side_mean["hsd"] >= (side_mean[s] or 0) for s in SIDES), "%s" % side_mean)
         # War.
         if self.sim is not None:
-            # Expected only for a whole season of two rounds or more (HSD takes one region per turn at best).
-            played = self.a.rounds * TURNS_PER_ROUND - self.a.start_turn + 1
-            self.check("war: at least one war ended", ev.get("wars_ended", 0) >= 1 or played < 2 * TURNS_PER_ROUND,
-                       "%d ended" % ev.get("wars_ended", 0))
+            # Expected only for a whole season of two rounds or more (W880: HSD takes 1 or 3 fields per turn,
+            # 24 to take; the war ends with the round of its decision).
+            played = self.played_turns
+            self.check("war: at least one war decided", ev.get("wars_decided", 0) >= 1 or played < 2 * TURNS_PER_ROUND,
+                       "%d decided" % ev.get("wars_decided", 0))
+            self.check("war: every decided war ended with its round", ev.get("wars_ended", 0) >= ev.get("wars_decided", 0)
+                       - (1 if self.war_state and self.war_state[2] else 0), "%d decided, %d ended" % (
+                           ev.get("wars_decided", 0), ev.get("wars_ended", 0)))
         # Rounds and carry-over.
         if self.a.rounds >= 2:
             self.check("carry-over chosen over the Core API", ev["carry_chosen"] > 0, "%d choices" % ev["carry_chosen"])
@@ -1920,7 +2119,8 @@ class Run:
                    "%d protocol, %d Core API" % (ev["proto_errors"], ev["api_errors"]))
         errs = self.server_log_errors()
         self.check("server log without errors", not errs, "; ".join(errs[:4]))
-        farm_turns = self.a.rounds - (1 if self.a.start_turn > 4 else 0)
+        # The farm plays in turn 4 of every round (W880: a run may stop early, --stop-after-war).
+        farm_turns = sum(1 for m in self.metrics if m["turn"] == 4)
         want = self.a.bot_cap + 1
         self.check("farmer ran his bot farm", ev["farmer_bot_battles"] >= want * farm_turns or self.a.farm_battles < want,
                    "%d bot-only battles in %d farm turns" % (ev["farmer_bot_battles"], farm_turns))
@@ -1952,8 +2152,8 @@ def load_sim(path):
     if not path:
         return None
     if not os.path.exists(path):
-        raise SetupError("meta_karte_sim.py not found: %s" % path)
-    spec = importlib.util.spec_from_file_location("meta_karte_sim", path)
+        raise SetupError("meta_karte_hex_sim.py not found: %s" % path)
+    spec = importlib.util.spec_from_file_location("meta_karte_hex_sim", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -1980,11 +2180,16 @@ def main():
                     help="[campaign] bot_only_battles_per_turn (rule 6; 1 so that the farm passes it in a short turn)")
     ap.add_argument("--farm-battles", type=int, default=2, help="bot-only battles of the farmer in turn 4 (cap + 1)")
     ap.add_argument("--checks-mode", default="enforce", choices=["observe", "enforce"])
-    ap.add_argument("--meta-sim", help="path of meta_karte_sim.py (Steelbound orchestra/kampagne/werkzeuge)")
+    ap.add_argument("--meta-sim", help="path of meta_karte_hex_sim.py (Steelbound orchestra/kampagne/werkzeuge)")
+    ap.add_argument("--stop-after-war", action="store_true",
+                    help="W880: stop after the round in which a war ended (the next war's first turn included)")
     ap.add_argument("--vt-doc", help="LOC_BOTS_VT_WAFFEN_DATEN.md for real VT values (default: synthetic values)")
     ap.add_argument("--workdir", help="work directory (default: a new temporary directory, deleted at the end)")
     ap.add_argument("--keep", action="store_true", help="keep the work directory and the database")
     ap.add_argument("--report", help="write the report (JSON) to this file")
+    ap.add_argument("--snapshots", help="W880: copy the public export after every turn to <dir>/r<round>t<turn>")
+    ap.add_argument("--theatre-tables", help="W880: data file with the game's theatre tables (tools/theatre_tables.py); "
+                    "the export must then carry the theatre map, without it theatre is null")
     a = ap.parse_args()
     if not 20 <= a.pilots <= 40:
         ap.error("--pilots must be 20..40")
@@ -2026,13 +2231,17 @@ def main():
         if sim is not None:
             import json as _j
             regions = _j.load(open(os.path.join(REPO, "src", "campaign_core", "meta_hai_shi_dao.json"), encoding="utf-8"))["regions"]
-            code_of = {v: k for k, v in sim.NAMES.items()}
-            run.region_code = {r["id"]: code_of[r["name"]] for r in regions}
-            run.sim_start = {run.region_code[r["id"]]: (r.get("start") or "neu") for r in regions}
+            # The map order is the tool's ORDER (test meta_map_region_order_is_the_tools_order).
+            run.region_code = {r["id"]: sim.ORDER[i] for i, r in enumerate(regions)}
         run.build_roster()
         pg.psql(["-c", "SELECT pg_stat_statements_reset()"])
+        stop_at = None
         for rnd in range(1, a.rounds + 1):
+            if stop_at and (rnd, 1) > stop_at:
+                break
             for turn in range(a.start_turn if rnd == 1 else 1, TURNS_PER_ROUND + 1):
+                if stop_at and (rnd, turn) > stop_at:
+                    break
                 run.abs_turn = (rnd - 1) * TURNS_PER_ROUND + turn
                 # Wait for the turn's settings row (the service writes it at the change).
                 while True:
@@ -2047,6 +2256,11 @@ def main():
                 change = run.wait_change(rnd, turn, end)
                 run.change_stats.append(change)
                 run.checks_after_turn(rnd, turn, change)
+                run.played_turns += 1
+                if a.stop_after_war and stop_at is None and run.events.get("wars_ended", 0) > 0:
+                    # W880: the war ended with this round; play the first turn of the next war, then stop.
+                    stop_at = (rnd + 1, 1)
+                    log("a war ended: the run stops after round %d turn 1" % (rnd + 1))
         run.final_checks()
         code = 0 if all(ok for _, ok, _ in run.results) else 1
     except SetupError as e:

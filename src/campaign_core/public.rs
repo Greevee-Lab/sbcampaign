@@ -133,6 +133,12 @@ pub struct PublicConfig {
     pub side_names: [String; 3],
     /// Length of one turn (`[campaign] turn_minutes`, default one week).
     pub turn_length: Duration,
+    /// W880: data file with the game's theatre tables (`theatre_tables`,
+    /// outside the repository; see `theatre`).
+    pub theatre_tables: PathBuf,
+    /// The tables once loaded ([`PublicConfig::load_theatre`]); `None`: no
+    /// `theatre` result in the export.
+    pub theatre: Option<std::sync::Arc<super::theatre::Tables>>,
 }
 
 /// W835 (schema 1, additive): a battle entry whose stats were not booked for
@@ -243,8 +249,27 @@ impl PublicConfig {
             sector_names,
             side_names,
             turn_length: super::turn::turn_length(turn_minutes),
+            theatre_tables: PathBuf::from(
+                text(p, "theatre_tables", 200)?.unwrap_or(super::theatre::DEFAULT_PATH.into()),
+            ),
+            theatre: None,
             campaign,
         })
+    }
+
+    /// W880: read the theatre tables (once per export run); a missing or
+    /// wrong file is logged and leaves the export without `theatre`.
+    pub fn load_theatre(&mut self) {
+        self.theatre = super::theatre::load_for_export(&self.theatre_tables);
+    }
+
+    /// W880: the theatre map for war influence `inf` in turn `turn`
+    /// (`{"owners": [side or null per field]}`), `None` without tables.
+    pub fn theatre_json(&self, inf: [i64; 3], turn: i16) -> Option<Value> {
+        let t = self.theatre.as_deref()?;
+        let in_war = [true, true, turn >= RB_START_TURN];
+        let own = super::theatre::owners(t, inf, in_war);
+        Some(json!({"owners": own.iter().map(|o| o.map(|s| SIDES[s])).collect::<Vec<_>>()}))
     }
 
     pub fn out_file(&self) -> PathBuf {
@@ -384,6 +409,75 @@ pub struct Snapshot {
     pub season_pilots: Vec<SeasonPilot>,
     /// W875: the war sums of every war (hidden players left out).
     pub war_pilots: Vec<WarEntry>,
+    /// W880: number of the running operation over the whole campaign
+    /// instance (`operation::Operations`; also the landing counter). Always
+    /// set when the meta level could be read (the running round counts even
+    /// before its first decided turn); None only when reading it failed
+    /// (`meta_extras`, logged), then `period.operation` and `island` are null.
+    pub operation: Option<i32>,
+    /// W880: island memory, the 24 sectors over all operations
+    /// (`meta_store::island`).
+    pub island: Vec<super::meta_store::SectorMemory>,
+}
+
+/// W880 (KRIEG_UND_KAMPAGNE.md 8.5/8.7): the island memory. `landings`:
+/// operations so far, the running one included ("the 9th landing on Hai
+/// Shi Dao"); per sector over all operations: fights, wins per side, the
+/// latest winner and its streak (`id` = `sectors[].index`, the name is
+/// there). Null when the meta level could not be read (`meta_extras`).
+fn island_json(snap: &Snapshot) -> Value {
+    let Some(landings) = snap.operation else { return Value::Null };
+    let sectors: Vec<Value> = snap
+        .island
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.sector,
+                "fought": m.fought,
+                "wins": {"hsd": m.wins[0], "prf": m.wins[1], "rb": m.wins[2]},
+                "last": m.last.map(|s| SIDES[s]),
+                "streak": m.streak,
+            })
+        })
+        .collect();
+    json!({"landings": landings, "sectors": sectors})
+}
+
+/// W880: number of the running operation and the island memory of the meta
+/// campaign for the snapshot. Review 13.12.: a failure of the meta level is
+/// logged and leaves both empty (`operation` null, `island` empty) instead of
+/// failing the whole schema 1 export; a savepoint keeps the snapshot
+/// transaction usable afterwards.
+pub(super) async fn meta_extras(
+    c: &mut sqlx::PgConnection,
+    round: i16,
+    turn: i16,
+) -> (Option<i32>, Vec<super::meta_store::SectorMemory>) {
+    if let Err(e) = sqlx::query("SAVEPOINT meta_extras").execute(&mut *c).await {
+        eprintln!("public export: operation and island left empty (savepoint: {e})");
+        return (None, Vec::new());
+    }
+    let got = async {
+        let (ops, season) = super::meta_store::operations(&mut *c, round, turn).await?;
+        let island = super::meta_store::island(&mut *c).await?;
+        Ok::<_, super::meta_store::MetaError>((ops.number(season, round), island))
+    }
+    .await;
+    match got {
+        Ok(v) => {
+            if let Err(e) = sqlx::query("RELEASE SAVEPOINT meta_extras").execute(&mut *c).await {
+                eprintln!("public export: release of the meta savepoint failed: {e}");
+            }
+            v
+        }
+        Err(e) => {
+            eprintln!("public export: operation and island left empty (meta level: {e})");
+            if let Err(e) = sqlx::query("ROLLBACK TO SAVEPOINT meta_extras").execute(&mut *c).await {
+                eprintln!("public export: rollback to the meta savepoint failed: {e}");
+            }
+            (None, Vec::new())
+        }
+    }
 }
 
 /// Players that never appear: banned accounts and players with a suspended identity.
@@ -705,8 +799,12 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
             name_held,
         })
         .collect();
+    // W880: operation number and island memory (meta campaign, read only).
+    let (operation, island) = meta_extras(&mut tx, period.round, period.turn).await;
     tx.rollback().await?;
     Ok(Snapshot {
+        operation,
+        island,
         now,
         period,
         standings,
@@ -1120,6 +1218,33 @@ pub fn build_all(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) 
     build_doc(cfg, snap, names, true)
 }
 
+/// Everyone who may appear in a document built from `snap` (in the order the
+/// placeholder numbers are assigned; duplicates possible).
+pub fn snapshot_players(snap: &Snapshot) -> Vec<Uuid> {
+    let mut everyone: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
+    everyone.extend(snap.battles.iter().map(|b| b.player));
+    everyone.extend(snap.turn_rows.iter().map(|r| r.player));
+    everyone.extend(snap.pilot_battles.iter().map(|b| b.player));
+    everyone.extend(snap.match_rows.iter().map(|b| b.player));
+    everyone.extend(snap.season_pilots.iter().map(|p| p.player));
+    everyone.extend(snap.war_pilots.iter().map(|w| w.pilot.player));
+    everyone
+}
+
+/// W880 addendum 7: the players a round archive can name (`meta.public_file`):
+/// those of the parts `meta_export::build_round` takes from the document of
+/// [`build_for_archive`] (the round's leaderboards, its matches and the best
+/// pilot of each turn). Not the season's or the war's pilots of the
+/// profiles: an archive has none.
+pub fn archive_players(snap: &Snapshot) -> Vec<Uuid> {
+    let mut p: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
+    p.extend(snap.turn_rows.iter().map(|r| r.player));
+    p.extend(snap.match_rows.iter().map(|b| b.player));
+    p.sort();
+    p.dedup();
+    p
+}
+
 /// Security review W875: the document of a finished round for its archive
 /// (`meta_export`). No profiles outside the list (`profiles[]` stays empty):
 /// the archive keeps none of them, so they must not take the room of its
@@ -1136,14 +1261,7 @@ fn build_doc(
 ) -> (Value, Vec<(String, Value)>) {
     let period = &snap.period;
     // Placeholder numbers for everyone who may appear, before any is used.
-    let mut everyone: Vec<Uuid> = snap.standings.iter().map(|s| s.player).collect();
-    everyone.extend(snap.battles.iter().map(|b| b.player));
-    everyone.extend(snap.turn_rows.iter().map(|r| r.player));
-    everyone.extend(snap.pilot_battles.iter().map(|b| b.player));
-    everyone.extend(snap.match_rows.iter().map(|b| b.player));
-    everyone.extend(snap.season_pilots.iter().map(|p| p.player));
-    everyone.extend(snap.war_pilots.iter().map(|w| w.pilot.player));
-    names.assign(&everyone);
+    names.assign(&snapshot_players(snap));
     let minute = |t: DateTime<Utc>| ts(t - chrono::Duration::seconds(t.timestamp().rem_euclid(60)));
     // Everyone has a number now: read-only from here on.
     let names: &Placeholders = names;
@@ -1517,6 +1635,8 @@ fn build_doc(
                 "battles": battles_t,
                 "war_points": {"hsd": wp[0], "prf": wp[1], "rb": wp[2]},
                 "influence": {"hsd": inf[0], "prf": inf[1], "rb": inf[2]},
+                // W880: the theatre map after the turn (absent without the game's tables).
+                "theatre": cfg.theatre_json(inf, t),
                 "pilot": pilot,
                 "closest": close.map(|(i, l, g, m)| json!({"sector": i, "leader": l.map(|l| SIDES[l]), "gap": g, "margin": m})),
             });
@@ -1686,6 +1806,9 @@ fn build_doc(
         "campaign": {"id": cfg.campaign, "name": cfg.name, "season": cfg.season},
         "period": {
             "round": period.round,
+            // W880: every round is an operation; the code word only ("Ashfall"),
+            // counted over all rounds of the campaign instance.
+            "operation": snap.operation.and_then(super::operation::code_word),
             "turn": period.turn,
             "turns_per_round": TURNS_PER_ROUND,
             "turn_minutes": turn_minutes,
@@ -1693,7 +1816,10 @@ fn build_doc(
             "turn_ends_at": ts(period.ends_at),
         },
         "sides": sides,
+        // W880: the theatre map as it stands (`null` without the game's tables).
+        "theatre": cfg.theatre_json(infl, period.turn),
         "sectors": sectors,
+        "island": island_json(snap),
         "leaderboards": boards,
         "pilots": pilots,
         // W875: profiles of pilots outside `pilots[]` (season, war leaderboards).
@@ -1989,7 +2115,8 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), String> {
 /// `sbcampaign <config> --public-export`: collect, build, write. Exit code != 0 on any error;
 /// the previous file then stays as it was.
 pub async fn run(pool: &PgPool, root: &toml::Table) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = PublicConfig::from_toml(root)?;
+    let mut cfg = PublicConfig::from_toml(root)?;
+    cfg.load_theatre();
     let key = load_or_create_key(&cfg.name_key)?;
     let snap = collect(pool, &cfg, None).await?;
     let mut names = Placeholders::new(&key, &cfg.season);
