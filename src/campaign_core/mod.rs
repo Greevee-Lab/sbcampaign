@@ -97,6 +97,8 @@ mod w852_tests;
 #[cfg(test)]
 mod w865_tests;
 #[cfg(test)]
+mod w910_tests;
+#[cfg(test)]
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;
