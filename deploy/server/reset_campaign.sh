@@ -103,9 +103,10 @@ if $accounts; then
 fi
 
 # ---- new database ---------------------------------------------------------------
-exists=$(psql_on postgres -At -c "SELECT count(*) FROM pg_database WHERE datname = '$new'")
-if [ "$exists" = 0 ]; then
-  createdb "$new" || { echo "could not create $new: create it as admin (createdb -O <service role> $new), then run again" >&2; exit 2; }
+# Exists when a connection works (no connection to another database: the
+# role may only be allowed its own databases in pg_hba.conf).
+if ! psql_new -At -c "SELECT 1" >/dev/null 2>&1; then
+  createdb "$new" || { echo "could not create or reach $new: create it as admin (createdb -O <service role> $new) and allow the role in pg_hba.conf, then run again" >&2; exit 2; }
   echo "$new: created"
 fi
 tables=$(psql_new -At -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')")

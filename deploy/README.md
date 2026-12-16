@@ -389,6 +389,8 @@ reset_campaign.sh --no-accounts <new-db>     # complete restart
 - `<new-db>` must be new (it is created when the role may create
   databases, otherwise the admin creates it empty first:
   `createdb -O steelcore <new-db>`); a database with tables is refused.
+  The service role must be able to connect to both databases (a
+  `pg_hba.conf` line per database name would need the new names too).
 - Full schema of the release plus the pre-season seed
   (`migrate.sh <new-db> sql/fork/preseason.sql`).
 - Accounts = the core tables `core.player`, `core.identity`,
