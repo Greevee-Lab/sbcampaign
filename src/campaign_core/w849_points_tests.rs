@@ -275,8 +275,10 @@ async fn db_w849_trade_moves_supply_points() {
         checks::set_sp(&mut p, sp);
         p
     };
-    assert_eq!(checks::check_save(&pool, &c, a, &pilot(20_000), now).await.unwrap(), SaveCheck::Baseline);
-    assert_eq!(checks::check_save(&pool, &c, b, &pilot(5_000), now).await.unwrap(), SaveCheck::Baseline);
+    // Accounts of 20 000 and 5 000 (W919: a first save no longer sets them).
+    for (p, sp) in [(a, 20_000i64), (b, 5_000)] {
+        sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, $2)").bind(p).bind(sp).execute(&pool).await.unwrap();
+    }
     let bound = |p: Uuid| {
         let pool = pool.clone();
         async move { sqlx::query_scalar::<_, i64>("SELECT bound FROM sp_account WHERE player_id = $1").bind(p).fetch_one(&pool).await.unwrap() }

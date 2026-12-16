@@ -236,7 +236,7 @@ async fn db_sp_account_honest_and_manipulated() {
     let created = checks::check_new_pilot(&pool, &c, me, pilot_with(99_999)).await.unwrap();
     assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
     assert_eq!(audits(&pool, me, "sp_new_pilot").await, 1);
-    assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Baseline);
+    assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Ok, "W919 S1: the first save is checked against the start value");
 
     // Honest: 5 000 + 9 000 pay; the save waits for the battle, then fits.
     let check = battle_with_save(&pool, &c, round, 1, me, foe, t0, 14_000).await;
@@ -275,7 +275,7 @@ async fn db_purchase_checks() {
     let me = pl(round, 41);
     account(&pool, me, "hsd", 5_000).await;
     let now = Utc::now();
-    assert_eq!(save(&pool, &c, me, 5_000, now).await, SaveCheck::Baseline);
+    assert_eq!(save(&pool, &c, me, 5_000, now).await, SaveCheck::Ok);
     let turn: i16 = sqlx::query_scalar("SELECT turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(&pool).await.unwrap();
     // W829: shop.cost is in hundreds of supply points (the game charges cost x 100).
     let (ty, cost): (i16, i32) = sqlx::query_as("SELECT \"type\", cost FROM shop WHERE faction = 'hsd' AND turn <= $1 AND cost * 100 <= 5000 ORDER BY cost DESC LIMIT 1")

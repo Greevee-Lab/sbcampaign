@@ -349,3 +349,189 @@ async fn db_w919_purchase_over_the_account_refused_and_audited() {
 
     tx.rollback().await.unwrap();
 }
+
+// ---- Nachtrag 1 (review 16.12.): M1, S1, K1, NewUserInfo again, S2 -------------------
+
+async fn actions(c: &mut PgConnection, player: Uuid) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT action, outcome FROM audit_log WHERE source = 'server-checks' AND player_id = $1 ORDER BY audit_id")
+        .bind(player)
+        .fetch_all(&mut *c)
+        .await
+        .unwrap()
+}
+
+fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter().map(|(a, o)| (a.to_string(), o.to_string())).collect()
+}
+
+/// M1: VtAdd without an account (login, side chosen, NewUserInfo skipped).
+/// Before, nothing was compared, audited or booked, so VtAdd in a loop
+/// handed out anything. Now the account is opened with the start value
+/// (audited `sp_account_missing`): in `enforce` two Blades (9 200) are
+/// refused, one (4 600) goes through and is booked, and the next one is
+/// refused because the pilot has a VT now (no floor, K1). In `observe` the
+/// same is handed out and audited.
+#[tokio::test]
+async fn db_w919_purchase_without_account() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = W821_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    isolate(c).await;
+    set_turn(c, 9919, 4, utc(2099, 1, 5, 6, 0)).await;
+    let now = Utc::now();
+    let run = u64::from(super::integration_tests::account());
+    let player = |n: u64| Uuid::from_u64_pair(0x5739_3139_4D31_0000 | n, run);
+
+    // enforce (restart modes)
+    let (a, (mut cl, _peer)) = (player(1), client(player(1), Faction::Prf));
+    let r = checks::add_vts(c, &rules_with(RESTART), &mut cl, vec![6, 6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (economy::VT_ADD_REFUSED, vec![]));
+    assert_eq!(bound(c, a).await, 5_000, "opened with the start value");
+    let r = checks::add_vts(c, &rules_with(RESTART), &mut cl, vec![6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (0, vec![6]));
+    assert_eq!(bound(c, a).await, 400);
+    let r = checks::add_vts(c, &rules_with(RESTART), &mut cl, vec![6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (economy::VT_ADD_REFUSED, vec![]), "a VT in the garage: no floor of 5 000 any more");
+    assert_eq!(handed_out(c, a).await, 1);
+    assert_eq!(
+        actions(c, a).await,
+        pairs(&[("sp_account_missing", "enforce"), ("purchase_refused", "enforce"), ("purchase_refused", "enforce")])
+    );
+    assert_eq!(outcomes(c, a, "price_not_covered price 4600").await, ["enforce"]);
+
+    // observe: handed out, audited, booked.
+    let (b, (mut cl, _peer)) = (player(2), client(player(2), Faction::Prf));
+    let observe = Modes { purchase: Mode::Observe, ..RESTART };
+    let r = checks::add_vts(c, &rules_with(observe), &mut cl, vec![6, 6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (0, vec![6, 6]));
+    assert_eq!(actions(c, b).await, pairs(&[("sp_account_missing", "observe"), ("purchase_refused", "observe")]));
+    assert_eq!(bound(c, b).await, 0);
+
+    tx.rollback().await.unwrap();
+}
+
+/// K1: the floor of 5 000 applies only while the pilot has no VT on his
+/// side (game `0x117EA0`): an account of 0 buys up to 5 000 with an empty
+/// garage (a VT on the other side does not count); with a VT on his side
+/// the next purchase is checked against the account alone.
+#[tokio::test]
+async fn db_w919_floor_only_without_vt() {
+    let Some(pool) = test_pool().await else { return };
+    let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
+    let round = own_round();
+    let me = pl(round, 61);
+    let now = Utc::now();
+    account(&pool, me, "hsd", 0).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(me).execute(&pool).await.unwrap();
+    let garage = |ty: i16, n: i64, side: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction) VALUES ($1, $2, $3, $4::faction)")
+                .bind(ty)
+                .bind(4_200_000_000 + i64::from(round) * 100 + n)
+                .bind(me)
+                .bind(side)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let (ty, price) = cheap_vt(&pool).await;
+    garage(ty as i16, 1, "prf").await;
+    assert_eq!(checks::check_purchase(&pool, &c, me, Faction::Hsd, &[ty], now).await.unwrap(), PurchaseCheck::Ok { price });
+    checks::purchase_done(&pool, &c, me, price).await.unwrap();
+    garage(ty as i16, 2, "hsd").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(bound(&mut conn, me).await, checks::FLOOR_SP - price);
+    // Within the old floor of 5 000, above the account.
+    let k = (checks::FLOOR_SP / price) as usize;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; k], now).await.unwrap(),
+        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+    );
+}
+
+/// S1: SetUserInfo without NewUserInfo. The account starts with the start
+/// value, not with the reported one: in the restart modes 99 999 are
+/// corrected to 5 000 (audited by the start value check) and a purchase
+/// above 5 000 is refused. With `start_sp` and `save` in `observe` both
+/// audit and the value stays. A first save at most the start value fits.
+#[tokio::test]
+async fn db_w919_save_without_new_pilot() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let now = Utc::now();
+    let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
+    let me = pl(round, 62);
+    account(&pool, me, "hsd", 0).await;
+    assert_eq!(save(&pool, &c, me, 99_999, now).await, SaveCheck::OverBound { reported: 99_999, allowed: checks::START_SP });
+    assert_eq!(stored_sp(&pool, me).await, checks::START_SP);
+    let (ty, price) = cheap_vt(&pool).await;
+    let n = (checks::START_SP / price + 1) as usize;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
+        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+    );
+    assert_eq!(rows(&pool, me).await, pairs(&[("sp_new_pilot", "enforce"), ("purchase_refused", "enforce")]));
+
+    let o = ServerChecks { modes: Modes::all(Mode::Observe), ..c.clone() };
+    let you = pl(round, 63);
+    account(&pool, you, "hsd", 0).await;
+    assert_eq!(save(&pool, &o, you, 99_999, now).await, SaveCheck::OverBound { reported: 99_999, allowed: checks::START_SP });
+    assert_eq!(stored_sp(&pool, you).await, 99_999);
+    assert_eq!(rows(&pool, you).await, pairs(&[("sp_new_pilot", "observe"), ("sp_over_bound", "observe")]));
+
+    let honest = pl(round, 64);
+    account(&pool, honest, "hsd", 0).await;
+    assert_eq!(save(&pool, &c, honest, 4_000, now).await, SaveCheck::Ok);
+    assert!(rows(&pool, honest).await.is_empty());
+}
+
+/// NewUserInfo again over a living pilot (his garage stays) does not raise
+/// his account to the start value (audited `sp_new_pilot_living`); after
+/// DelUserInfo a new pilot starts with the start value again.
+#[tokio::test]
+async fn db_w919_new_pilot_over_living_pilot() {
+    let Some(pool) = test_pool().await else { return };
+    let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
+    let me = pl(own_round(), 65);
+    account(&pool, me, "hsd", 0).await;
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
+    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
+    checks::purchase_done(&pool, &c, me, 4_600).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(bound(&mut conn, me).await, 400);
+    checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
+    assert_eq!(bound(&mut conn, me).await, 400, "not raised by a repeated NewUserInfo");
+    assert_eq!(rows(&pool, me).await, pairs(&[("sp_new_pilot_living", "enforce")]));
+    sqlx::query("UPDATE accounts SET pilot = NULL WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
+    checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
+    assert_eq!(bound(&mut conn, me).await, checks::START_SP, "a new pilot after DelUserInfo");
+}
+
+/// S2: the server refuses a database with an open `reset_state` row (an
+/// aborted reset_campaign.sh), not one without the table or with the reset
+/// completed. In a transaction that is rolled back.
+#[tokio::test]
+async fn db_w919_unfinished_reset_refuses_start() {
+    let Some(pool) = test_pool().await else { return };
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    assert_eq!(super::unfinished_reset(c).await.unwrap(), None, "a database that was never a reset target");
+    sqlx::query(
+        "CREATE TABLE reset_state (started_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
+                                   source text, accounts boolean NOT NULL)",
+    )
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO reset_state (source, accounts) VALUES ('old', true)").execute(&mut *c).await.unwrap();
+    let why = super::unfinished_reset(c).await.unwrap().expect("refused");
+    assert!(why.contains("did not finish"), "{why}");
+    sqlx::query("UPDATE reset_state SET completed_at = now()").execute(&mut *c).await.unwrap();
+    assert_eq!(super::unfinished_reset(c).await.unwrap(), None, "completed");
+    tx.rollback().await.unwrap();
+}

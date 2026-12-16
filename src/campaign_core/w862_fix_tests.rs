@@ -217,7 +217,9 @@ async fn new_account(pool: &PgPool, c: &ServerChecks, player: Uuid, sp: i64, now
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(checks::check_save(pool, c, player, &pilot_with(sp), now).await.unwrap(), SaveCheck::Baseline);
+    // W919: a first save no longer sets the account; open it with `sp`.
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, $2)").bind(player).bind(sp).execute(pool).await.unwrap();
+    assert_eq!(checks::check_save(pool, c, player, &pilot_with(sp), now).await.unwrap(), SaveCheck::Ok);
 }
 
 async fn save(pool: &PgPool, c: &ServerChecks, player: Uuid, sp: i64, now: DateTime<Utc>) -> SaveCheck {

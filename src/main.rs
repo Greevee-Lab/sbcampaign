@@ -215,6 +215,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set(database_connect(database_config).await?)
         .unwrap();
 
+    // Fork (W919 S2): never on the target of an unfinished campaign reset.
+    if let Some(why) = campaign_core::unfinished_reset(&mut *get_pool().acquire().await?).await? {
+        let _ = systemd_log!(2, "{}", why);
+        return Err(why.into());
+    }
+
     // Fork: bot strength table of the campaign (K18), loaded once; a broken table stops the start.
     let strength = campaign_core::bot_strength::init(&root_config)?;
     let _ = systemd_log!(6, "Bot strength table {}", strength.version);

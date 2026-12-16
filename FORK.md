@@ -815,9 +815,9 @@ modes = { start_sp = "enforce", purchase = "enforce" }
 
 | Check (`modes` key) | What `enforce` does | `observe` | Audit actions |
 |---|---|---|---|
-| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there | the game's value is stored and becomes the account | `sp_new_pilot` |
-| `save` | SetUserInfo / AwardClaim: a stored value above the account (start value + mission pay bound + awards + round bonus + trades − purchases) is corrected to the bound | audited, the stored value stays and becomes the account (calibration) | `sp_over_bound`, `sp_baseline`, `sp_pay_unknown`, `sp_trade` |
-| `purchase` | VtAdd: outside the catalog (without the campaign rules) or not covered by the account: status 2, empty list, nothing handed out | audited, handed out | `purchase_refused` (`price_not_covered`, `not_in_catalog`, refusals of the rules) |
+| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there; a first SetUserInfo without NewUserInfo above 5 000 is corrected to 5 000 (Nachtrag 1, S1); NewUserInfo over a living pilot does not raise his account | the game's value is stored and becomes the account (NewUserInfo); audited | `sp_new_pilot`, `sp_new_pilot_living` |
+| `save` | SetUserInfo / AwardClaim: a stored value above the account (start value + mission pay bound + awards + round bonus + trades − purchases, at least 5 000 while the pilot has no VT on his side) is corrected to the bound; the first save is compared with the start value | audited, the stored value stays and becomes the account (calibration) | `sp_over_bound`, `sp_pay_unknown`, `sp_trade` |
+| `purchase` | VtAdd: outside the catalog (without the campaign rules) or not covered by the account: status 2, empty list, nothing handed out; a missing account is opened with 5 000 first | audited, handed out | `purchase_refused` (`price_not_covered`, `not_in_catalog`, refusals of the rules), `sp_account_missing` |
 | `capture` | VtCapture: only enemy VTs sortied and lost in the same battle | audited, all captured | `capture_refused` |
 
 - The mission pay has no key of its own: its bound only raises the account,
@@ -842,6 +842,32 @@ follows every stored value (calibration): a pilot who stores too many
 supply points is audited (`sp_over_bound`), keeps them, and can then buy
 with them. Test `w919_tests::db_w919_restart_manipulated_pilot` pins this.
 Supply point inflation is only closed with `save = "enforce"`.
+
+**Review fixes (Nachtrag 1, 16.12.).** Paths that went around `start_sp`
+and `purchase` since W820:
+- *VtAdd without an account* (NewUserInfo skipped): the purchase was not
+  compared, not audited, not booked. Now the account is opened with
+  `START_SP` (all the server can have credited such a pilot), audited
+  `sp_account_missing` in the mode of `purchase`, then checked and booked
+  as usual (`checks::purchase_account`).
+- *SetUserInfo without NewUserInfo*: the first save became the account
+  (`sp_baseline`, removed). Now every account starts at `START_SP`; a
+  higher first value is the case of `start_sp` (corrected in `enforce`),
+  then the save check compares as usual.
+- *Floor per purchase*: the account was raised to 5 000 before every
+  purchase, so VtAdd in a loop got 5 000 each time. The game raises only
+  while the pilot has no VT (`0x117EA0`: on entering the HQ, garage value
+  `0x127A10` = 0 and below 5 000). The server applies the floor only when
+  the pilot's garage on his side is empty (`checks::floor`), at the
+  purchase (raised and stored before it) and at the save check. The
+  settlement keeps it unconditional (the game may have raised at an HQ
+  visit the server does not see; once per settled battle).
+- *NewUserInfo again over a living pilot* (own finding): reset the account
+  to 5 000 while the garage stayed. Now such an account is never raised by
+  it (`sp_new_pilot_living`); after DelUserInfo a new pilot starts at 5 000.
+- Open: DelUserInfo keeps the garage (upstream), so DelUserInfo +
+  NewUserInfo still gives a new pilot 5 000 next to the old VTs. Whether a
+  deleted pilot's VTs should go is a game rule question, not decided here.
 
 **Missing before `save` and `capture` go to `enforce`:**
 - `save`: the conditions of "Conditions for `enforce`" above (W849): one to

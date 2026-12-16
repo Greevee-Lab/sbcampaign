@@ -196,6 +196,28 @@ impl SbCampaignCore {
     }
 }
 
+/// W919 S2: why the server must not start on this database, if it is the
+/// target of a campaign reset (`deploy/server/reset_campaign.sh`) that did
+/// not finish: the script writes a `reset_state` row before the schema and
+/// sets its `completed_at` only after the copy and every check passed. An
+/// aborted reset leaves a complete schema without the accounts; a server on
+/// it would treat every player as new.
+pub async fn unfinished_reset(conn: &mut sqlx::PgConnection) -> Result<Option<String>, sqlx::Error> {
+    let marked: bool = sqlx::query_scalar("SELECT to_regclass('public.reset_state') IS NOT NULL").fetch_one(&mut *conn).await?;
+    if !marked {
+        return Ok(None);
+    }
+    let open: Option<(String, String)> = sqlx::query_as(
+        "SELECT current_database()::text, started_at::text FROM public.reset_state
+         WHERE completed_at IS NULL ORDER BY started_at LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(open.map(|(db, at)| {
+        format!("database {db} is the target of a campaign reset started {at} that did not finish: drop it and run reset_campaign.sh again")
+    }))
+}
+
 /// Opens the core pool: the same server, database and login as `campaign`,
 /// with `search_path` set to the core schema only.
 pub async fn connect_core(campaign: &PgPool) -> Result<PgPool, sqlx::Error> {
