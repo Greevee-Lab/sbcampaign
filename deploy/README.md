@@ -408,6 +408,17 @@ reset_campaign.sh --no-accounts <new-db>     # complete restart
 - Checks at the end, exit 1 on any failure: per account table row count and
   content hash equal to the old database (0 with `--no-accounts`), every
   campaign table empty, one `settings` row, the shop catalog.
+- The old database must have no other client connection (the instance
+  stopped, every other session closed); otherwise the script refuses
+  before it creates anything (exit 2).
+- **Incomplete reset:** before the schema the script writes the marker
+  table `reset_state` with an open row; `completed_at` is set only after
+  the copy and every check passed. Any stop after that point prints
+  `ABORTED: <new-db> is incomplete ... drop it`, and the server refuses to
+  start on a database with an open row (the deploy's start check then
+  fails and switches back). Drop the database and run the script again.
+- A failed copy names only the SQLSTATE (`VERBOSITY sqlstate`), never the
+  rows (names, identities) of the old database.
 - The old database is only read (read-only sessions, one `pg_dump`
   snapshot); the script never changes, renames or drops it. A pilot keeps
   his identity: the next gateway login finds it, no new registration (the
