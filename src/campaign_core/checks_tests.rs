@@ -233,7 +233,7 @@ async fn db_sp_account_honest_and_manipulated() {
     let t0 = future();
 
     // New pilot with too many supply points: corrected to the start value.
-    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(99_999)).await.unwrap();
+    let created = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(99_999)).await.unwrap();
     assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
     assert_eq!(audits(&pool, me, "sp_new_pilot").await, 1);
     assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Ok, "W919 S1: the first save is checked against the start value");

@@ -320,7 +320,7 @@ impl CampaignCore for SbCampaignCore {
         pilot_data: PilotData,
     ) -> CommandResult {
         // W820 K02: a new pilot starts with the start value.
-        let pilot_data = checks::check_new_pilot(&self.pool, checks::config(), client.xuid, pilot_data).await?;
+        let pilot_data = checks::check_new_pilot(&self.pool, checks::config(), client.xuid, faction, pilot_data).await?;
         command::new_user_info(client, pilot_name, xlive_name, faction, pilot_data).await
     }
     async fn update_pilot(&self, client: &mut Client, pilot_data: PilotData) -> CommandResult {

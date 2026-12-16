@@ -815,7 +815,7 @@ modes = { start_sp = "enforce", purchase = "enforce" }
 
 | Check (`modes` key) | What `enforce` does | `observe` | Audit actions |
 |---|---|---|---|
-| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there; a first SetUserInfo without NewUserInfo above 5 000 is corrected to 5 000 (Nachtrag 1, S1); NewUserInfo over a living pilot does not raise his account | the game's value is stored and becomes the account (NewUserInfo); audited | `sp_new_pilot`, `sp_new_pilot_living` |
+| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there; a first SetUserInfo without NewUserInfo above 5 000 is corrected to 5 000 (Nachtrag 1, S1); NewUserInfo over a living pilot does not raise his account; the start value is 5 000 only with an empty garage on the side, else 0 (delete/create loop) | the game's value is stored and becomes the account (NewUserInfo); audited | `sp_new_pilot`, `sp_new_pilot_living`, `sp_new_pilot_garage` |
 | `save` | SetUserInfo / AwardClaim: a stored value above the account (start value + mission pay bound + awards + round bonus + trades − purchases, at least 5 000 while the pilot has no VT on his side) is corrected to the bound; the first save is compared with the start value | audited, the stored value stays and becomes the account (calibration) | `sp_over_bound`, `sp_pay_unknown`, `sp_trade` |
 | `purchase` | VtAdd: outside the catalog (without the campaign rules) or not covered by the account: status 2, empty list, nothing handed out; a missing account is opened with 5 000 first | audited, handed out | `purchase_refused` (`price_not_covered`, `not_in_catalog`, refusals of the rules), `sp_account_missing` |
 | `capture` | VtCapture: only enemy VTs sortied and lost in the same battle | audited, all captured | `capture_refused` |
@@ -865,9 +865,18 @@ and `purchase` since W820:
 - *NewUserInfo again over a living pilot* (own finding): reset the account
   to 5 000 while the garage stayed. Now such an account is never raised by
   it (`sp_new_pilot_living`); after DelUserInfo a new pilot starts at 5 000.
-- Open: DelUserInfo keeps the garage (upstream), so DelUserInfo +
-  NewUserInfo still gives a new pilot 5 000 next to the old VTs. Whether a
-  deleted pilot's VTs should go is a game rule question, not decided here.
+- *Delete/create loop* (Nachtrag 2): DelUserInfo keeps the garage
+  (upstream), so DelUserInfo + NewUserInfo gave a new pilot 5 000 next to
+  the old VTs, again and again. The game creates a pilot with 5 000 and an
+  empty VT list (`0x126E30`, record zeroed, no remainder); 5 000 is the
+  floor of an empty garage. So every account the server opens (NewUserInfo,
+  first save, purchase without an account) starts at 5 000 only with an
+  empty garage on the pilot's side, otherwise at 0 (`checks::start_value`);
+  NewUserInfo next to VTs is audited `sp_new_pilot_garage` and in
+  `enforce` the record is corrected to 0. "Empty" = garage value 0 as in
+  the game; every VT type 0..34 has a value above 0 (eng_data `+0xA0`), so
+  no VT = value 0. While `save` observes, a save of 5 000 afterwards still
+  raises the account (the known limit above).
 
 **Missing before `save` and `capture` go to `enforce`:**
 - `save`: the conditions of "Conditions for `enforce`" above (W849): one to

@@ -24,7 +24,8 @@
 //! plus the highest mission pay the game can have paid for each battle,
 //! plus awards and the round-end bonus, minus purchases, never below the
 //! game's minimum of 5 000 while the pilot has no VT on his side ([`floor`],
-//! W919 K1). Every account starts with the start value, also one the server
+//! W919 K1). Every account starts with the start value ([`start_value`]:
+//! 5 000 with an empty garage on the side, else 0), also one the server
 //! first sees at a save or a purchase (W919 S1, M1: a pilot that skipped
 //! NewUserInfo). The game computes the pay itself and saves the
 //! pilot (0x5024) before it reports the battle (0x5026); a save while a
@@ -573,6 +574,19 @@ async fn floor(conn: &mut PgConnection, player: Uuid, faction: Option<Faction>) 
     Ok(if empty { FLOOR_SP } else { 0 })
 }
 
+/// The start value of an account the server opens now (NewUserInfo, a first
+/// save or a purchase without an account). The game creates a pilot with
+/// 5 000 and an empty VT list (`0x126E30`, the record zeroed, no remainder
+/// of an earlier pilot); at the HQ it keeps 5 000 only as the floor of an
+/// empty garage ([`floor`]). The server keeps the garage of a deleted pilot
+/// (DelUserInfo), so a new pilot next to such VTs starts at 0: otherwise
+/// delete, create and buy is a loop of 5 000 each. "Empty" is the game's
+/// garage value 0; every VT type has a value above 0 (eng_data `+0xA0`,
+/// types 0..34, LOC_BOTS_VT_WAFFEN_DATEN), so no VT = value 0.
+async fn start_value(conn: &mut PgConnection, player: Uuid, faction: Option<Faction>) -> Result<i64, sqlx::Error> {
+    Ok(if floor(conn, player, faction).await? > 0 { START_SP } else { 0 })
+}
+
 /// Write the corrected supply points into the stored pilot record.
 async fn correct_stored(conn: &mut PgConnection, player: Uuid, sp: i64) -> Result<(), sqlx::Error> {
     let v = sp.clamp(0, SP_CAP) as u32;
@@ -669,17 +683,19 @@ pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[
             // game always sends it for a new pilot, which opens the account).
             // His account starts with the start value like any new pilot's,
             // never with the reported one (that made `start_sp` void); a
-            // higher value is the start value check's case.
-            if reported > START_SP {
+            // higher value is the start value check's case. Start value: 0
+            // next to VTs on his side ([`start_value`]).
+            let base = start_value(&mut tx, player, None).await?;
+            if reported > base {
                 let mode = c.modes.start_sp;
-                audit(&mut tx, mode, "sp_new_pilot", player, format!("reported {reported} start {START_SP} first_save")).await?;
+                audit(&mut tx, mode, "sp_new_pilot", player, format!("reported {reported} start {base} first_save")).await?;
                 if mode == Mode::Enforce {
-                    correct_stored(&mut tx, player, START_SP).await?;
-                    checked = START_SP;
-                    start = Some(SaveCheck::OverBound { reported, allowed: START_SP });
+                    correct_stored(&mut tx, player, base).await?;
+                    checked = base;
+                    start = Some(SaveCheck::OverBound { reported, allowed: base });
                 }
             }
-            Account::new(START_SP)
+            Account::new(base)
         }
     };
     let r = if battle_pending(&mut tx, player, now).await? {
@@ -695,19 +711,24 @@ pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[
     Ok(start.unwrap_or(r))
 }
 
-/// A new pilot (NewUserInfo): supply points must be the start value.
+/// A new pilot (NewUserInfo) on `faction`: supply points must be the start
+/// value ([`start_value`]: 5 000 only with an empty garage on that side).
 /// Returns the record to store (corrected in `enforce`).
-pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, mut pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
+pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, faction: Faction, mut pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
     if !c.modes.account() {
         return Ok(pilot);
     }
     let mode = c.modes.start_sp;
     let reported = sp_of(&pilot).unwrap_or(0);
     let mut tx = pool.begin().await?;
-    if reported != START_SP {
-        audit(&mut tx, mode, "sp_new_pilot", player, format!("reported {reported} start {START_SP}")).await?;
+    let start = start_value(&mut tx, player, Some(faction)).await?;
+    if reported != start {
+        // `sp_new_pilot_garage`: a new pilot next to VTs that stayed on his
+        // side (DelUserInfo keeps the garage): the delete/create loop.
+        let action = if start < START_SP { "sp_new_pilot_garage" } else { "sp_new_pilot" };
+        audit(&mut tx, mode, action, player, format!("reported {reported} start {start}")).await?;
         if mode == Mode::Enforce {
-            set_sp(&mut pilot, START_SP);
+            set_sp(&mut pilot, start);
         }
     }
     // W919: NewUserInfo over a living pilot (the game sends it only when the
@@ -723,8 +744,8 @@ pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, mut 
         audit(&mut tx, mode, "sp_new_pilot_living", player, format!("bound {}", a.bound)).await?;
     }
     let bound = match (mode, kept) {
-        (Mode::Enforce, Some(a)) => a.bound.min(START_SP),
-        (Mode::Enforce, None) => START_SP,
+        (Mode::Enforce, Some(a)) => a.bound.min(start),
+        (Mode::Enforce, None) => start,
         _ => reported,
     };
     store(&mut tx, player, &Account::new(bound)).await?;
@@ -875,8 +896,9 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
 /// W919 M1/K1: the account at a purchase, in the caller's transaction, and
 /// the floor of the pilot now. Missing (the pilot skipped NewUserInfo and
 /// has not saved yet; before, the purchase was then neither compared nor
-/// booked): opened with the start value, all the server can have credited
-/// him, and audited by the purchase check (`sp_account_missing`). Below the
+/// booked): opened with the start value ([`start_value`]: 5 000 with an
+/// empty garage, else 0), all the server can have credited him, and
+/// audited by the purchase check (`sp_account_missing`). Below the
 /// floor while the pilot has no VT on the purchase's side: raised to it, as
 /// the game has done before he reaches the shop ([`floor`]). Stored, so the
 /// purchase is booked from there ([`purchase_done`] takes the price off
@@ -885,8 +907,9 @@ async fn purchase_account(conn: &mut PgConnection, c: &ServerChecks, player: Uui
     let mut a = match account(conn, player).await? {
         Some(a) => a,
         None => {
-            audit(conn, c.modes.purchase, "sp_account_missing", player, format!("opened with {START_SP}")).await?;
-            Account::new(START_SP)
+            let base = start_value(conn, player, Some(faction)).await?;
+            audit(conn, c.modes.purchase, "sp_account_missing", player, format!("opened with {base}")).await?;
+            Account::new(base)
         }
     };
     let floor = floor(conn, player, Some(faction)).await?;
