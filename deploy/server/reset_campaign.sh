@@ -120,14 +120,18 @@ fi
 
 # From the marker on, a stop leaves <new-db> incomplete: say so (the server
 # refuses it, see the header); also cleans up the dump.
-dump=
+dumpdir=
 marked=false
 completed=false
 on_exit() {
-  [ -n "$dump" ] && rm -f "$dump"
+  if [ -n "$dumpdir" ] && [ -d "$dumpdir" ]; then
+    rm -f "$dumpdir/accounts.sql"
+    rmdir "$dumpdir"
+  fi
   if $marked && ! $completed; then
     echo "ABORTED: $new is incomplete (reset_state not completed, the server refuses to start on it): drop it (dropdb $new) and run again" >&2
   fi
+  return 0
 }
 trap on_exit EXIT
 
@@ -140,14 +144,15 @@ if ! psql_new -At -c "SELECT 1" >/dev/null 2>&1; then
 fi
 tables=$(psql_new -At -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')")
 [ "$tables" = 0 ] || { echo "$new is not empty ($tables tables): refused (only a new, empty database)" >&2; exit 2; }
-psql_new <<SQL
-CREATE TABLE reset_state (
+# One transaction (-1): the marker table exists with its open row, or not at all.
+psql_new -1 <<SQL
+CREATE TABLE public.reset_state (
     started_at   timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz,
     source       text,
     accounts     boolean     NOT NULL
 );
-INSERT INTO reset_state (source, accounts) VALUES (NULLIF('$old', ''), $accounts);
+INSERT INTO public.reset_state (source, accounts) VALUES (NULLIF('$old', ''), $accounts);
 SQL
 marked=true
 
@@ -175,8 +180,11 @@ if $accounts; then
     exit 1
   fi
 
-  dump=$(mktemp)
-  chmod 600 "$dump"
+  # K5: the dump (names, identities) in a directory only the service user
+  # can enter (mktemp -d: 0700), the file 0600; removed on any exit.
+  dumpdir=$(umask 077 && mktemp -d)
+  dump=$dumpdir/accounts.sql
+  (umask 077 && : >"$dump")
   targs=()
   for t in "${ACCOUNT_TABLES[@]}"; do targs+=(-t "$t"); done
   # A snapshot of the old database; pg_dump only reads.
@@ -257,7 +265,7 @@ players=$(psql_new -At -c "SELECT count(*) FROM core.player")
 names=$(psql_new -At -c "SELECT count(*) FROM core.display_name")
 
 if [ $fail = 0 ]; then
-  psql_new -c "UPDATE reset_state SET completed_at = now() WHERE completed_at IS NULL"
+  psql_new -c "UPDATE public.reset_state SET completed_at = now() WHERE completed_at IS NULL"
   completed=true
   echo "$new: ready ($players players, $names display names kept; campaign empty)."
   echo "Next: switch the instance to $new (deploy/README.md, \"Campaign restart with a new database\")."

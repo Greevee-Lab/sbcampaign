@@ -233,7 +233,7 @@ async fn db_sp_account_honest_and_manipulated() {
     let t0 = future();
 
     // New pilot with too many supply points: corrected to the start value.
-    let created = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(99_999)).await.unwrap();
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(99_999)).await.unwrap();
     assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
     assert_eq!(audits(&pool, me, "sp_new_pilot").await, 1);
     assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Ok, "W919 S1: the first save is checked against the start value");
@@ -309,7 +309,9 @@ async fn db_purchase_checks() {
     if let Some(later) = later {
         assert_eq!(buy(vec![later as u16]).await, PurchaseCheck::Refused { reason: "not_in_catalog", refuse: true });
     }
-    assert_eq!(audits(&pool, me, "purchase_refused").await, if later.is_some() { 3 } else { 2 });
+    // Nachtrag 3 K2: the second not_in_catalog refusal has the same detail in
+    // the same turn and is not written again.
+    assert_eq!(audits(&pool, me, "purchase_refused").await, 2);
 
     // A purchase that went through is taken off the account.
     checks::purchase_done(&pool, &c, me, i64::from(cost)).await.unwrap();

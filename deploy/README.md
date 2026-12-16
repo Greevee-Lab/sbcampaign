@@ -410,15 +410,21 @@ reset_campaign.sh --no-accounts <new-db>     # complete restart
   campaign table empty, one `settings` row, the shop catalog.
 - The old database must have no other client connection (the instance
   stopped, every other session closed); otherwise the script refuses
-  before it creates anything (exit 2).
+  before it creates anything (exit 2). The check is a snapshot at the
+  start, not a lock: stop `steelcore`, `steelcore-test` and every timer
+  that connects (backup, maintenance, public export) **before** the reset
+  and start them only after switching, or a registration during the copy
+  is lost.
 - **Incomplete reset:** before the schema the script writes the marker
-  table `reset_state` with an open row; `completed_at` is set only after
+  table `public.reset_state` with an open row (in one transaction); `completed_at` is set only after
   the copy and every check passed. Any stop after that point prints
   `ABORTED: <new-db> is incomplete ... drop it`, and the server refuses to
   start on a database with an open row (the deploy's start check then
   fails and switches back). Drop the database and run the script again.
 - A failed copy names only the SQLSTATE (`VERBOSITY sqlstate`), never the
-  rows (names, identities) of the old database.
+  rows (names, identities) of the old database. The dump lies in a
+  directory only the service user can enter (`mktemp -d`, 0700) and is
+  removed on every exit.
 - The old database is only read (read-only sessions, one `pg_dump`
   snapshot); the script never changes, renames or drops it. A pilot keeps
   his identity: the next gateway login finds it, no new registration (the

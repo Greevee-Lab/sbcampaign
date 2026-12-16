@@ -360,9 +360,12 @@ def vt_table_from_doc(path):
 
 def write_config(a, workdir, keys, vt):
     vt_line = ", ".join('"%d" = [%d, %d]' % (t, v, g) for t, (v, g) in sorted(vt.items()))
-    # W919: "restart" = the deploy example of the campaign restart (start value
-    # and purchase enforced, the rest observed).
+    # W919: "restart" = the deploy example of the campaign restart (Nachtrag 3:
+    # start value, save and purchase enforced, capture observed);
+    # "restart-save-observe" = the earlier example (save observed as well).
     if a.checks_mode == "restart":
+        checks_mode = 'mode = "observe"\nmodes = { start_sp = "enforce", save = "enforce", purchase = "enforce" }'
+    elif a.checks_mode == "restart-save-observe":
         checks_mode = 'mode = "observe"\nmodes = { start_sp = "enforce", purchase = "enforce" }'
     else:
         checks_mode = 'mode = "%s"' % a.checks_mode
@@ -2129,7 +2132,7 @@ class Run:
             sent = ev["cheat"].get("sp_inflated", 0)
             unbounded = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'sp_pay_unknown' "
                                         "AND player_id = %s", cid) or 0)
-            if self.a.checks_mode == "enforce":
+            if self.a.checks_mode in ("enforce", "restart"):
                 self.check("cheater: inflated supply points corrected", corrected == sent and stored < 900_000_000,
                            "%d of %d saves with 900 000 000 corrected; %d battles without a pay bound (sp_pay_unknown); "
                            "at the end stored %d, bound %d" % (corrected, sent, unbounded, stored, bound))
@@ -2143,6 +2146,14 @@ class Run:
                            (sent == 0 or corrected >= 1) and enforced == 0,
                            "%d of %d saves with 900 000 000 audited, %d as enforce; at the end stored %d, bound %d"
                            % (corrected, sent, enforced, stored, bound))
+        # Nachtrag 3: no honest pilot is ever corrected or refused by the supply point checks (any mode: the
+        # audit row is written in observe as well), so save = "enforce" cannot hit an honest pilot.
+        rows = self.pg.q("SELECT action, count(*) FROM audit_log WHERE source = 'server-checks' AND player_id <> %s "
+                         "AND (action IN ('sp_over_bound', 'sp_new_pilot', 'sp_new_pilot_garage', 'sp_new_pilot_living', "
+                         "'sp_account_missing', 'round_bonus_refused') "
+                         "OR (action = 'purchase_refused' AND detail LIKE 'price_not_covered%%')) GROUP BY 1", cid)
+        honest_sp = {r[0]: int(r[1]) for r in rows}
+        self.check("honest pilots: no supply point correction or refusal", not honest_sp, "%s" % honest_sp)
         self.check("cheater: no strong VT without a voucher", ev["cheat"].get("strong_without_voucher_GRANTED", 0) == 0,
                    "%s" % ev["cheat"])
         self.check("cheater: no round prize bought", ev["cheat"].get("round_prize_GRANTED", 0) == 0, "%s" % ev["cheat"])
@@ -2272,8 +2283,9 @@ def main():
     ap.add_argument("--bot-cap", type=int, default=1,
                     help="[campaign] bot_only_battles_per_turn (rule 6; 1 so that the farm passes it in a short turn)")
     ap.add_argument("--farm-battles", type=int, default=2, help="bot-only battles of the farmer in turn 4 (cap + 1)")
-    ap.add_argument("--checks-mode", default="enforce", choices=["observe", "enforce", "restart"],
-                    help="[server_checks] mode; restart = W919 deploy example (start_sp, purchase enforce, rest observe)")
+    ap.add_argument("--checks-mode", default="enforce", choices=["observe", "enforce", "restart", "restart-save-observe"],
+                    help="[server_checks] mode; restart = W919 deploy example (start_sp, save, purchase enforce, "
+                         "capture observe); restart-save-observe = the same with save observed")
     ap.add_argument("--meta-sim", help="path of meta_karte_hex_sim.py (Steelbound orchestra/kampagne/werkzeuge)")
     ap.add_argument("--stop-after-war", action="store_true",
                     help="W880: stop after the round in which a war ended (the next war's first turn included)")

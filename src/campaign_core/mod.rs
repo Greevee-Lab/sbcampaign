@@ -259,10 +259,15 @@ impl CampaignCore for SbCampaignCore {
         command::war_influence(client, round, turn).await
     }
     async fn round_points(&self, client: &mut Client, round: u16) -> CommandResult {
-        let tx = command::round_points(client, round).await?;
+        let mut tx = command::round_points(client, round).await?;
         // W820 K02: the game adds the bonus once per round (Pilot+0x14).
-        if let crate::command::tx::TxCommand::RoundPoints { status: 0, points, .. } = &tx {
-            checks::credit_round_bonus(&self.pool, checks::config(), client.xuid, round as i16, i64::from(*points)).await?;
+        // Nachtrag 3 M3: only the round just closed, once per pilot; any other
+        // round is answered with 0 points (status 0: the game stores the
+        // round as claimed and adds nothing).
+        if let crate::command::tx::TxCommand::RoundPoints { status: 0, points, .. } = &mut tx
+            && !checks::credit_round_bonus(&self.pool, checks::config(), client.xuid, round as i16, i64::from(*points)).await?
+        {
+            *points = 0;
         }
         Ok(tx)
     }
@@ -320,7 +325,7 @@ impl CampaignCore for SbCampaignCore {
         pilot_data: PilotData,
     ) -> CommandResult {
         // W820 K02: a new pilot starts with the start value.
-        let pilot_data = checks::check_new_pilot(&self.pool, checks::config(), client.xuid, faction, pilot_data).await?;
+        let pilot_data = checks::check_new_pilot(&self.pool, checks::config(), client.xuid, pilot_data).await?;
         command::new_user_info(client, pilot_name, xlive_name, faction, pilot_data).await
     }
     async fn update_pilot(&self, client: &mut Client, pilot_data: PilotData) -> CommandResult {
@@ -424,6 +429,9 @@ impl CampaignCore for SbCampaignCore {
         pilot_data: PilotData,
     ) -> CommandResult {
         let categories = checks::award_categories(&self.pool, client.xuid, round as i16, turn as i16).await?;
+        // Nachtrag 3: the floor the game gave a pilot without any VT at the
+        // HQ, before the award VTs are in his garage.
+        checks::raise_to_floor(&self.pool, checks::config(), client.xuid).await?;
         let tx = command::award_claim(client, round, turn, vt_list, pilot_data).await?;
         // W820 K02: credit the award, then check the stored record.
         if let crate::command::tx::TxCommand::AwardClaim { status: 0, .. } = &tx {

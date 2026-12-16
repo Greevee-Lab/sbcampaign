@@ -122,7 +122,7 @@ struct Outcome {
 async fn all_four(pool: &PgPool, c: &ServerChecks, round: i16, now: DateTime<Utc>) -> (Uuid, Outcome) {
     let (me, stranger) = (pl(round, 71), pl(round, 72));
     account(pool, me, "hsd", 0).await;
-    let created = checks::check_new_pilot(pool, c, me, Faction::Hsd, pilot_with(99_999)).await.unwrap();
+    let created = checks::check_new_pilot(pool, c, me, pilot_with(99_999)).await.unwrap();
     let new_pilot_sp = checks::sp_of(&created).unwrap();
     sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(pool).await.unwrap();
     let save = save(pool, c, me, new_pilot_sp + 50_000, now).await;
@@ -215,7 +215,7 @@ async fn db_w919_restart_honest_pilot() {
     let me = pl(round, 81);
     let now = Utc::now();
     account(&pool, me, "hsd", 0).await;
-    let created = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(checks::START_SP)).await.unwrap();
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
     assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
     assert_eq!(save(&pool, &c, me, checks::START_SP, now).await, SaveCheck::Ok);
     let (ty, price) = cheap_vt(&pool).await;
@@ -242,7 +242,7 @@ async fn db_w919_restart_manipulated_pilot() {
     let now = Utc::now();
     account(&pool, me, "hsd", 0).await;
     // A new pilot with 1 000 000 supply points starts with 5 000.
-    let created = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(1_000_000)).await.unwrap();
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(1_000_000)).await.unwrap();
     assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
     sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
     // A purchase above the 5 000 (the game would not send it; a changed
@@ -336,7 +336,7 @@ async fn db_w919_purchase_over_the_account_refused_and_audited() {
     let r = checks::add_vts(c, &rules_with(observe), &mut cl, vec![6, 6], now).await.unwrap();
     assert_eq!(vt_add(&r), (0, vec![6, 6]));
     assert_eq!(outcomes(c, b, "price_not_covered price 9200").await, ["observe"]);
-    assert_eq!(bound(c, b).await, 0, "taken off, the account is never below 0");
+    assert_eq!(bound(c, b).await, -4_200, "taken off; Nachtrag 3 S1: a debt, not raised to 0");
 
     // off, account kept for the save check: no audit, still booked.
     let (d, (mut cl, _peer)) = (player(3), client(player(3), Faction::Prf));
@@ -345,7 +345,7 @@ async fn db_w919_purchase_over_the_account_refused_and_audited() {
     let r = checks::add_vts(c, &rules_with(off), &mut cl, vec![6, 6], now).await.unwrap();
     assert_eq!(vt_add(&r), (0, vec![6, 6]));
     assert!(outcomes(c, d, "price_not_covered price 9200").await.is_empty());
-    assert_eq!(bound(c, d).await, 0, "taken off, the account is never below 0");
+    assert_eq!(bound(c, d).await, -4_200, "taken off; Nachtrag 3 S1: a debt, not raised to 0");
 
     tx.rollback().await.unwrap();
 }
@@ -407,50 +407,48 @@ async fn db_w919_purchase_without_account() {
     let r = checks::add_vts(c, &rules_with(observe), &mut cl, vec![6, 6], now).await.unwrap();
     assert_eq!(vt_add(&r), (0, vec![6, 6]));
     assert_eq!(actions(c, b).await, pairs(&[("sp_account_missing", "observe"), ("purchase_refused", "observe")]));
-    assert_eq!(bound(c, b).await, 0);
+    assert_eq!(bound(c, b).await, -4_200);
 
     tx.rollback().await.unwrap();
 }
 
-/// K1: the floor of 5 000 applies only while the pilot has no VT on his
-/// side (game `0x117EA0`): an account of 0 buys up to 5 000 with an empty
-/// garage (a VT on the other side does not count); with a VT on his side
-/// the next purchase is checked against the account alone.
+/// K1: the floor of 5 000 applies only while the pilot has no VT (game
+/// `0x117EA0`): an account of 0 buys up to 5 000 with an empty garage; with
+/// a VT the next purchase is checked against the account alone. Nachtrag 3
+/// M1: a VT on **another** side counts too (one pilot, one account).
 #[tokio::test]
 async fn db_w919_floor_only_without_vt() {
     let Some(pool) = test_pool().await else { return };
     let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
     let round = own_round();
-    let me = pl(round, 61);
     let now = Utc::now();
+    let (ty, price) = cheap_vt(&pool).await;
+    let k = (checks::FLOOR_SP / price) as usize;
+    let mut conn = pool.acquire().await.unwrap();
+
+    let me = pl(round, 61);
     account(&pool, me, "hsd", 0).await;
     sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(me).execute(&pool).await.unwrap();
-    let garage = |ty: i16, n: i64, side: &'static str| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction) VALUES ($1, $2, $3, $4::faction)")
-                .bind(ty)
-                .bind(4_200_000_000 + i64::from(round) * 100 + n)
-                .bind(me)
-                .bind(side)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-    };
-    let (ty, price) = cheap_vt(&pool).await;
-    garage(ty as i16, 1, "prf").await;
     assert_eq!(checks::check_purchase(&pool, &c, me, Faction::Hsd, &[ty], now).await.unwrap(), PurchaseCheck::Ok { price });
     checks::purchase_done(&pool, &c, me, price).await.unwrap();
-    garage(ty as i16, 2, "hsd").await;
-    let mut conn = pool.acquire().await.unwrap();
+    give_vt(&pool, me, ty, 4_200_000_000 + i64::from(round) * 100 + 1, "hsd").await;
     assert_eq!(bound(&mut conn, me).await, checks::FLOOR_SP - price);
     // Within the old floor of 5 000, above the account.
-    let k = (checks::FLOOR_SP / price) as usize;
     assert_eq!(
         checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; k], now).await.unwrap(),
         PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
     );
+
+    // A VT on the other side only: no floor on the empty side either.
+    let you = pl(round, 69);
+    account(&pool, you, "hsd", 0).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(you).execute(&pool).await.unwrap();
+    give_vt(&pool, you, ty, 4_200_000_000 + i64::from(round) * 100 + 2, "prf").await;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, you, Faction::Hsd, &[ty], now).await.unwrap(),
+        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+    );
+    assert_eq!(bound(&mut conn, you).await, 0);
 }
 
 /// S1: SetUserInfo without NewUserInfo. The account starts with the start
@@ -498,16 +496,16 @@ async fn db_w919_new_pilot_over_living_pilot() {
     let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
     let me = pl(own_round(), 65);
     account(&pool, me, "hsd", 0).await;
-    let created = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(checks::START_SP)).await.unwrap();
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
     sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
     checks::purchase_done(&pool, &c, me, 4_600).await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
     assert_eq!(bound(&mut conn, me).await, 400);
-    checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(checks::START_SP)).await.unwrap();
+    checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
     assert_eq!(bound(&mut conn, me).await, 400, "not raised by a repeated NewUserInfo");
     assert_eq!(rows(&pool, me).await, pairs(&[("sp_new_pilot_living", "enforce")]));
     sqlx::query("UPDATE accounts SET pilot = NULL WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
-    checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(checks::START_SP)).await.unwrap();
+    checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
     assert_eq!(bound(&mut conn, me).await, checks::START_SP, "a new pilot after DelUserInfo");
 }
 
@@ -571,7 +569,7 @@ async fn db_w919_delete_create_loop() {
         let enforce = modes.start_sp == Mode::Enforce;
         let me = pl(round, n);
         account(&pool, me, "hsd", 0).await;
-        let created = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(checks::START_SP)).await.unwrap();
+        let created = checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
         assert_eq!(checks::sp_of(&created), Some(checks::START_SP), "first pilot, empty garage");
         sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
         assert_eq!(checks::check_purchase(&pool, &c, me, Faction::Hsd, &[ty], now).await.unwrap(), PurchaseCheck::Ok { price });
@@ -579,7 +577,7 @@ async fn db_w919_delete_create_loop() {
         give_vt(&pool, me, ty, serial(n as i64), "hsd").await;
         // DelUserInfo (command::del_user_info), then NewUserInfo on the same side.
         sqlx::query("UPDATE accounts SET pilot = NULL, faction = 'none' WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
-        let again = checks::check_new_pilot(&pool, &c, me, Faction::Hsd, pilot_with(checks::START_SP)).await.unwrap();
+        let again = checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
         sqlx::query("UPDATE accounts SET pilot = $2, faction = 'hsd' WHERE xuid = $1").bind(me).bind(again.to_vec()).execute(&pool).await.unwrap();
         let got = checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; k], now).await.unwrap();
         if enforce {
@@ -605,4 +603,217 @@ async fn db_w919_delete_create_loop() {
     );
     assert_eq!(bound(&mut conn, he).await, 0);
     assert_eq!(rows(&pool, he).await, pairs(&[("sp_account_missing", "enforce"), ("purchase_refused", "enforce")]));
+}
+
+// ---- Nachtrag 3 (security review of 27130f8..ea2620d) -------------------------------
+
+/// start value, save and purchase enforced (capture observed).
+const SAVE_ENFORCE: Modes = Modes { start_sp: Mode::Enforce, save: Mode::Enforce, purchase: Mode::Enforce, capture: Mode::Observe };
+
+fn enforcing(modes: Modes) -> ServerChecks {
+    ServerChecks { modes, ..super::battle_tests::checks_on(Mode::Off) }
+}
+
+/// M1: a side change does not open the floor again. (a) A pilot with VTs on
+/// HSD and 400 supply points moves to an empty PRF side and saves 5 000 (the
+/// game's floor there): corrected to 400; back on HSD a purchase above 400
+/// is refused. (b) DelUserInfo (side `none`) and NewUserInfo on the empty
+/// PRF side next to the HSD VT: start value 0.
+#[tokio::test]
+async fn db_w919_side_change_keeps_no_floor() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let round = own_round();
+    let now = Utc::now();
+    let (ty, price) = cheap_vt(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+
+    let me = pl(round, 81);
+    account(&pool, me, "hsd", 400).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 400)").bind(me).execute(&pool).await.unwrap();
+    give_vt(&pool, me, ty, 4_400_000_000 + i64::from(round) * 100 + 1, "hsd").await;
+    sqlx::query("UPDATE accounts SET faction = 'prf' WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
+    assert_eq!(save(&pool, &c, me, 5_000, now).await, SaveCheck::OverBound { reported: 5_000, allowed: 400 });
+    assert_eq!(stored_sp(&pool, me).await, 400);
+    sqlx::query("UPDATE accounts SET faction = 'hsd' WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
+    let n = (400 / price + 1) as usize;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
+        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+    );
+    assert_eq!(bound(&mut conn, me).await, 400);
+
+    let you = pl(round, 82);
+    account(&pool, you, "hsd", 0).await;
+    give_vt(&pool, you, ty, 4_400_000_000 + i64::from(round) * 100 + 2, "hsd").await;
+    sqlx::query("UPDATE accounts SET pilot = NULL, faction = 'none' WHERE xuid = $1").bind(you).execute(&pool).await.unwrap();
+    let created = checks::check_new_pilot(&pool, &c, you, pilot_with(checks::START_SP)).await.unwrap();
+    assert_eq!(checks::sp_of(&created), Some(0), "VT on another side: start value 0");
+    assert_eq!(bound(&mut conn, you).await, 0);
+    assert_eq!(rows(&pool, you).await, pairs(&[("sp_new_pilot_garage", "enforce")]));
+}
+
+/// M2: DelUserInfo + NewUserInfo keeps the credited round bonus (and saves
+/// waiting for a settlement); only the bound is new.
+#[tokio::test]
+async fn db_w919_new_pilot_keeps_round_bonus() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let me = pl(own_round(), 83);
+    account(&pool, me, "hsd", 0).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound, bonus_round, pending_reported, pending_spent) VALUES ($1, 9000, 7, 9100, 100)")
+        .bind(me)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET pilot = NULL, faction = 'none' WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
+    checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
+    let kept: (i64, Option<i16>, Option<i64>, i64) =
+        sqlx::query_as("SELECT bound, bonus_round, pending_reported, pending_spent FROM sp_account WHERE player_id = $1")
+            .bind(me)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, (checks::START_SP, Some(7), Some(9_100), 100));
+}
+
+/// M3: the round bonus only for the round just closed, once per pilot; the
+/// running round, a future round and older rounds are not credited (the
+/// caller answers 0 points) and audited once each.
+#[tokio::test]
+async fn db_w919_round_bonus_only_closed_round() {
+    let Some(pool) = test_pool().await else { return };
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    let cur: i16 = 32_100;
+    set_turn(c, cur, 1, utc(2099, 2, 1, 6, 0)).await;
+    let me = Uuid::from_u64_pair(0x5739_3139_4D33_0001, u64::from(super::integration_tests::account()));
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(me).execute(&mut *c).await.unwrap();
+    let ch = enforcing(SAVE_ENFORCE);
+    for (round, want) in [(cur, false), (cur + 1, false), (cur - 2, false), (1, false), (cur - 1, true), (cur - 1, false)] {
+        assert_eq!(checks::credit_round_bonus_in(c, &ch, me, round, 1_000).await.unwrap(), want, "round {round}");
+    }
+    assert_eq!(bound(c, me).await, 1_000, "credited once");
+    let refused: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE player_id = $1 AND action = 'round_bonus_refused'")
+        .bind(me)
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+    assert_eq!(refused, 5);
+    tx.rollback().await.unwrap();
+}
+
+/// S1: two sessions of one player buy at the same time; check and booking
+/// run in one transaction under the pilot's lock, so the second sees the
+/// first booking: one purchase goes through, the other is refused. A
+/// missing account is opened once.
+#[tokio::test]
+async fn db_w919_parallel_purchases() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let round = own_round();
+    let (ty, price) = cheap_vt(&pool).await;
+    // As many VTs as fit into 5 000 once, not twice.
+    let n = (checks::START_SP / price) as usize;
+    let total = price * n as i64;
+    for (k, open) in [(84u128, true), (85, false)] {
+        let me = pl(round, k);
+        account(&pool, me, "hsd", 0).await;
+        give_vt(&pool, me, ty, 4_400_000_000 + i64::from(round) * 100 + k as i64, "hsd").await;
+        if open {
+            sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 5000)").bind(me).execute(&pool).await.unwrap();
+        } else {
+            // No account and a VT: opened with 0, nothing goes through.
+        }
+        let session = || {
+            let (pool, c) = (pool.clone(), c.clone());
+            let types = vec![ty; n];
+            async move {
+                let mut conn = pool.acquire().await.unwrap();
+                let mut tx = conn.begin().await.unwrap();
+                let r = checks::check_purchase_in(&mut tx, &c, me, Faction::Hsd, &types, Utc::now()).await.unwrap();
+                // Give the other session time to run its check meanwhile.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if matches!(r, PurchaseCheck::Ok { .. }) {
+                    checks::purchase_done_in(&mut tx, &c, me, total).await.unwrap();
+                }
+                tx.commit().await.unwrap();
+                r
+            }
+        };
+        let (a, b) = tokio::join!(session(), session());
+        let ok = [&a, &b].iter().filter(|r| matches!(r, PurchaseCheck::Ok { .. })).count();
+        let mut conn = pool.acquire().await.unwrap();
+        if open {
+            assert_eq!(ok, 1, "{a:?} {b:?}");
+            assert_eq!(bound(&mut conn, me).await, 5_000 - total);
+        } else {
+            assert_eq!(ok, 0, "{a:?} {b:?}");
+            assert_eq!(bound(&mut conn, me).await, 0);
+            assert_eq!(rows(&pool, me).await.iter().filter(|r| r.0 == "sp_account_missing").count(), 1);
+        }
+    }
+}
+
+/// S2: during an open battle (a sortie the pilot can start himself) a
+/// purchase counts on at most the account plus the pay of one battle
+/// without an opponent, never on the saved value.
+#[tokio::test]
+async fn db_w919_open_battle_purchase() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let round = own_round();
+    let now = Utc::now();
+    let (ty, price) = cheap_vt(&pool).await;
+    let me = pl(round, 86);
+    account(&pool, me, "hsd", 1_000).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 1000)").bind(me).execute(&pool).await.unwrap();
+    give_vt(&pool, me, ty, 4_400_000_000 + i64::from(round) * 100 + 6, "hsd").await;
+    sortie(&pool, me, "hsd", &[ty as i16], now - Duration::minutes(1)).await;
+    assert_eq!(save(&pool, &c, me, 900_000, now).await, SaveCheck::Pending);
+    let max = 1_000 + checks::open_battle_pay_max(&c);
+    let over = (max / price + 1) as usize;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; over], now).await.unwrap(),
+        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+    );
+    let within = (max / price) as usize;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; within], now).await.unwrap(),
+        PurchaseCheck::Ok { price: price * within as i64 }
+    );
+}
+
+/// S3: the settlement raises the account to the floor only for a pilot
+/// without any VT.
+#[tokio::test]
+async fn db_w919_settlement_floor_only_without_vt() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let round = own_round();
+    let (ty, _) = cheap_vt(&pool).await;
+    let settled = |player: Uuid| super::battle::SettledPilot {
+        player_id: player,
+        won: Some(true),
+        points: Vec::new(),
+        own_vt: None,
+        enemies: Vec::new(),
+        unseen_opponents: 0,
+        fought_secs: None,
+    };
+    let pay = checks::open_battle_pay_max(&c);
+    for (k, with_vt, want) in [(87u128, true, pay), (88, false, checks::FLOOR_SP + pay)] {
+        let me = pl(round, k);
+        account(&pool, me, "hsd", 0).await;
+        sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(me).execute(&pool).await.unwrap();
+        if with_vt {
+            give_vt(&pool, me, ty, 4_400_000_000 + i64::from(round) * 100 + k as i64, "hsd").await;
+        }
+        let mut tx = pool.begin().await.unwrap();
+        checks::credit_battle(&mut tx, &c, 0, &[settled(me)], Utc::now()).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(bound(&mut conn, me).await, want, "with a VT: {with_vt}");
+    }
 }
