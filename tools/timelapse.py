@@ -2123,14 +2123,35 @@ class Run:
             sent = ev["cheat"].get("sp_inflated", 0)
             unbounded = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'sp_pay_unknown' "
                                         "AND player_id = %s", cid) or 0)
-            self.check("cheater: inflated supply points corrected", corrected == sent and stored < 900_000_000,
-                       "%d of %d saves with 900 000 000 corrected; %d battles without a pay bound (sp_pay_unknown); "
-                       "at the end stored %d, bound %d" % (corrected, sent, unbounded, stored, bound))
+            if self.a.checks_mode == "enforce":
+                self.check("cheater: inflated supply points corrected", corrected == sent and stored < 900_000_000,
+                           "%d of %d saves with 900 000 000 corrected; %d battles without a pay bound (sp_pay_unknown); "
+                           "at the end stored %d, bound %d" % (corrected, sent, unbounded, stored, bound))
+            else:
+                # W919: save observed (restart, observe): the jump is audited, never corrected; afterwards the
+                # account follows the stored value, so the same value again is within it (known limit,
+                # FORK.md "Modes per check (W919)").
+                enforced = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'sp_over_bound' "
+                                           "AND player_id = %s AND outcome = 'enforce'", cid) or 0)
+                self.check("cheater: inflated supply points audited, not corrected (save observed)",
+                           (sent == 0 or corrected >= 1) and enforced == 0,
+                           "%d of %d saves with 900 000 000 audited, %d as enforce; at the end stored %d, bound %d"
+                           % (corrected, sent, enforced, stored, bound))
         self.check("cheater: no strong VT without a voucher", ev["cheat"].get("strong_without_voucher_GRANTED", 0) == 0,
                    "%s" % ev["cheat"])
         self.check("cheater: no round prize bought", ev["cheat"].get("round_prize_GRANTED", 0) == 0, "%s" % ev["cheat"])
-        self.check("cheater: no capture outside a battle", ev["cheat"].get("capture_outside_battle_GRANTED", 0) == 0,
-                   "%s" % ev["cheat"])
+        if self.a.checks_mode == "enforce":
+            self.check("cheater: no capture outside a battle", ev["cheat"].get("capture_outside_battle_GRANTED", 0) == 0,
+                       "%s" % ev["cheat"])
+        else:
+            # W919: capture observed: granted, but every attempt audited.
+            tries = ev["cheat"].get("capture_outside_battle", 0)
+            rows = self.pg.q("SELECT outcome, count(*) FROM audit_log WHERE action = 'capture_refused' AND player_id = %s "
+                             "GROUP BY 1", cid)
+            seen = {r[0]: int(r[1]) for r in rows}
+            self.check("cheater: captures outside a battle audited (capture observed)",
+                       sum(seen.values()) >= tries and seen.get("enforce", 0) == 0,
+                       "%d attempts, capture_refused %s" % (tries, seen))
         br = ev["bot_results"]
         for tag in ("cheat_too_soon", "cheat_vts_not_plan", "cheat_duplicate", "cheat_unknown_plan"):
             n_ok = br.get(tag + ":recorded", 0)
