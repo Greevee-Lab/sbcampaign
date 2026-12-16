@@ -1359,6 +1359,12 @@ class Run:
                     got, _ = parse_entries(pl, 17)
                     if got:
                         self.cheat("capture_outside_battle_GRANTED")
+                        # W919: with capture observed the server hands it out (audited); it is a capture
+                        # for the garage and circulation checks (in enforce this never happens).
+                        for k in got:
+                            self.events["provenance"][k] = "capture"
+                            p.garage[k] = p.cur
+                        v.garage.pop(own[0], None)
                 return
 
     # ------------------------------------------------------------ one turn
