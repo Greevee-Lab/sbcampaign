@@ -363,8 +363,9 @@ after it was applied"). Order:
 
 1. Back up the old database (`backup.sh`), stop the service.
 2. Create a new, empty database and run `migrate.sh` on it (all campaign
-   data starts over; note that the core tables of the old database, i.e.
-   players, identities and display names, are not carried over either).
+   data starts over). W919: `deploy/server/reset_campaign.sh` does this and
+   can carry the accounts (players, identities, display names) over, see
+   "Campaign restart with a new database".
 3. Deploy the server release and start it.
 4. Release the client 0.10.0 and raise the minimum client version
    (steelnet `min_client_version`): older clients send no key, every result
@@ -372,6 +373,76 @@ after it was applied"). Order:
 5. Check after the first evening:
    `SELECT count(*) FROM audit_log WHERE outcome = 'no_lobby_key' AND at > now() - interval '1 day';`
    (should stay near 0: only clients whose key frame got lost).
+
+## Campaign restart with a new database (W919)
+
+For a release that `migrate.sh` cannot apply to the old database (W911:
+base schema changed, beta without migration) the campaign starts over in a
+**new** database. `deploy/server/reset_campaign.sh` of the **new** release
+builds it and can keep the accounts:
+
+```sh
+reset_campaign.sh <old-db> <new-db>          # keep the accounts
+reset_campaign.sh --no-accounts <new-db>     # complete restart
+```
+
+- `<new-db>` must be new (it is created when the role may create
+  databases, otherwise the admin creates it empty first:
+  `createdb -O steelcore <new-db>`); a database with tables is refused.
+- Full schema of the release plus the pre-season seed
+  (`migrate.sh <new-db> sql/fork/preseason.sql`).
+- Accounts = the core tables `core.player`, `core.identity`,
+  `core.display_name`, `core.display_name_reservation` (the 30-day
+  reservations and the 7-day change limits) and `core.audit_log`, copied
+  with `pg_dump --data-only` in one transaction; the sequence of
+  `core.audit_log` follows. Not copied (campaign or rebuilt): everything in
+  `public` (pilots, garage, results, battles, war, awards, supply point
+  accounts, game audit, lobby keys), `core.rating*` and `core.vt_rating*`
+  (Elo and VT combat values of the old campaign), `core.api_access` (written
+  from `[[core_api.access]]` at start), `core.api_idempotency`. The seeded
+  `core.provider` and `core.display_name_blocklist` come from the migration;
+  if the old database differs there (a change by hand), the script stops
+  (`--accept-seed-diff` after checking).
+- Checks at the end, exit 1 on any failure: per account table row count and
+  content hash equal to the old database (0 with `--no-accounts`), every
+  campaign table empty, one `settings` row, the shop catalog.
+- The old database is only read (read-only sessions, one `pg_dump`
+  snapshot); the script never changes, renames or drops it. A pilot keeps
+  his identity: the next gateway login finds it, no new registration (the
+  campaign pilot of the game is created anew, the new season starts at
+  5 000 supply points).
+
+**Order** (production; the test instance the same with `steelcore_test`,
+there also `migrate.sh steelcore_test sql/fork/test_seed.sql` on a new
+database instead of the tool):
+
+1. **Backup:** `sudo steelnet-admin svc start steelcore-backup`, then stop
+   `steelcore` and `steelcore-test`. Take the status fingerprint
+   (`steelcore-status`) for the comparison.
+2. **Reset** with the scripts of the new release (unpacked on the server,
+   not yet activated), as the service user: free the name first, so the
+   configuration and the units that name the database (`steelcore-migrate`,
+   `steelcore-backup`, `steelcore-maint`) stay as they are:
+   ```sh
+   psql -c 'ALTER DATABASE steelcore RENAME TO steelcore_pre0100'   # admin; content unchanged
+   reset_campaign.sh steelcore_pre0100 steelcore                    # or --no-accounts steelcore
+   ```
+   Alternatively a new name and `[database] database = "<new-db>"` in
+   `/etc/steelcore/steelcore.toml`; then the three units above must name it
+   too, or the next deploy migrates and backs up the old database.
+   On a failed check: drop the new database, rename the old one back.
+3. **Server:** `deploy/deploy.sh <commit>`; the migration finds every file
+   applied (`0 applied`). Check: `deploy/deploy.sh --status`, then
+   `SELECT count(*) FROM core.player;` equals the count the script printed.
+4. **steelnet:** release the client 0.10.0 and raise `min_client_version`
+   (see "Lobby keys (W911)").
+
+Way back: stop the service, rename the databases back
+(`steelcore` -> `steelcore_new0100`, `steelcore_pre0100` -> `steelcore`),
+`deploy/deploy.sh --rollback <release before W911>`. Keep the old database
+until the new season runs; it is a full copy of the old campaign and
+accounts (backups of it are encrypted, see "Backups"). No data of either
+database goes into a repository.
 
 ## Season reset
 
