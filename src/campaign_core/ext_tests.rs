@@ -697,6 +697,74 @@ fn db_w920_lobby_key_limit_and_repeats() {
     });
 }
 
+/// W920 addendum 1 (review): a switch back to an older key (A, B, A) is a
+/// normal claim with an audit row; only a repeat of the newest key is silent.
+#[test]
+fn db_w920_switch_back_is_audited() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let gw = new_gateway(test_core(&pool).await, generous_limits());
+        let acc = synthetic_account(51);
+        let ticket = TicketSpec::valid(acc).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("W920Back", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let player = player_of(&pool, acc).await.unwrap();
+        let (a, b) = ([0x24u8; 16], [0x48u8; 16]);
+        let (mut conn, task) = ext_connect(&gw, &ticket).await;
+        for (id, k) in [(1, &a), (2, &b), (3, &a), (4, &a)] {
+            let f = ask(&mut conn, FrameType::LobbyKey, id, k).await.unwrap();
+            assert_eq!((f.kind, &f.payload[..]), (FrameType::LobbyKeyAck, &[0u8][..]), "frame {id}");
+        }
+        drop(conn);
+        task.await.unwrap();
+        let rows = audit_outcomes(&pool, player).await;
+        assert_eq!(rows.iter().filter(|(m, _)| m == "ExtLobbyKey").count(), 3, "A, B, A audited, the repeat of A not: {rows:?}");
+        let newest: Vec<u8> =
+            sqlx::query_scalar("SELECT lobby_key FROM lobby_key_claim WHERE player_id = $1 ORDER BY at DESC, claim_id DESC LIMIT 1")
+                .bind(player)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(newest, a.to_vec(), "A is the newest claim again");
+    });
+}
+
+/// W920 addendum 1 (review): a lobby key frame that the general extension
+/// limit refuses costs no token of the lobby key limit.
+#[test]
+fn db_w920_refused_frame_keeps_the_key_token() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let limits = Limits {
+            identity_ext_rate: 1e-9,
+            identity_ext_burst: 1.0,
+            identity_key_rate: 1e-9,
+            identity_key_burst: 4.0,
+            ..generous_limits()
+        };
+        let gw = new_gateway(test_core(&pool).await, limits);
+        let acc = synthetic_account(52);
+        let ticket = TicketSpec::valid(acc).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("W920Tok", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let (mut conn, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut conn, FrameType::LobbyKey, 1, &[0x35u8; 16]).await.unwrap();
+        assert_eq!(f.kind, FrameType::LobbyKeyAck);
+        // The general limit is used up: refused, the key token goes back.
+        for id in 2..=4 {
+            let f = ask(&mut conn, FrameType::LobbyKey, id, &[0x36u8; 16]).await.unwrap();
+            assert_eq!(error_of(&f), Some(ErrorCode::RateLimited as u8), "frame {id}");
+        }
+        drop(conn);
+        task.await.unwrap();
+        // One key token spent (frame 1), the three refused frames cost none.
+        for i in 0..3 {
+            assert!(gw.identity_key.allow(&acc), "key token {i} left");
+        }
+        assert!(!gw.identity_key.allow(&acc), "burst 4 minus the one accepted frame");
+    });
+}
+
 /// Review N1/M1: the channel's own audit rows do not make a pilot active;
 /// one side counts answer serves for the cache time.
 #[test]

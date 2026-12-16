@@ -102,12 +102,19 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         // throttled frame writes no audit row (a flood would fill audit_log).
         // W920 (review SOLL 3): lobby keys as well (the client retries on
         // RateLimited with a backoff).
-        let own_ok = match frame.kind {
-            FrameType::BotPlanReq => gw.identity_plan.allow(&ticket.account),
-            FrameType::LobbyKey => gw.identity_key.allow(&ticket.account),
-            _ => true,
+        // W920 addendum 1: a token of the own limit goes back if the general
+        // limit refuses the frame (no token lost on a refusal).
+        let own = match frame.kind {
+            FrameType::BotPlanReq => Some(&gw.identity_plan),
+            FrameType::LobbyKey => Some(&gw.identity_key),
+            _ => None,
         };
-        if !own_ok || !gw.identity_ext.allow(&ticket.account) {
+        let own_ok = own.is_none_or(|l| l.allow(&ticket.account));
+        let ext_ok = own_ok && gw.identity_ext.allow(&ticket.account);
+        if own_ok && !ext_ok && let Some(l) = own {
+            l.refund(&ticket.account);
+        }
+        if !ext_ok {
             let _ = systemd_log!(5, "gateway {:08x} account {}: ext rate limit", session_id, ticket.account);
             if send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;

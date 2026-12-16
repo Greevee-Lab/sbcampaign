@@ -238,6 +238,48 @@ fn limiter_forgets_idle_full_buckets() {
     assert!(l.has_tokens(&1));
 }
 
+/// W920 addendum 1: a refunded token is usable again, never above the burst.
+#[test]
+fn limiter_refund_gives_back_one_token() {
+    let l: KeyedLimiter<u32> = KeyedLimiter::new(1e-9, 2.0);
+    assert!(l.allow(&7) && l.allow(&7));
+    assert!(!l.allow(&7), "empty");
+    l.refund(&7);
+    assert!(l.allow(&7), "the refunded token");
+    assert!(!l.allow(&7));
+    // A full bucket stays at its burst.
+    l.refund(&8);
+    assert!(l.allow(&8) && l.allow(&8));
+    assert!(!l.allow(&8), "refund does not raise a full bucket above the burst");
+}
+
+/// W920 addendum 1 (review): every burst must be at least one token, else
+/// the gateway does not start (a clear message instead of refusing all).
+#[test]
+fn limits_refuse_a_burst_below_one() {
+    assert_eq!(Limits::default().check_bursts(), Ok(()), "the defaults");
+    assert!(Limits::from_toml(None).is_ok());
+    for name in [
+        "source_connect_burst",
+        "source_failure_burst",
+        "identity_connect_burst",
+        "identity_command_burst",
+        "identity_result_burst",
+        "identity_ext_burst",
+        "identity_plan_burst",
+        "identity_key_burst",
+    ] {
+        let t: toml::Table = format!("{name} = 0.5").parse().unwrap();
+        let e = Limits::from_toml(Some(&t)).expect_err(name);
+        assert!(e.contains(name) && e.contains("at least 1"), "{name}: {e}");
+        let t: toml::Table = format!("{name} = 1").parse().unwrap();
+        assert!(Limits::from_toml(Some(&t)).is_ok(), "{name} = 1 is a valid burst");
+    }
+    // Built in code (tests, not the config file): the same check.
+    let l = Limits { identity_key_burst: 0.99, ..Limits::default() };
+    assert!(l.check_bursts().unwrap_err().contains("identity_key_burst"));
+}
+
 // ---- Plausibility --------------------------------------------------------
 
 fn user_point(round: u16, turn: u16, map: u8, stat: u32) -> RxCommand {

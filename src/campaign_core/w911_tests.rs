@@ -396,10 +396,16 @@ async fn db_w920_repeat_of_a_key_writes_no_row() {
     assert_eq!(count(pool.clone()).await, 1, "retries of the same key: one row");
     assert_eq!(core.lobby_key(&ident, &b).await.unwrap(), LobbyKeyOutcome::Recorded);
     assert_eq!(core.lobby_key_of(p).await.unwrap(), Some(b.key));
-    // A late repeat of the older key makes it the newest claim again (the
-    // client only repeats the key of its current mission).
-    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Repeated);
+    // W920 addendum 1: a switch back to the older key (A, B, A) is no
+    // repeat: it changes the battle of the next result, so it is recorded
+    // (audit row at the gateway) and becomes the newest claim again.
+    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Recorded);
     assert_eq!(core.lobby_key_of(p).await.unwrap(), Some(a.key));
+    assert_eq!(count(pool.clone()).await, 2);
+    // Now A is the newest: its retry is a repeat again, B back is recorded.
+    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Repeated);
+    assert_eq!(core.lobby_key(&ident, &b).await.unwrap(), LobbyKeyOutcome::Recorded);
+    assert_eq!(core.lobby_key_of(p).await.unwrap(), Some(b.key));
     assert_eq!(count(pool.clone()).await, 2);
     // The schema itself refuses a second row of the same key.
     let dup = sqlx::query("INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)")

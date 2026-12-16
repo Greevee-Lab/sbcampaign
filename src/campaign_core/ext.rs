@@ -236,28 +236,50 @@ impl ExtCore for SbCampaignCore {
 ///
 /// W920 (review SOLL 3): one row per pilot and key. A repeat of the same key
 /// (the client retries after a lost answer) only renews its time, so it
-/// stays the newest claim. Returns `true` for a new row, `false` for a
-/// repeat (the caller writes no audit row for it).
+/// stays the newest claim.
+///
+/// W920 addendum 1 (review): only a repeat of the pilot's newest claim is a
+/// silent repeat. A switch back to an older key (A, B, then A again) changes
+/// which battle his next result joins, so it is a normal claim: its row
+/// becomes the newest again and the caller writes an audit row.
+///
+/// Returns `true` for a claim that changed the newest key (new row or a
+/// switch back), `false` for a repeat of the newest key (no audit row).
 pub async fn record_lobby_key(pool: &sqlx::PgPool, player: Uuid, claim: &LobbyKeyClaim) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // One claim of a pilot at a time (two connections of one pilot would
+    // otherwise both read the same newest claim).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('lobby_key_claim:' || $1::text, 0))")
+        .bind(player)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM lobby_key_claim WHERE player_id = $1 AND at < now() - make_interval(mins => $2)")
         .bind(player)
         .bind(super::battle::LOBBY_KEY_WINDOW_MINUTES)
         .execute(&mut *tx)
         .await?;
-    // xmax = 0 only on a freshly inserted row (an updated row carries the
-    // id of the updating transaction).
-    let inserted: bool = sqlx::query_scalar(
+    // The same order as `lobby_key_of` (the key his next result would join).
+    let newest: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT lobby_key FROM lobby_key_claim WHERE player_id = $1 ORDER BY at DESC, claim_id DESC LIMIT 1",
+    )
+    .bind(player)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let repeat = newest.as_deref() == Some(&claim.key[..]);
+    // A switch back renews the time and takes a fresh id, so the row is the
+    // newest claim in both sort keys even within one clock tick.
+    sqlx::query(
         "INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)
-         ON CONFLICT (player_id, lobby_key) DO UPDATE SET at = now()
-         RETURNING (xmax = 0)",
+         ON CONFLICT (player_id, lobby_key) DO UPDATE SET at = now(),
+             claim_id = CASE WHEN $3 THEN lobby_key_claim.claim_id ELSE EXCLUDED.claim_id END",
     )
     .bind(player)
     .bind(&claim.key[..])
-    .fetch_one(&mut *tx)
+    .bind(repeat)
+    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(inserted)
+    Ok(!repeat)
 }
 
 impl SbCampaignCore {

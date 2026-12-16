@@ -142,6 +142,27 @@ impl Default for Plausibility {
 }
 
 impl Limits {
+    /// W920 addendum 1 (review): every token bucket needs a burst of at least
+    /// one token. A smaller burst never fills up to one token, so the limit
+    /// would refuse every request (a silent outage instead of a limit).
+    pub fn check_bursts(&self) -> Result<(), String> {
+        for (name, v) in [
+            ("source_connect_burst", self.source_connect_burst),
+            ("source_failure_burst", self.source_failure_burst),
+            ("identity_connect_burst", self.identity_connect_burst),
+            ("identity_command_burst", self.identity_command_burst),
+            ("identity_result_burst", self.identity_result_burst),
+            ("identity_ext_burst", self.identity_ext_burst),
+            ("identity_plan_burst", self.identity_plan_burst),
+            ("identity_key_burst", self.identity_key_burst),
+        ] {
+            if !(v >= 1.0) {
+                return Err(format!("limits.{name} must be at least 1 (got {v}): a smaller burst refuses every request"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_toml(section: Option<&Table>) -> Result<Self, String> {
         let mut l = Limits::default();
         let Some(t) = section else { return Ok(l) };
@@ -224,6 +245,7 @@ impl Limits {
         if let Some(v) = int("max_ext_frames_per_connection")? {
             l.max_ext_frames_per_connection = v.min(u64::from(u32::MAX)) as u32;
         }
+        l.check_bursts()?;
         Ok(l)
     }
 }
@@ -298,6 +320,14 @@ impl<K: std::hash::Hash + Eq + Clone> KeyedLimiter<K> {
                 false
             }
         })
+    }
+
+    /// Give back a token taken by [`Self::allow`] (W920 addendum 1: a frame
+    /// that a second limit refuses costs no token of the first). Never above
+    /// the burst.
+    pub fn refund(&self, key: &K) {
+        let burst = self.burst;
+        self.with_bucket(key, |tokens| *tokens = (*tokens + 1.0).min(burst));
     }
 
     /// True if at least one token is left (takes none).
