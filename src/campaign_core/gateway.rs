@@ -137,6 +137,13 @@ impl GatewayCore for SbCampaignCore {
         .bind(serials)
         .execute(self.pool())
         .await?;
+        // W919 Nachtrag 3: every sortie, also with VTs not (or no longer) in
+        // the garage, makes the pilot's next save wait for the settlement
+        // (checks::battle_pending); the game saves the pay before it reports.
+        sqlx::query("UPDATE sp_account SET sortie_at = now() WHERE player_id = $1")
+            .bind(r.player_id)
+            .execute(self.pool())
+            .await?;
         Ok(())
     }
 

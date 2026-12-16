@@ -22,8 +22,9 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
 
-/// The modes of the campaign restart with 0.10.0 (deploy example).
-const RESTART: Modes = Modes { start_sp: Mode::Enforce, save: Mode::Observe, purchase: Mode::Enforce, capture: Mode::Observe };
+/// The modes of the campaign restart with 0.10.0 (deploy example; Nachtrag 3:
+/// `save` enforced as well).
+const RESTART: Modes = Modes { start_sp: Mode::Enforce, save: Mode::Enforce, purchase: Mode::Enforce, capture: Mode::Observe };
 
 fn parse(s: &str) -> Result<ServerChecks, String> {
     ServerChecks::from_toml(&s.parse::<toml::Table>().unwrap())
@@ -34,11 +35,11 @@ fn w919_modes_per_check_config() {
     // Without the section, and with `mode` alone: every check the same.
     assert_eq!(parse("").unwrap().modes, Modes::all(Mode::Off));
     assert_eq!(parse("[server_checks]\nmode = \"enforce\"").unwrap().modes, Modes::all(Mode::Enforce));
-    // The restart: default observe, start value and purchase enforce; the
-    // inline table and the sub-table are the same.
-    let inline = "[server_checks]\nmode = \"observe\"\nmodes = { start_sp = \"enforce\", purchase = \"enforce\" }";
+    // The restart: default observe, start value, save and purchase enforce;
+    // the inline table and the sub-table are the same.
+    let inline = "[server_checks]\nmode = \"observe\"\nmodes = { start_sp = \"enforce\", save = \"enforce\", purchase = \"enforce\" }";
     assert_eq!(parse(inline).unwrap().modes, RESTART);
-    let table = "[server_checks]\nmode = \"observe\"\n[server_checks.modes]\nstart_sp = \"enforce\"\npurchase = \"enforce\"";
+    let table = "[server_checks]\nmode = \"observe\"\n[server_checks.modes]\nstart_sp = \"enforce\"\nsave = \"enforce\"\npurchase = \"enforce\"";
     assert_eq!(parse(table).unwrap().modes, RESTART);
     // `modes` without `mode`: the checks not named stay off.
     let c = parse("[server_checks]\nmodes = { capture = \"observe\" }").unwrap();
@@ -229,45 +230,45 @@ async fn db_w919_restart_honest_pilot() {
 }
 
 /// The restart configuration with a manipulated pilot: the start value is
-/// corrected and a purchase the account does not cover is refused (both
-/// audited `enforce`); a save above the account is only audited (`observe`)
-/// and, as long as `save` is not `enforce`, raises the account (known limit,
-/// FORK.md "Modes per check (W919)").
+/// corrected, a purchase the account does not cover is refused and a save
+/// above the account is corrected (all audited `enforce`), so the purchase
+/// stays refused. With `save = "observe"` (the earlier example) the account
+/// follows the save and the same purchase goes through: the reason for the
+/// PO decision of Nachtrag 3.
 #[tokio::test]
 async fn db_w919_restart_manipulated_pilot() {
     let Some(pool) = test_pool().await else { return };
-    let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
-    let round = own_round();
-    let me = pl(round, 91);
-    let now = Utc::now();
-    account(&pool, me, "hsd", 0).await;
-    // A new pilot with 1 000 000 supply points starts with 5 000.
-    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(1_000_000)).await.unwrap();
-    assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
-    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
-    // A purchase above the 5 000 (the game would not send it; a changed
-    // client does): refused.
     let (ty, price) = cheap_vt(&pool).await;
     let n = (checks::START_SP / price + 1) as usize;
-    assert_eq!(
-        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
-        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
-    );
-    // A save with 1 000 000: audited, kept (save observe).
-    assert_eq!(save(&pool, &c, me, 1_000_000, now).await, SaveCheck::OverBound { reported: 1_000_000, allowed: checks::START_SP });
-    assert_eq!(stored_sp(&pool, me).await, 1_000_000);
-    assert_eq!(audits(&pool, me, "sp_over_bound").await, 1);
-    assert_eq!(
-        rows(&pool, me).await,
-        [("sp_new_pilot", "enforce"), ("purchase_refused", "enforce"), ("sp_over_bound", "observe")]
-            .map(|(a, o)| (a.to_string(), o.to_string()))
-            .to_vec()
-    );
-    // Known limit while `save` observes: the account follows the save.
-    assert_eq!(
-        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
-        PurchaseCheck::Ok { price: price * n as i64 }
-    );
+    let round = own_round();
+    let now = Utc::now();
+    for (k, save_mode) in [(91u128, Mode::Enforce), (92, Mode::Observe)] {
+        let c = ServerChecks { modes: Modes { save: save_mode, ..RESTART }, ..super::battle_tests::checks_on(Mode::Off) };
+        let me = pl(round, k);
+        account(&pool, me, "hsd", 0).await;
+        // A new pilot with 1 000 000 supply points starts with 5 000.
+        let created = checks::check_new_pilot(&pool, &c, me, pilot_with(1_000_000)).await.unwrap();
+        assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
+        sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
+        // A purchase above the 5 000 (the game would not send it; a changed
+        // client does): refused.
+        assert_eq!(
+            checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
+            PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+        );
+        // A save with 1 000 000.
+        assert_eq!(save(&pool, &c, me, 1_000_000, now).await, SaveCheck::OverBound { reported: 1_000_000, allowed: checks::START_SP });
+        assert_eq!(audits(&pool, me, "sp_over_bound").await, 1);
+        let again = checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap();
+        if save_mode == Mode::Enforce {
+            assert_eq!(stored_sp(&pool, me).await, checks::START_SP, "corrected");
+            assert_eq!(again, PurchaseCheck::Refused { reason: "price_not_covered", refuse: true });
+            assert_eq!(rows(&pool, me).await, pairs(&[("sp_new_pilot", "enforce"), ("purchase_refused", "enforce"), ("sp_over_bound", "enforce")]));
+        } else {
+            assert_eq!(stored_sp(&pool, me).await, 1_000_000, "kept");
+            assert_eq!(again, PurchaseCheck::Ok { price: price * n as i64 }, "save observed: the account follows the save");
+        }
+    }
 }
 
 // ---- Purchase over the account through VtAdd (campaign rules) ----------------------
@@ -816,4 +817,31 @@ async fn db_w919_settlement_floor_only_without_vt() {
         let mut conn = pool.acquire().await.unwrap();
         assert_eq!(bound(&mut conn, me).await, want, "with a VT: {with_vt}");
     }
+}
+
+/// Nachtrag 3 (time lapse): a sortie with a VT the server does not have in
+/// the pilot's garage (taken by a capture the server let through) is not
+/// recorded in battle_vt, but the gateway marks it; the game's save with the
+/// pay, sent before the report, waits for the settlement instead of being
+/// corrected. Once a result is in, the marker no longer holds the save.
+#[tokio::test]
+async fn db_w919_unknown_vt_sortie_waits() {
+    use crate::core_api::gateway::{GatewayCore, SortieRecord};
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let core = super::tests::test_core(&pool).await;
+    let me = pl(own_round(), 89);
+    let now = Utc::now();
+    account(&pool, me, "hsd", 1_000).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 1000)").bind(me).execute(&pool).await.unwrap();
+    core.record_sortie(SortieRecord { identity_id: me, player_id: me, faction: Faction::Hsd, vts: vec![(2, 4_123_456)] })
+        .await
+        .unwrap();
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM battle_vt WHERE player_id = $1").bind(me).fetch_one(&pool).await.unwrap();
+    assert_eq!(recorded, 0, "a VT not in the garage is not a recorded sortie");
+    assert_eq!(save(&pool, &c, me, 9_000, Utc::now()).await, SaveCheck::Pending);
+    assert_eq!(stored_sp(&pool, me).await, 9_000, "not corrected while the battle is open");
+    // Without the marker (sortie two hours ago) the same save is compared.
+    sqlx::query("UPDATE sp_account SET sortie_at = now() - interval '3 hours' WHERE player_id = $1").bind(me).execute(&pool).await.unwrap();
+    assert!(matches!(save(&pool, &c, me, 9_000, now).await, SaveCheck::OverBound { .. }));
 }

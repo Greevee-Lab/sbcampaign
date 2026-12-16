@@ -105,10 +105,11 @@ fn deploy_examples_parse_with_the_new_sections() {
         assert!(c.vt.is_empty(), "{name}: VT values are game data, never in the repository");
     }
     // The complete example of the campaign rules: everything on; W919: start
-    // value and purchase enforced from the restart, the rest observed first.
+    // value, save (Nachtrag 3) and purchase enforced from the restart,
+    // capture observed first.
     let root: toml::Table = include_str!("../../deploy/config/steelbound-rules.toml.example").parse().unwrap();
     let c = ServerChecks::from_toml(&root).unwrap();
-    let restart = Modes { start_sp: Mode::Enforce, save: Mode::Observe, purchase: Mode::Enforce, capture: Mode::Observe };
+    let restart = Modes { start_sp: Mode::Enforce, save: Mode::Enforce, purchase: Mode::Enforce, capture: Mode::Observe };
     assert_eq!((c.rules, c.modes, c.paired_results, c.jar_war_points), (RULES, restart, true, true));
     assert!(c.vt.is_empty(), "VT values are game data, never in the repository");
     assert!(root.get("bots").is_some_and(|b| b.as_table().is_some_and(|t| t.get("strength_table").is_none())));

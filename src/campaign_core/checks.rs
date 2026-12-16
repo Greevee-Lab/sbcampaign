@@ -11,7 +11,7 @@
 //! jar_war_points = true   # K03: accept JAR war point reports (needs paired_results)
 //! mode = "observe"        # K02: "off" | "observe" (audit only) | "enforce"
 //! # W919: the mode per check, `mode` is the default of the ones not named.
-//! modes = { start_sp = "enforce", purchase = "enforce" }
+//! modes = { start_sp = "enforce", save = "enforce", purchase = "enforce" }
 //! pay_margin_pct = 0      # K02: headroom on the computed mission pay (calibration)
 //! pay_margin_abs = 0
 //! # VT value (eng_data +0xA0) and generation (1..3) per VT type. Game data:
@@ -599,13 +599,18 @@ async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(),
 }
 
 /// The pilot has a battle the server has not settled yet: a result in an
-/// open battle, or a sortie without result within the sortie window.
+/// open battle, or a sortie without result within the sortie window: a
+/// recorded one (`battle_vt`, owned VTs) or, W919 Nachtrag 3, any VtSortie
+/// the gateway saw (`sp_account.sortie_at`) without a result after it.
 async fn battle_pending(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM gateway_result g JOIN battle b ON b.battle_id = g.battle_id
                         WHERE g.player_id = $1 AND b.settled_at IS NULL)
              OR EXISTS (SELECT 1 FROM battle_vt v WHERE v.player_id = $1 AND v.result_id IS NULL
-                        AND v.sortied_at > $2 - make_interval(mins => $3) AND v.sortied_at <= $2)",
+                        AND v.sortied_at > $2 - make_interval(mins => $3) AND v.sortied_at <= $2)
+             OR EXISTS (SELECT 1 FROM sp_account a WHERE a.player_id = $1
+                        AND a.sortie_at > $2 - make_interval(mins => $3) AND a.sortie_at <= $2
+                        AND NOT EXISTS (SELECT 1 FROM gateway_result g WHERE g.player_id = $1 AND g.at >= a.sortie_at))",
     )
     .bind(player)
     .bind(now)
