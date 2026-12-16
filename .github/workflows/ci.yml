@@ -128,7 +128,7 @@ jobs:
           createdb backfill_ci
           bash tools/test_identity_backfill.sh backfill_ci
 
-      - name: Core split (takeover, season reset, restore, way back) and test-only deploy
+      - name: Core split (takeover, season reset, restore, way back), test-only deploy, campaign reset into a new database
         env:
           PGHOST: 127.0.0.1
           PGUSER: sbcampaign
@@ -137,6 +137,8 @@ jobs:
           createdb split_ci
           bash tools/test_core_split.sh split_ci
           bash tools/test_activate.sh
+          createdb reset_campaign_ci
+          bash tools/test_reset_campaign.sh reset_campaign_ci
 
       - name: Core API (mutual TLS) against the release binary
         env:
