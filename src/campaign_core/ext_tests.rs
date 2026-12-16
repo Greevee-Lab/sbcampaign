@@ -648,6 +648,55 @@ fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
     });
 }
 
+/// W920 (review SOLL 3): lobby keys have their own slow limit (burst 4,
+/// 1/min). Honest use passes: a mission's key with two client retries and
+/// the next mission's key. A repeat of the same key writes neither a claim
+/// row nor an audit row; a throttled frame writes nothing; other requests
+/// keep their own limit.
+#[test]
+fn db_w920_lobby_key_limit_and_repeats() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let d = Limits::default();
+        assert_eq!(d.identity_key_burst, 4.0);
+        assert!((d.identity_key_rate - 1.0 / 60.0).abs() < 1e-12);
+        let limits = Limits { identity_key_rate: d.identity_key_rate, identity_key_burst: d.identity_key_burst, ..generous_limits() };
+        let gw = new_gateway(test_core(&pool).await, limits);
+        let acc = synthetic_account(49);
+        let ticket = TicketSpec::valid(acc).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("W920Key", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let player = player_of(&pool, acc).await.unwrap();
+        let (a, b, c) = ([0x21u8; 16], [0x42u8; 16], [0x63u8; 16]);
+        let (mut conn, task) = ext_connect(&gw, &ticket).await;
+        // Mission 1: the key and two retries of the client (answer lost).
+        for id in 1..=3 {
+            let f = ask(&mut conn, FrameType::LobbyKey, id, &a).await.unwrap();
+            assert_eq!((f.kind, &f.payload[..]), (FrameType::LobbyKeyAck, &[0u8][..]), "honest retry {id}");
+        }
+        // Mission 2: a new key.
+        let f = ask(&mut conn, FrameType::LobbyKey, 4, &b).await.unwrap();
+        assert_eq!((f.kind, &f.payload[..]), (FrameType::LobbyKeyAck, &[0u8][..]));
+        // Burst used up: throttled, the connection stays usable.
+        let f = ask(&mut conn, FrameType::LobbyKey, 5, &c).await.unwrap();
+        assert_eq!((error_of(&f), f.request_id), (Some(ErrorCode::RateLimited as u8), 5));
+        let f = ask(&mut conn, FrameType::SideCountsReq, 6, &[]).await.unwrap();
+        assert_eq!(f.kind, FrameType::SideCountsResp, "side counts are not lobby keys");
+        drop(conn);
+        task.await.unwrap();
+        let claims: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT lobby_key FROM lobby_key_claim WHERE player_id = $1 ORDER BY at, claim_id")
+                .bind(player)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(claims, vec![a.to_vec(), b.to_vec()], "one row per key, the throttled key not stored");
+        let rows = audit_outcomes(&pool, player).await;
+        assert_eq!(rows.iter().filter(|(m, _)| m == "ExtLobbyKey").count(), 2, "{rows:?}");
+        assert!(rows.iter().all(|(_, o)| o != "rate_limited" && o != "repeated"), "{rows:?}");
+    });
+}
+
 /// Review N1/M1: the channel's own audit rows do not make a pilot active;
 /// one side counts answer serves for the cache time.
 #[test]

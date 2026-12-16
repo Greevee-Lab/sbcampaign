@@ -61,6 +61,11 @@ pub struct Limits {
     /// and may write a row): sustained per second, burst.
     pub identity_plan_rate: f64,
     pub identity_plan_burst: f64,
+    /// W920 (review SOLL 3): lobby key frames per identity (each may write a
+    /// claim row and an audit row): sustained per second, burst. Honest use is
+    /// one to three per mission (retries of the client included).
+    pub identity_key_rate: f64,
+    pub identity_key_burst: f64,
 }
 
 impl Default for Limits {
@@ -89,6 +94,8 @@ impl Default for Limits {
             max_ext_frames_per_connection: 4,
             identity_plan_rate: 1.0 / 30.0,
             identity_plan_burst: 3.0,
+            identity_key_rate: 1.0 / 60.0,
+            identity_key_burst: 4.0,
         }
     }
 }
@@ -212,6 +219,8 @@ impl Limits {
         float("identity_ext_burst", &mut l.identity_ext_burst)?;
         float("identity_plan_rate", &mut l.identity_plan_rate)?;
         float("identity_plan_burst", &mut l.identity_plan_burst)?;
+        float("identity_key_rate", &mut l.identity_key_rate)?;
+        float("identity_key_burst", &mut l.identity_key_burst)?;
         if let Some(v) = int("max_ext_frames_per_connection")? {
             l.max_ext_frames_per_connection = v.min(u64::from(u32::MAX)) as u32;
         }

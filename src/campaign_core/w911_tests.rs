@@ -372,6 +372,58 @@ async fn db_w911_core_stores_the_claim() {
     assert_eq!(n, 1);
 }
 
+/// W920 (review SOLL 3): one claim row per pilot and key. A repeat renews
+/// only its time (and is the newest claim again), the core answers
+/// `Repeated` for it (no audit row at the gateway).
+#[tokio::test]
+async fn db_w920_repeat_of_a_key_writes_no_row() {
+    use crate::core_api::{ext::ExtCore, gateway::GatewayCore};
+    let Some(pool) = test_pool().await else { return };
+    let core = super::tests::test_core(&pool).await.with_checks(Box::leak(Box::new(checks_on(Mode::Off))));
+    let p = pl(own_round(), 801);
+    let ident = super::bot_result_tests::identity(p);
+    let (a, b) = (LobbyKeyClaim { key: [0x31; LOBBY_KEY_LEN] }, LobbyKeyClaim { key: [0x52; LOBBY_KEY_LEN] });
+    let count = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM lobby_key_claim WHERE player_id = $1")
+            .bind(p)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Recorded);
+    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Repeated);
+    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Repeated);
+    assert_eq!(count(pool.clone()).await, 1, "retries of the same key: one row");
+    assert_eq!(core.lobby_key(&ident, &b).await.unwrap(), LobbyKeyOutcome::Recorded);
+    assert_eq!(core.lobby_key_of(p).await.unwrap(), Some(b.key));
+    // A late repeat of the older key makes it the newest claim again (the
+    // client only repeats the key of its current mission).
+    assert_eq!(core.lobby_key(&ident, &a).await.unwrap(), LobbyKeyOutcome::Repeated);
+    assert_eq!(core.lobby_key_of(p).await.unwrap(), Some(a.key));
+    assert_eq!(count(pool.clone()).await, 2);
+    // The schema itself refuses a second row of the same key.
+    let dup = sqlx::query("INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)")
+        .bind(p)
+        .bind(&a.key[..])
+        .execute(&pool)
+        .await;
+    assert!(dup.is_err(), "UNIQUE (player_id, lobby_key)");
+    assert_eq!(ext::encode_lobby_key_ack(LobbyKeyOutcome::Repeated), vec![0], "answered like a new key");
+}
+
+/// W920 (review KANN 3): `Debug` of a claim never shows the key.
+#[test]
+fn w920_claim_debug_hides_the_key() {
+    let k = LobbyKeyClaim { key: [0xC7, 0x11, 0x5E, 0xA9, 0x00, 0xFF, 0x3D, 0x82, 0x19, 0x64, 0xB0, 0x4F, 0xE2, 0x7A, 0x0C, 0x96] };
+    let s = format!("{k:?} {k:#?}");
+    let hex: String = k.key.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!s.to_lowercase().contains(&hex), "{s}");
+    assert!(!s.contains("199") && !s.contains("[") && !s.contains("key:"), "no byte list: {s}");
+    assert!(s.contains(&format!("{:08x}", k.tag())), "{s}");
+    let other = LobbyKeyClaim { key: [0x5A; LOBBY_KEY_LEN] };
+    assert_ne!(k.tag(), other.tag(), "the tag tells claims apart");
+}
+
 /// Wire format of `lobby_key` (16 bytes) and its answer.
 #[test]
 fn w911_lobby_key_frame() {

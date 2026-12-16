@@ -167,10 +167,27 @@ pub const LOBBY_KEY_LEN: usize = 16;
 /// into a battle only with reports of the same key (`battle::assign`), so
 /// two lobbies on the same map stay two battles. The key is no proof of
 /// anything: a pilot can only file his **own** reports under it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// W920 (review KANN 3): `Debug` never prints the key (logs, panics), only
+/// a short tag that tells two claims apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LobbyKeyClaim {
     /// Never all zero.
     pub key: [u8; LOBBY_KEY_LEN],
+}
+
+impl LobbyKeyClaim {
+    /// A short tag of the key for logs: FNV-1a over the key, 32 bits. Tells
+    /// two claims apart; the key cannot be read back from it.
+    pub fn tag(&self) -> u32 {
+        self.key.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+    }
+}
+
+impl std::fmt::Debug for LobbyKeyClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LobbyKeyClaim {{ tag: {:08x} }}", self.tag())
+    }
 }
 
 /// What the core did with a `lobby_key`.
@@ -178,6 +195,9 @@ pub struct LobbyKeyClaim {
 pub enum LobbyKeyOutcome {
     /// Stored; the pilot's next result reports carry it.
     Recorded,
+    /// W920: the pilot sent this key before (a retry of the client): only its
+    /// time is renewed. Answered like `Recorded`, but no new audit row.
+    Repeated,
 }
 
 /// Active pilots of one side (#209, K14).

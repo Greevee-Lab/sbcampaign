@@ -511,6 +511,8 @@ pub fn encode_lobby_key(k: &LobbyKeyClaim) -> Vec<u8> {
 
 pub fn encode_lobby_key_ack(outcome: LobbyKeyOutcome) -> Vec<u8> {
     vec![match outcome {
-        LobbyKeyOutcome::Recorded => 0,
+        // W920: a repeated key is stored as well (time renewed); the client
+        // cannot tell the two apart and need not.
+        LobbyKeyOutcome::Recorded | LobbyKeyOutcome::Repeated => 0,
     }]
 }

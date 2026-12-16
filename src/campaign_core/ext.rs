@@ -210,8 +210,11 @@ impl ExtCore for SbCampaignCore {
     }
 
     async fn lobby_key(&self, pilot: &ResolvedIdentity, claim: &LobbyKeyClaim) -> Result<LobbyKeyOutcome, StoreError> {
-        record_lobby_key(self.pool(), pilot.player_id, claim).await?;
-        Ok(LobbyKeyOutcome::Recorded)
+        Ok(if record_lobby_key(self.pool(), pilot.player_id, claim).await? {
+            LobbyKeyOutcome::Recorded
+        } else {
+            LobbyKeyOutcome::Repeated
+        })
     }
 
     async fn side_counts(&self) -> Result<Option<SideCounts>, StoreError> {
@@ -230,19 +233,31 @@ impl ExtCore for SbCampaignCore {
 /// W911: store a pilot's lobby key claim (`sql/fork/w820_fundament.sql`) and
 /// drop his claims that no result can use any more (older than the sortie
 /// window, [`super::battle::LOBBY_KEY_WINDOW_MINUTES`]).
-pub async fn record_lobby_key(pool: &sqlx::PgPool, player: Uuid, claim: &LobbyKeyClaim) -> Result<(), sqlx::Error> {
+///
+/// W920 (review SOLL 3): one row per pilot and key. A repeat of the same key
+/// (the client retries after a lost answer) only renews its time, so it
+/// stays the newest claim. Returns `true` for a new row, `false` for a
+/// repeat (the caller writes no audit row for it).
+pub async fn record_lobby_key(pool: &sqlx::PgPool, player: Uuid, claim: &LobbyKeyClaim) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM lobby_key_claim WHERE player_id = $1 AND at < now() - make_interval(mins => $2)")
         .bind(player)
         .bind(super::battle::LOBBY_KEY_WINDOW_MINUTES)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)")
-        .bind(player)
-        .bind(&claim.key[..])
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await
+    // xmax = 0 only on a freshly inserted row (an updated row carries the
+    // id of the updating transaction).
+    let inserted: bool = sqlx::query_scalar(
+        "INSERT INTO lobby_key_claim (player_id, lobby_key) VALUES ($1, $2)
+         ON CONFLICT (player_id, lobby_key) DO UPDATE SET at = now()
+         RETURNING (xmax = 0)",
+    )
+    .bind(player)
+    .bind(&claim.key[..])
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(inserted)
 }
 
 impl SbCampaignCore {

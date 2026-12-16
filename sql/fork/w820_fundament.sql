@@ -55,13 +55,12 @@ ALTER TABLE gateway_result
     ADD COLUMN side       faction,
     -- W911: the lobby key the pilot claimed for this mission (the result is
     -- refused without one); a battle only takes reports of its own key.
-    ADD COLUMN lobby_key  bytea CHECK (octet_length(lobby_key) = 16);
+    -- W920: NOT NULL from the start, no transition (the schema needs a new
+    -- database, deploy/README).
+    ADD COLUMN lobby_key  bytea NOT NULL CHECK (octet_length(lobby_key) = 16);
 
 -- Every row before this migration was applied when it arrived.
 UPDATE gateway_result SET applied_at = at;
--- W911: a row of an older release belongs to no known lobby: a key of its own.
-UPDATE gateway_result SET lobby_key = decode(md5('w911:' || result_id), 'hex');
-ALTER TABLE gateway_result ALTER COLUMN lobby_key SET NOT NULL;
 
 CREATE INDEX gateway_result_battle_idx ON gateway_result (battle_id);
 
@@ -76,12 +75,15 @@ CREATE INDEX gateway_result_battle_idx ON gateway_result (battle_id);
 -- (gateway_result.lobby_key) and a battle only takes reports of its own key
 -- (battle.lobby_key, src/campaign_core/battle.rs). The key is random, not
 -- personal, never exported. Claims older than the sortie window are deleted
--- when the pilot sends a new one; a season reset empties the table.
+-- when the pilot sends a new one; a season reset empties the table. A
+-- repeat of the same key only renews `at` (W920, ON CONFLICT).
 CREATE TABLE lobby_key_claim (
     claim_id   bigserial   PRIMARY KEY,
     player_id  uuid        NOT NULL,
     lobby_key  bytea       NOT NULL CHECK (octet_length(lobby_key) = 16 AND lobby_key <> '\x00000000000000000000000000000000'::bytea),
-    at         timestamptz NOT NULL DEFAULT now()
+    at         timestamptz NOT NULL DEFAULT now(),
+    -- W920: one row per pilot and key; a repeat only renews `at`.
+    UNIQUE (player_id, lobby_key)
 );
 CREATE INDEX lobby_key_claim_player_idx ON lobby_key_claim (player_id, at DESC);
 

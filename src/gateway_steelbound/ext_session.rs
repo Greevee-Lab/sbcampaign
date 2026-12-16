@@ -18,7 +18,7 @@ use crate::{
     command,
     core_api::{
         CampaignCore, ResolvedIdentity, VerifiedBy,
-        ext::{BotPlanRequest, BotResultReport, ExtCore, SideFaction},
+        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, SideFaction},
         gateway::{GameWrite, GatewayCore},
         transport::BoxedTransport,
     },
@@ -27,6 +27,10 @@ use crate::{
 use tokio::io::AsyncWriteExt;
 use tokio_util::codec::Framed;
 use uuid::Uuid;
+
+/// W920: audit outcome of a request that writes no audit row (a repeat of
+/// the same lobby key).
+const NO_AUDIT: &str = "repeated";
 
 /// What a request ended with (audit outcome and the answer frame).
 enum Answer {
@@ -96,8 +100,14 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         let write = write_name(frame.kind);
         // W835 (review M2/M3): plan requests have their own, slower limit; a
         // throttled frame writes no audit row (a flood would fill audit_log).
-        let plan_ok = frame.kind != FrameType::BotPlanReq || gw.identity_plan.allow(&ticket.account);
-        if !plan_ok || !gw.identity_ext.allow(&ticket.account) {
+        // W920 (review SOLL 3): lobby keys as well (the client retries on
+        // RateLimited with a backoff).
+        let own_ok = match frame.kind {
+            FrameType::BotPlanReq => gw.identity_plan.allow(&ticket.account),
+            FrameType::LobbyKey => gw.identity_key.allow(&ticket.account),
+            _ => true,
+        };
+        if !own_ok || !gw.identity_ext.allow(&ticket.account) {
             let _ = systemd_log!(5, "gateway {:08x} account {}: ext rate limit", session_id, ticket.account);
             if send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;
@@ -105,7 +115,10 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             continue;
         }
         let (answer, outcome) = request(gw, &mut client, ticket, &identity, &frame).await;
-        audit(gw, &identity, write, outcome).await;
+        // W920 (review SOLL 3): a repeat of the same lobby key writes no row.
+        if outcome != NO_AUDIT {
+            audit(gw, &identity, write, outcome).await;
+        }
         let fatal = matches!(answer, Answer::Error(ErrorCode::Malformed));
         if send(&mut client, frame.version, frame.request_id, answer).await.is_err() || fatal {
             break;
@@ -198,7 +211,10 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 return (Answer::Error(ErrorCode::Refused), "implausible");
             }
             match core.lobby_key(identity, &claim).await {
-                Ok(outcome) => (Answer::Frame(FrameType::LobbyKeyAck, ext::encode_lobby_key_ack(outcome)), "ok"),
+                Ok(outcome) => {
+                    let audit = if outcome == LobbyKeyOutcome::Repeated { NO_AUDIT } else { "ok" };
+                    (Answer::Frame(FrameType::LobbyKeyAck, ext::encode_lobby_key_ack(outcome)), audit)
+                }
                 Err(e) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: lobby key: {}", sid, e);
                     (Answer::Error(ErrorCode::Unavailable), "error")
