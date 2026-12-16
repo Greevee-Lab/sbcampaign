@@ -1113,7 +1113,7 @@ class Run:
                 log("lobby key refused for %s: type 0x%02X %s" % (p.name, ans[0][0], ans[0][1].hex()))
                 self.events["lobby_key_refused"] += 1
         if counted:
-            k = (rnd, turn)
+            k = "r%dt%d" % (rnd, turn)  # a string: the events go into the JSON report (--report)
             self.events["lobby_keys"][k] = self.events["lobby_keys"].get(k, 0) + 1
 
     def human_battle(self, rnd, turn, mp, side_a, side_b, team_a, team_b):
@@ -1573,7 +1573,7 @@ class Run:
         # W911: each lobby key of the turn is exactly one lobby battle (claim -> report -> battle), none shared.
         # A later report of a pilot (e.g. the cheater's extra reports) carries his newest key; it may not join the
         # lobby battle again (once per kind) and stays alone: such a battle has one pilot and is never scored.
-        played = self.events["lobby_keys"].get((rnd, turn), 0)
+        played = self.events["lobby_keys"].get("r%dt%d" % (rnd, turn), 0)
         row = self.pg.one(
             "WITH b AS (SELECT b.battle_id, b.lobby_key, b.outcome,"
             "  row_number() OVER (PARTITION BY b.lobby_key ORDER BY b.opened_at, b.battle_id) AS nth,"
