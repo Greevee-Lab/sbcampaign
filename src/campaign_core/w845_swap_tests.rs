@@ -10,7 +10,7 @@
 //! status follow the new side, and coming back finds the old side as it was.
 
 use super::{
-    checks::{self, Mode, ServerChecks},
+    checks::{self, Mode, Modes, ServerChecks},
     economy::{self, SteelboundRules},
     takt_tests::{W821_DB, isolate, set_turn, utc},
     tests::{session, test_pool},
@@ -24,7 +24,7 @@ use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 
 fn rules_observe() -> ServerChecks {
-    ServerChecks { paired_results: true, mode: Mode::Observe, rules: SteelboundRules { enabled: true }, ..Default::default() }
+    ServerChecks { paired_results: true, modes: Modes::all(Mode::Observe), rules: SteelboundRules { enabled: true }, ..Default::default() }
 }
 
 /// A connection of the pilot on one side (the game opens one per transaction).

@@ -10,6 +10,8 @@
 //! paired_results = true   # K01: war points only for scored battles (battle.rs)
 //! jar_war_points = true   # K03: accept JAR war point reports (needs paired_results)
 //! mode = "observe"        # K02: "off" | "observe" (audit only) | "enforce"
+//! # W919: the mode per check, `mode` is the default of the ones not named.
+//! modes = { start_sp = "enforce", purchase = "enforce" }
 //! pay_margin_pct = 0      # K02: headroom on the computed mission pay (calibration)
 //! pay_margin_abs = 0
 //! # VT value (eng_data +0xA0) and generation (1..3) per VT type. Game data:
@@ -34,6 +36,14 @@
 //! **Captures**: only enemy VTs that were sortied in the same battle (a
 //! sortie of the owner within the window of the capturer's own sortie,
 //! `battle_vt`), lost there, and not captured yet.
+//!
+//! **Modes per check** (W919, [`Check`]): `start_sp` (supply points of a new
+//! pilot), `save` (a stored pilot record against the account; the mission
+//! pay, awards, round bonus and trades only raise or move the account, they
+//! act through this check), `purchase` (catalog, rules, price against the
+//! account) and `capture`. The account itself ([`Modes::account`]) is kept
+//! while one of `start_sp`, `save`, `purchase` is not `off`; a check in `off`
+//! then neither audits nor corrects nor refuses.
 
 use super::battle::SettledPilot;
 use super::economy::{self, SteelboundRules};
@@ -63,11 +73,102 @@ pub enum Mode {
     Enforce,
 }
 
+impl Mode {
+    fn parse(v: &toml::Value, name: &str) -> Result<Mode, String> {
+        match v.as_str() {
+            Some("off") => Ok(Mode::Off),
+            Some("observe") => Ok(Mode::Observe),
+            Some("enforce") => Ok(Mode::Enforce),
+            _ => Err(format!("server_checks.{name} must be \"off\", \"observe\" or \"enforce\"")),
+        }
+    }
+
+    /// `outcome` of an audit row.
+    fn outcome(self) -> &'static str {
+        match self {
+            Mode::Enforce => "enforce",
+            _ => "observe",
+        }
+    }
+}
+
+/// W919: the checks with a mode of their own (`[server_checks] modes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Supply points of a new pilot ([`check_new_pilot`]).
+    StartSp,
+    /// A stored pilot record against the account ([`check_save`], the
+    /// earlier saves of [`credit_battle`]); also the audit rows of the pay
+    /// and trade bookings.
+    Save,
+    /// VtAdd ([`check_purchase_in`]).
+    Purchase,
+    /// VtCapture ([`check_capture`]).
+    Capture,
+}
+
+impl Check {
+    pub const ALL: [Check; 4] = [Check::StartSp, Check::Save, Check::Purchase, Check::Capture];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Check::StartSp => "start_sp",
+            Check::Save => "save",
+            Check::Purchase => "purchase",
+            Check::Capture => "capture",
+        }
+    }
+}
+
+/// W919: the mode of each check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modes {
+    pub start_sp: Mode,
+    pub save: Mode,
+    pub purchase: Mode,
+    pub capture: Mode,
+}
+
+impl Modes {
+    /// Every check in the same mode.
+    pub const fn all(m: Mode) -> Self {
+        Modes { start_sp: m, save: m, purchase: m, capture: m }
+    }
+
+    pub fn of(&self, c: Check) -> Mode {
+        match c {
+            Check::StartSp => self.start_sp,
+            Check::Save => self.save,
+            Check::Purchase => self.purchase,
+            Check::Capture => self.capture,
+        }
+    }
+
+    fn set(&mut self, c: Check, m: Mode) {
+        match c {
+            Check::StartSp => self.start_sp = m,
+            Check::Save => self.save = m,
+            Check::Purchase => self.purchase = m,
+            Check::Capture => self.capture = m,
+        }
+    }
+
+    /// The supply point account is kept (bound, credits, purchases): one of
+    /// the checks that read it is on.
+    pub fn account(&self) -> bool {
+        [self.start_sp, self.save, self.purchase].iter().any(|&m| m != Mode::Off)
+    }
+}
+
+/// Keys of `[server_checks]` (W919: any other key stops the start).
+const KEYS: [&str; 7] = ["paired_results", "jar_war_points", "mode", "modes", "pay_margin_pct", "pay_margin_abs", "vt"];
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerChecks {
     pub paired_results: bool,
     pub jar_war_points: bool,
-    pub mode: Mode,
+    /// W919: the mode per check (was one `mode` for all).
+    pub modes: Modes,
     pub pay_margin_pct: i64,
     pub pay_margin_abs: i64,
     /// VT type -> (value, generation).
@@ -90,6 +191,9 @@ impl ServerChecks {
         }
         let Some(t) = root.get("server_checks") else { return c.paired_for_the_rules() };
         let t = t.as_table().ok_or("server_checks: not a table")?;
+        if let Some(k) = t.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Err(format!("server_checks: unknown key {k:?}"));
+        }
         let flag = |name: &str| -> Result<bool, String> {
             match t.get(name) {
                 None => Ok(false),
@@ -110,12 +214,21 @@ impl ServerChecks {
         if c.jar_war_points && !c.paired_results {
             return Err("server_checks.jar_war_points needs paired_results (the side of a JAR pilot comes from the pairing)".into());
         }
-        c.mode = match t.get("mode").map(|v| v.as_str()) {
-            None | Some(Some("off")) => Mode::Off,
-            Some(Some("observe")) => Mode::Observe,
-            Some(Some("enforce")) => Mode::Enforce,
-            _ => return Err("server_checks.mode must be \"off\", \"observe\" or \"enforce\"".into()),
+        let default = match t.get("mode") {
+            None => Mode::Off,
+            Some(v) => Mode::parse(v, "mode")?,
         };
+        c.modes = Modes::all(default);
+        if let Some(m) = t.get("modes") {
+            let m = m.as_table().ok_or("server_checks.modes: not a table")?;
+            for (k, v) in m {
+                let check = Check::ALL
+                    .into_iter()
+                    .find(|c| c.key() == k)
+                    .ok_or_else(|| format!("server_checks.modes: unknown check {k:?} (start_sp, save, purchase, capture)"))?;
+                c.modes.set(check, Mode::parse(v, &format!("modes.{k}"))?);
+            }
+        }
         c.pay_margin_pct = int("pay_margin_pct")?;
         c.pay_margin_abs = int("pay_margin_abs")?;
         if let Some(vt) = t.get("vt") {
@@ -356,15 +469,17 @@ pub const SHOP_COST_UNIT: i64 = 100;
 
 // ---- Database ------------------------------------------------------------------
 
-async fn audit(conn: &mut PgConnection, c: &ServerChecks, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+/// Audit row of a check in `mode` (W919: the mode of that check; none in
+/// `off`, the account is then only kept for the other checks).
+async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+    if mode == Mode::Off {
+        return Ok(());
+    }
     sqlx::query("INSERT INTO audit_log (source, action, player_id, detail, outcome) VALUES ('server-checks', $1, $2, $3, $4)")
         .bind(action)
         .bind(player)
         .bind(detail)
-        .bind(match c.mode {
-            Mode::Enforce => "enforce",
-            _ => "observe",
-        })
+        .bind(mode.outcome())
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -472,7 +587,7 @@ async fn compare(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, a: &mu
     for (r, s) in earlier.into_iter().flatten() {
         let allowed = (a.bound + s).max(FLOOR_SP);
         if r > allowed {
-            audit(conn, c, "sp_over_bound", player, format!("reported {r} allowed {allowed} earlier_save")).await?;
+            audit(conn, c.modes.save, "sp_over_bound", player, format!("reported {r} allowed {allowed} earlier_save")).await?;
         }
     }
     let allowed = (a.bound + spent).max(FLOOR_SP);
@@ -484,12 +599,13 @@ async fn compare(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, a: &mu
         a.bound = reported - spent;
         return Ok(SaveCheck::Ok);
     }
-    audit(conn, c, "sp_over_bound", player, format!("reported {reported} allowed {allowed}")).await?;
-    if c.mode == Mode::Enforce {
+    audit(conn, c.modes.save, "sp_over_bound", player, format!("reported {reported} allowed {allowed}")).await?;
+    if c.modes.save == Mode::Enforce {
         correct_stored(conn, player, allowed).await?;
         a.bound = allowed - spent;
     } else {
-        // Observe: measure every save on its own (calibration).
+        // Observe (and off while the account is kept for another check):
+        // measure every save on its own (calibration).
         a.bound = reported - spent;
     }
     Ok(SaveCheck::OverBound { reported, allowed })
@@ -516,7 +632,7 @@ fn keep_peak(a: &mut Account, reported: i64) {
 /// A pilot record was stored (SetUserInfo, AwardClaim): check its supply
 /// points against the account. Run after the record is stored.
 pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[u8], now: DateTime<Utc>) -> Result<SaveCheck, sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(SaveCheck::Off);
     }
     let Some(reported) = sp_of(pilot) else { return Ok(SaveCheck::Off) };
@@ -525,7 +641,7 @@ pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[
         None => {
             let a = Account::new(reported);
             store(&mut tx, player, &a).await?;
-            audit(&mut tx, c, "sp_baseline", player, format!("reported {reported}")).await?;
+            audit(&mut tx, c.modes.save, "sp_baseline", player, format!("reported {reported}")).await?;
             SaveCheck::Baseline
         }
         Some(mut a) => {
@@ -548,18 +664,19 @@ pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[
 /// A new pilot (NewUserInfo): supply points must be the start value.
 /// Returns the record to store (corrected in `enforce`).
 pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, mut pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(pilot);
     }
+    let mode = c.modes.start_sp;
     let reported = sp_of(&pilot).unwrap_or(0);
     let mut tx = pool.begin().await?;
     if reported != START_SP {
-        audit(&mut tx, c, "sp_new_pilot", player, format!("reported {reported} start {START_SP}")).await?;
-        if c.mode == Mode::Enforce {
+        audit(&mut tx, mode, "sp_new_pilot", player, format!("reported {reported} start {START_SP}")).await?;
+        if mode == Mode::Enforce {
             set_sp(&mut pilot, START_SP);
         }
     }
-    let bound = if c.mode == Mode::Enforce { START_SP } else { reported };
+    let bound = if mode == Mode::Enforce { START_SP } else { reported };
     store(&mut tx, player, &Account::new(bound)).await?;
     tx.commit().await?;
     Ok(pilot)
@@ -582,7 +699,7 @@ async fn credit(conn: &mut PgConnection, player: Uuid, amount: i64) -> Result<()
 /// supply points of the stored record before, of the traded record). Runs in
 /// the caller's transaction. Returns the amount moved (0 = nothing).
 pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uuid, Option<i64>, Option<i64>); 2]) -> Result<i64, sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(0);
     }
     let delta = |i: usize| match sides[i] {
@@ -606,7 +723,7 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
     ar.bound = (ar.bound + amount).min(SP_CAP);
     store(conn, sides[giver].0, &ag).await?;
     store(conn, sides[receiver].0, &ar).await?;
-    audit(conn, c, "sp_trade", sides[receiver].0, format!("received {amount}")).await?;
+    audit(conn, c.modes.save, "sp_trade", sides[receiver].0, format!("received {amount}")).await?;
     Ok(amount)
 }
 
@@ -614,7 +731,7 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
 /// checked. Upper bound: every ranked category with the highest amount of
 /// the list (turn awards `turn_points`, round awards `round_points`).
 pub async fn credit_award(pool: &PgPool, c: &ServerChecks, player: Uuid, ranked_categories: i64, is_turn: bool) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
     }
     let cfg = crate::get_config();
@@ -640,7 +757,7 @@ pub async fn award_categories(pool: &PgPool, player: Uuid, round: i16, turn: i16
 /// RoundPoints (SupplyPoint 0x1028): the game adds the bonus once per round
 /// and pilot (`Pilot+0x14`); the account credits it once per round.
 pub async fn credit_round_bonus(pool: &PgPool, c: &ServerChecks, player: Uuid, round: i16, amount: i64) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
     }
     let mut tx = pool.begin().await?;
@@ -657,7 +774,7 @@ pub async fn credit_round_bonus(pool: &PgPool, c: &ServerChecks, player: Uuid, r
 /// A settled battle (battle.rs): add each pilot's highest mission pay to his
 /// account, then check a save that waited for it.
 pub async fn credit_battle(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, pilots: &[SettledPilot], now: DateTime<Utc>) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
     }
     for p in pilots {
@@ -670,7 +787,7 @@ pub async fn credit_battle(conn: &mut PgConnection, c: &ServerChecks, battle_id:
                 // pairs, and then store any value). Only the part of the pay
                 // that needs no opponent; marked for the calibration.
                 let pay = mission_pay_unknown_max(c, p);
-                audit(conn, c, "sp_pay_unknown", p.player_id, format!("battle {battle_id} credited {pay}")).await?;
+                audit(conn, c.modes.save, "sp_pay_unknown", p.player_id, format!("battle {battle_id} credited {pay}")).await?;
                 a.bound = (a.bound.max(FLOOR_SP) + pay).min(SP_CAP);
             }
         }
@@ -705,7 +822,8 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
 /// [`check_purchase`] on a connection (in its own transaction, a savepoint
 /// when the connection is in one).
 pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, faction: Faction, types: &[u16], now: DateTime<Utc>) -> Result<PurchaseCheck, sqlx::Error> {
-    if c.mode == Mode::Off || types.is_empty() {
+    let mode = c.modes.purchase;
+    if mode == Mode::Off || types.is_empty() {
         return Ok(PurchaseCheck::Off);
     }
     let faction_enum = faction;
@@ -722,7 +840,7 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
         .fetch_optional(&mut *tx)
         .await?
         .unwrap_or((0, 0));
-    let refuse = c.mode == Mode::Enforce;
+    let refuse = mode == Mode::Enforce;
     let mut price = 0i64;
     let mut reason = None;
     if c.rules.enabled {
@@ -731,7 +849,7 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
         // economy::buy); the account is checked for the rest.
         let rules = purchase_rules(&mut tx, player, faction_enum, types).await?;
         for &(t, r) in &rules.refused {
-            audit(&mut tx, c, "purchase_refused", player, format!("{} type {t}", refusal_code(r))).await?;
+            audit(&mut tx, mode, "purchase_refused", player, format!("{} type {t}", refusal_code(r))).await?;
         }
         price = economy::capcom_price(&mut tx, &rules.granted).await?;
     } else {
@@ -766,7 +884,7 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
     let r = match reason {
         None => PurchaseCheck::Ok { price },
         Some(reason) => {
-            audit(&mut tx, c, "purchase_refused", player, format!("{reason} price {price}")).await?;
+            audit(&mut tx, mode, "purchase_refused", player, format!("{reason} price {price}")).await?;
             PurchaseCheck::Refused { reason, refuse }
         }
     };
@@ -796,7 +914,9 @@ pub async fn add_vts(conn: &mut PgConnection, c: &ServerChecks, client: &mut Cli
     } else {
         crate::command::vt_add(client, vt_list).await?
     };
-    if check != PurchaseCheck::Off
+    // W919: booked whenever the account is kept, also with `purchase = "off"`
+    // (the save check compares with the account).
+    if c.modes.account()
         && let TxCommand::VtAdd { vt_list: bought, .. } = &tx
         && !bought.is_empty()
     {
@@ -815,7 +935,7 @@ pub async fn purchase_done(pool: &PgPool, c: &ServerChecks, player: Uuid, price:
 
 /// [`purchase_done`] on a connection.
 pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, price: i64) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
@@ -835,7 +955,8 @@ pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player:
 /// VtCapture: the VTs of the list that may be captured. Observe returns the
 /// whole list (refusals audited); enforce only the allowed ones.
 pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, faction: Faction, vts: VTEntryList, now: DateTime<Utc>) -> Result<VTEntryList, sqlx::Error> {
-    if c.mode == Mode::Off || vts.is_empty() {
+    let mode = c.modes.capture;
+    if mode == Mode::Off || vts.is_empty() {
         return Ok(vts);
     }
     let faction = faction_text(faction);
@@ -866,7 +987,7 @@ pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, factio
         .bind(super::public::MATCH_WINDOW_SECS as f64)
         .fetch_one(&mut *tx)
         .await?;
-        if ok || c.mode != Mode::Enforce {
+        if ok || mode != Mode::Enforce {
             allowed.push(vt);
         }
         if !ok {
@@ -874,7 +995,7 @@ pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, factio
         }
     }
     if refused > 0 {
-        audit(&mut tx, c, "capture_refused", player, format!("{refused} of {total}")).await?;
+        audit(&mut tx, mode, "capture_refused", player, format!("{refused} of {total}")).await?;
     }
     tx.commit().await?;
     Ok(allowed)

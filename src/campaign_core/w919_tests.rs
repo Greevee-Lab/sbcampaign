@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! W919 (#207): the mode per server check (`[server_checks] mode` is the
+//! default, `modes = { start_sp, save, purchase, capture }` the checks of
+//! their own): configuration and its errors, every check on its own, the
+//! mixed configuration of the campaign restart (start value and purchase
+//! `enforce`, the rest `observe`) with an honest and a manipulated pilot,
+//! and a purchase over the account refused and audited through VtAdd.
+
+use super::{
+    battle_tests::own_round,
+    battle_tests::pl,
+    checks::{self, Check, Mode, Modes, PurchaseCheck, SaveCheck, ServerChecks},
+    checks_tests::{account, audits, pilot_with, save, sortie, stored_sp},
+    economy::{self, SteelboundRules},
+    integration_tests::{client, vt_add},
+    takt_tests::{W821_DB, isolate, set_turn, utc},
+    tests::test_pool,
+};
+use crate::client::Faction;
+use crate::command::VTEntry;
+use chrono::{DateTime, Duration, Utc};
+use sqlx::{Acquire, PgConnection, PgPool};
+use uuid::Uuid;
+
+/// The modes of the campaign restart with 0.10.0 (deploy example).
+const RESTART: Modes = Modes { start_sp: Mode::Enforce, save: Mode::Observe, purchase: Mode::Enforce, capture: Mode::Observe };
+
+fn parse(s: &str) -> Result<ServerChecks, String> {
+    ServerChecks::from_toml(&s.parse::<toml::Table>().unwrap())
+}
+
+#[test]
+fn w919_modes_per_check_config() {
+    // Without the section, and with `mode` alone: every check the same.
+    assert_eq!(parse("").unwrap().modes, Modes::all(Mode::Off));
+    assert_eq!(parse("[server_checks]\nmode = \"enforce\"").unwrap().modes, Modes::all(Mode::Enforce));
+    // The restart: default observe, start value and purchase enforce; the
+    // inline table and the sub-table are the same.
+    let inline = "[server_checks]\nmode = \"observe\"\nmodes = { start_sp = \"enforce\", purchase = \"enforce\" }";
+    assert_eq!(parse(inline).unwrap().modes, RESTART);
+    let table = "[server_checks]\nmode = \"observe\"\n[server_checks.modes]\nstart_sp = \"enforce\"\npurchase = \"enforce\"";
+    assert_eq!(parse(table).unwrap().modes, RESTART);
+    // `modes` without `mode`: the checks not named stay off.
+    let c = parse("[server_checks]\nmodes = { capture = \"observe\" }").unwrap();
+    assert_eq!(c.modes, Modes { capture: Mode::Observe, ..Modes::all(Mode::Off) });
+    // Each check on its own, the others keep the default.
+    for ch in Check::ALL {
+        let c = parse(&format!("[server_checks]\nmode = \"observe\"\nmodes = {{ {} = \"enforce\" }}", ch.key())).unwrap();
+        for other in Check::ALL {
+            let want = if other == ch { Mode::Enforce } else { Mode::Observe };
+            assert_eq!(c.modes.of(other), want, "{} set, {} read", ch.key(), other.key());
+        }
+        // An override to "off" under an "enforce" default.
+        let c = parse(&format!("[server_checks]\nmode = \"enforce\"\nmodes = {{ {} = \"off\" }}", ch.key())).unwrap();
+        assert_eq!(c.modes.of(ch), Mode::Off, "{}", ch.key());
+    }
+    // A broken configuration stops the start: unknown check, unknown value,
+    // a value of the wrong type, `modes` not a table, a check directly in
+    // [server_checks], a misspelt key, a mode in the wrong case.
+    for (bad, why) in [
+        ("[server_checks]\nmodes = { wage = \"enforce\" }", "wage"),
+        ("[server_checks]\nmodes = { save = \"strict\" }", "modes.save"),
+        ("[server_checks]\nmodes = { save = true }", "modes.save"),
+        ("[server_checks]\nmodes = \"enforce\"", "modes"),
+        ("[server_checks]\nstart_sp = \"enforce\"", "start_sp"),
+        ("[server_checks]\nmod = \"observe\"", "mod"),
+        ("[server_checks]\nmode = \"Enforce\"", "server_checks.mode"),
+        ("[server_checks]\nmode = \"observe\"\npay_margin = 5", "pay_margin"),
+    ] {
+        let e = parse(bad).expect_err(bad);
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+    // The account is kept while a check that reads it is on.
+    assert!(!Modes::all(Mode::Off).account());
+    assert!(!Modes { capture: Mode::Enforce, ..Modes::all(Mode::Off) }.account());
+    for m in [
+        Modes { start_sp: Mode::Observe, ..Modes::all(Mode::Off) },
+        Modes { save: Mode::Observe, ..Modes::all(Mode::Off) },
+        Modes { purchase: Mode::Enforce, ..Modes::all(Mode::Off) },
+        RESTART,
+    ] {
+        assert!(m.account(), "{m:?}");
+    }
+}
+
+// ---- Database ----------------------------------------------------------------
+
+/// Audit rows of the server checks of a pilot: (action, outcome).
+async fn rows(pool: &PgPool, player: Uuid) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT action, outcome FROM audit_log WHERE source = 'server-checks' AND player_id = $1 ORDER BY audit_id")
+        .bind(player)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// A VT type of the HSD shop released now, at most the start value, and its
+/// price in supply points.
+async fn cheap_vt(pool: &PgPool) -> (u16, i64) {
+    let turn: i16 = sqlx::query_scalar("SELECT turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(pool).await.unwrap();
+    let (ty, cost): (i16, i32) = sqlx::query_as("SELECT \"type\", cost FROM shop WHERE faction = 'hsd' AND turn <= $1 AND cost > 0 AND cost * 100 <= 5000 ORDER BY cost DESC LIMIT 1")
+        .bind(turn)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (ty as u16, i64::from(cost) * checks::SHOP_COST_UNIT)
+}
+
+/// What the four checks did to one pilot.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    new_pilot_sp: i64,
+    save: SaveCheck,
+    stored_after_save: i64,
+    purchase: PurchaseCheck,
+    captured: usize,
+}
+
+/// One pilot through all four checks: a new pilot with 99 999 supply points,
+/// a save 50 000 above his account, a purchase above the account, a capture
+/// of a VT from a foreign battle.
+async fn all_four(pool: &PgPool, c: &ServerChecks, round: i16, now: DateTime<Utc>) -> (Uuid, Outcome) {
+    let (me, stranger) = (pl(round, 71), pl(round, 72));
+    account(pool, me, "hsd", 0).await;
+    let created = checks::check_new_pilot(pool, c, me, pilot_with(99_999)).await.unwrap();
+    let new_pilot_sp = checks::sp_of(&created).unwrap();
+    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(pool).await.unwrap();
+    let save = save(pool, c, me, new_pilot_sp + 50_000, now).await;
+    let stored_after_save = stored_sp(pool, me).await;
+    // Above anything the account can hold here (the highest is 149 999).
+    let (ty, price) = cheap_vt(pool).await;
+    let n = (149_999 / price + 1) as usize;
+    let purchase = checks::check_purchase(pool, c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap();
+    // Capture: my sortie now, the owner's 100 min earlier (another battle).
+    sortie(pool, me, "hsd", &[5], now - Duration::minutes(10)).await;
+    sortie(pool, stranger, "prf", &[5], now - Duration::minutes(100)).await;
+    let serial = 4_100_000_000 + i64::from(round) * 100 + 1;
+    sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction, sortied) VALUES (5, $1, $2, 'prf', true)
+                 ON CONFLICT (\"type\", \"serial\") DO UPDATE SET xuid = excluded.xuid, faction = excluded.faction, sortied = true")
+        .bind(serial)
+        .bind(stranger)
+        .execute(pool)
+        .await
+        .unwrap();
+    let captured = checks::check_capture(pool, c, me, Faction::Hsd, vec![VTEntry::new(5, serial as u32)], now).await.unwrap().len();
+    (me, Outcome { new_pilot_sp, save, stored_after_save, purchase, captured })
+}
+
+/// What [`all_four`] must give for `modes`: every check acts by its own
+/// mode only, and audits with its own mode as the outcome (none in `off`).
+fn expected(m: Modes) -> (Outcome, Vec<(String, String)>) {
+    let enforce = |ch: Check| m.of(ch) == Mode::Enforce;
+    let new_pilot_sp = if m.account() && enforce(Check::StartSp) { checks::START_SP } else { 99_999 };
+    let reported = new_pilot_sp + 50_000;
+    let save = if m.account() { SaveCheck::OverBound { reported, allowed: new_pilot_sp } } else { SaveCheck::Off };
+    let o = Outcome {
+        new_pilot_sp,
+        save,
+        stored_after_save: if m.account() && enforce(Check::Save) { new_pilot_sp } else { reported },
+        purchase: match m.purchase {
+            Mode::Off => PurchaseCheck::Off,
+            p => PurchaseCheck::Refused { reason: "price_not_covered", refuse: p == Mode::Enforce },
+        },
+        captured: if enforce(Check::Capture) { 0 } else { 1 },
+    };
+    let mut audit = Vec::new();
+    for (ch, action) in [(Check::StartSp, "sp_new_pilot"), (Check::Save, "sp_over_bound"), (Check::Purchase, "purchase_refused"), (Check::Capture, "capture_refused")] {
+        let mode = m.of(ch);
+        let reached = ch == Check::Capture || m.account();
+        if reached && mode != Mode::Off {
+            audit.push((action.to_string(), if mode == Mode::Enforce { "enforce" } else { "observe" }.to_string()));
+        }
+    }
+    (o, audit)
+}
+
+/// Every check on its own: `enforce` for one, the default `observe` (and
+/// `off`) for the others; only that check refuses or corrects, and each
+/// audit row carries the mode of its own check.
+#[tokio::test]
+async fn db_w919_each_check_acts_on_its_own() {
+    let Some(pool) = test_pool().await else { return };
+    let now = Utc::now();
+    let mut configs = vec![Modes::all(Mode::Off), Modes::all(Mode::Observe), Modes::all(Mode::Enforce), RESTART];
+    for ch in Check::ALL {
+        for default in [Mode::Observe, Mode::Off] {
+            let mut m = Modes::all(default);
+            match ch {
+                Check::StartSp => m.start_sp = Mode::Enforce,
+                Check::Save => m.save = Mode::Enforce,
+                Check::Purchase => m.purchase = Mode::Enforce,
+                Check::Capture => m.capture = Mode::Enforce,
+            }
+            configs.push(m);
+        }
+    }
+    for m in configs {
+        let c = ServerChecks { modes: m, ..super::battle_tests::checks_on(Mode::Off) };
+        let (me, got) = all_four(&pool, &c, own_round(), now).await;
+        let (want, want_audit) = expected(m);
+        assert_eq!(got, want, "{m:?}");
+        assert_eq!(rows(&pool, me).await, want_audit, "{m:?}");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM sp_account WHERE player_id = $1").bind(me).fetch_one(&pool).await.unwrap();
+        assert_eq!(kept, i64::from(m.account()), "{m:?}: account kept only for a check that reads it");
+    }
+}
+
+/// The restart configuration with an honest pilot: nothing refused, nothing
+/// audited, his purchase taken off the account and his next save fits.
+#[tokio::test]
+async fn db_w919_restart_honest_pilot() {
+    let Some(pool) = test_pool().await else { return };
+    let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
+    let round = own_round();
+    let me = pl(round, 81);
+    let now = Utc::now();
+    account(&pool, me, "hsd", 0).await;
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(checks::START_SP)).await.unwrap();
+    assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
+    assert_eq!(save(&pool, &c, me, checks::START_SP, now).await, SaveCheck::Ok);
+    let (ty, price) = cheap_vt(&pool).await;
+    let n = (checks::START_SP / price) as usize;
+    let total = price * n as i64;
+    assert_eq!(checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(), PurchaseCheck::Ok { price: total });
+    checks::purchase_done(&pool, &c, me, total).await.unwrap();
+    // The game takes the price off and saves: that fits the account.
+    assert_eq!(save(&pool, &c, me, checks::START_SP - total, now).await, SaveCheck::Ok);
+    assert_eq!(rows(&pool, me).await, Vec::<(String, String)>::new(), "an honest pilot leaves no audit row");
+}
+
+/// The restart configuration with a manipulated pilot: the start value is
+/// corrected and a purchase the account does not cover is refused (both
+/// audited `enforce`); a save above the account is only audited (`observe`)
+/// and, as long as `save` is not `enforce`, raises the account (known limit,
+/// FORK.md "Modes per check (W919)").
+#[tokio::test]
+async fn db_w919_restart_manipulated_pilot() {
+    let Some(pool) = test_pool().await else { return };
+    let c = ServerChecks { modes: RESTART, ..super::battle_tests::checks_on(Mode::Off) };
+    let round = own_round();
+    let me = pl(round, 91);
+    let now = Utc::now();
+    account(&pool, me, "hsd", 0).await;
+    // A new pilot with 1 000 000 supply points starts with 5 000.
+    let created = checks::check_new_pilot(&pool, &c, me, pilot_with(1_000_000)).await.unwrap();
+    assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
+    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(me).bind(created.to_vec()).execute(&pool).await.unwrap();
+    // A purchase above the 5 000 (the game would not send it; a changed
+    // client does): refused.
+    let (ty, price) = cheap_vt(&pool).await;
+    let n = (checks::START_SP / price + 1) as usize;
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
+        PurchaseCheck::Refused { reason: "price_not_covered", refuse: true }
+    );
+    // A save with 1 000 000: audited, kept (save observe).
+    assert_eq!(save(&pool, &c, me, 1_000_000, now).await, SaveCheck::OverBound { reported: 1_000_000, allowed: checks::START_SP });
+    assert_eq!(stored_sp(&pool, me).await, 1_000_000);
+    assert_eq!(audits(&pool, me, "sp_over_bound").await, 1);
+    assert_eq!(
+        rows(&pool, me).await,
+        [("sp_new_pilot", "enforce"), ("purchase_refused", "enforce"), ("sp_over_bound", "observe")]
+            .map(|(a, o)| (a.to_string(), o.to_string()))
+            .to_vec()
+    );
+    // Known limit while `save` observes: the account follows the save.
+    assert_eq!(
+        checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(),
+        PurchaseCheck::Ok { price: price * n as i64 }
+    );
+}
+
+// ---- Purchase over the account through VtAdd (campaign rules) ----------------------
+
+fn rules_with(modes: Modes) -> ServerChecks {
+    ServerChecks { paired_results: true, modes, rules: SteelboundRules { enabled: true }, ..Default::default() }
+}
+
+async fn outcomes(c: &mut PgConnection, player: Uuid, detail: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT outcome FROM audit_log WHERE source = 'server-checks' AND action = 'purchase_refused'
+         AND player_id = $1 AND detail = $2 ORDER BY audit_id",
+    )
+    .bind(player)
+    .bind(detail)
+    .fetch_all(&mut *c)
+    .await
+    .unwrap()
+}
+
+async fn handed_out(c: &mut PgConnection, player: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM garage WHERE xuid = $1").bind(player).fetch_one(&mut *c).await.unwrap()
+}
+
+async fn bound(c: &mut PgConnection, player: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT bound FROM sp_account WHERE player_id = $1").bind(player).fetch_one(&mut *c).await.unwrap()
+}
+
+/// VtAdd under the campaign rules with the restart modes: two Blades (2 x
+/// 4 600 Capcom) over an account of 5 000 are refused (status 2, empty list,
+/// no sign-out, nothing handed out) and audited `enforce`; one Blade goes
+/// through and is taken off the account. With `purchase = "observe"` the
+/// same purchase is handed out and audited `observe`; with `purchase =
+/// "off"` (account kept for `save`) it is handed out, not audited, and still
+/// taken off the account.
+#[tokio::test]
+async fn db_w919_purchase_over_the_account_refused_and_audited() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = W821_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    isolate(c).await;
+    set_turn(c, 9919, 4, utc(2099, 1, 5, 6, 0)).await;
+    let now = Utc::now();
+    let run = u64::from(super::integration_tests::account());
+    let player = |n: u64| Uuid::from_u64_pair(0x5739_3139_0000_0000 | n, run);
+
+    // enforce (restart modes)
+    let (a, (mut cl, _peer)) = (player(1), client(player(1), Faction::Prf));
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 5000)").bind(a).execute(&mut *c).await.unwrap();
+    let r = checks::add_vts(c, &rules_with(RESTART), &mut cl, vec![6, 6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (economy::VT_ADD_REFUSED, vec![]));
+    assert_eq!(outcomes(c, a, "price_not_covered price 9200").await, ["enforce"]);
+    assert_eq!(handed_out(c, a).await, 0);
+    assert_eq!(bound(c, a).await, 5_000);
+    let r = checks::add_vts(c, &rules_with(RESTART), &mut cl, vec![6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (0, vec![6]));
+    assert_eq!(bound(c, a).await, 400);
+
+    // observe: the same two Blades (the weak Gen 2 limit is per pilot) are
+    // handed out, audited as observe and taken off the account.
+    let (b, (mut cl, _peer)) = (player(2), client(player(2), Faction::Prf));
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 5000)").bind(b).execute(&mut *c).await.unwrap();
+    let observe = Modes { purchase: Mode::Observe, ..RESTART };
+    let r = checks::add_vts(c, &rules_with(observe), &mut cl, vec![6, 6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (0, vec![6, 6]));
+    assert_eq!(outcomes(c, b, "price_not_covered price 9200").await, ["observe"]);
+    assert_eq!(bound(c, b).await, 0, "taken off, the account is never below 0");
+
+    // off, account kept for the save check: no audit, still booked.
+    let (d, (mut cl, _peer)) = (player(3), client(player(3), Faction::Prf));
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 5000)").bind(d).execute(&mut *c).await.unwrap();
+    let off = Modes { purchase: Mode::Off, ..RESTART };
+    let r = checks::add_vts(c, &rules_with(off), &mut cl, vec![6, 6], now).await.unwrap();
+    assert_eq!(vt_add(&r), (0, vec![6, 6]));
+    assert!(outcomes(c, d, "price_not_covered price 9200").await.is_empty());
+    assert_eq!(bound(c, d).await, 0, "taken off, the account is never below 0");
+
+    tx.rollback().await.unwrap();
+}

@@ -6,7 +6,7 @@
 use super::{
     battle::{self, Enemy, SettledPilot},
     battle_tests::{checks_on, future, own_round, pl, report, stats},
-    checks::{self, Mode, PurchaseCheck, SaveCheck, ServerChecks},
+    checks::{self, Mode, Modes, PurchaseCheck, SaveCheck, ServerChecks},
     tests::test_pool,
 };
 use crate::client::Faction;
@@ -125,10 +125,10 @@ fn mission_pay_bound_covers_damage_share_and_item() {
 fn config_table() {
     let parse = |s: &str| ServerChecks::from_toml(&s.parse::<toml::Table>().unwrap());
     let c = parse("").unwrap();
-    assert_eq!((c.paired_results, c.jar_war_points, c.mode), (false, false, Mode::Off));
+    assert_eq!((c.paired_results, c.jar_war_points, c.modes), (false, false, Modes::all(Mode::Off)));
     let c = parse("[server_checks]\npaired_results = true\njar_war_points = true\nmode = \"observe\"\nvt = { \"0\" = [10, 1] }").unwrap();
     assert!(c.accept_jar_war_points());
-    assert_eq!(c.mode, Mode::Observe);
+    assert_eq!(c.modes, Modes::all(Mode::Observe));
     assert_eq!(c.vt.get(&0), Some(&(10, 1)));
     assert!(parse("[server_checks]\njar_war_points = true").is_err(), "JAR needs the pairing");
     assert!(parse("[server_checks]\nmode = \"strict\"").is_err());
@@ -149,13 +149,13 @@ fn sp_field() {
 
 // ---- Database ----------------------------------------------------------------
 
-fn pilot_with(sp: i64) -> [u8; 1816] {
+pub(super) fn pilot_with(sp: i64) -> [u8; 1816] {
     let mut d = [0u8; 1816];
     checks::set_sp(&mut d, sp);
     d
 }
 
-async fn account(pool: &PgPool, player: Uuid, faction: &str, sp: i64) {
+pub(super) async fn account(pool: &PgPool, player: Uuid, faction: &str, sp: i64) {
     sqlx::query("INSERT INTO accounts (xuid, faction, pilot) VALUES ($1, $2::faction, $3) ON CONFLICT (xuid) DO UPDATE SET pilot = excluded.pilot")
         .bind(player)
         .bind(faction)
@@ -165,19 +165,19 @@ async fn account(pool: &PgPool, player: Uuid, faction: &str, sp: i64) {
         .unwrap();
 }
 
-async fn stored_sp(pool: &PgPool, player: Uuid) -> i64 {
+pub(super) async fn stored_sp(pool: &PgPool, player: Uuid) -> i64 {
     let pilot: Vec<u8> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1").bind(player).fetch_one(pool).await.unwrap();
     checks::sp_of(&pilot).unwrap()
 }
 
 /// Save the pilot like SetUserInfo (store, then check).
-async fn save(pool: &PgPool, c: &ServerChecks, player: Uuid, sp: i64, now: DateTime<Utc>) -> SaveCheck {
+pub(super) async fn save(pool: &PgPool, c: &ServerChecks, player: Uuid, sp: i64, now: DateTime<Utc>) -> SaveCheck {
     let data = pilot_with(sp);
     sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(player).bind(data.to_vec()).execute(pool).await.unwrap();
     checks::check_save(pool, c, player, &data, now).await.unwrap()
 }
 
-async fn sortie(pool: &PgPool, player: Uuid, faction: &str, types: &[i16], at: DateTime<Utc>) -> i64 {
+pub(super) async fn sortie(pool: &PgPool, player: Uuid, faction: &str, types: &[i16], at: DateTime<Utc>) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO battle_vt (identity_id, player_id, faction, vt_type, vt_types, sortied_at)
          VALUES ($1, $1, $2::faction, $3, $4, $5) RETURNING battle_vt_id",
@@ -196,7 +196,7 @@ async fn link(pool: &PgPool, sortie: i64, result: i64) {
     sqlx::query("UPDATE battle_vt SET result_id = $2 WHERE battle_vt_id = $1").bind(sortie).bind(result).execute(pool).await.unwrap();
 }
 
-async fn audits(pool: &PgPool, player: Uuid, action: &str) -> i64 {
+pub(super) async fn audits(pool: &PgPool, player: Uuid, action: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE player_id = $1 AND action = $2")
         .bind(player)
         .bind(action)
@@ -262,7 +262,7 @@ async fn db_sp_account_honest_and_manipulated() {
     assert_eq!(stored_sp(&pool, me).await, 23_000);
 
     // Observe: audited, the stored record stays as the game sent it.
-    let o = ServerChecks { mode: Mode::Observe, ..c.clone() };
+    let o = ServerChecks { modes: Modes::all(Mode::Observe), ..c.clone() };
     assert!(matches!(save(&pool, &o, me, 40_000, t2).await, SaveCheck::OverBound { .. }));
     assert_eq!(stored_sp(&pool, me).await, 40_000);
 }
@@ -352,7 +352,7 @@ async fn db_capture_checks() {
     assert_eq!(allowed.iter().map(|v| v.serial()).collect::<Vec<_>>(), vec![serial(1) as u32]);
     assert_eq!(audits(&pool, me, "capture_refused").await, 1);
     // Observe: nothing is taken out, the refusal is audited.
-    let o = ServerChecks { mode: Mode::Observe, ..c.clone() };
+    let o = ServerChecks { modes: Modes::all(Mode::Observe), ..c.clone() };
     assert_eq!(checks::check_capture(&pool, &o, me, Faction::Hsd, list(), now).await.unwrap().len(), 4);
     // Once captured (now mine, not out on a sortie) it cannot be captured again.
     sqlx::query("UPDATE garage SET xuid = $1, faction = 'hsd', sortied = false WHERE \"serial\" = $2 AND \"type\" = 5")

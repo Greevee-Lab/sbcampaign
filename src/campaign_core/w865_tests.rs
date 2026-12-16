@@ -21,7 +21,7 @@ use super::{
     bot_result::{self, BotRules},
     bot_result_tests::{bot_report, identity, report as report_on, rules, stats as bot_stats, store_plan, uid},
     bot_strength::{PLAN_TOLERANCE_PP_MAX, StrengthTable, table, win_chance},
-    checks::{self, Mode, ServerChecks},
+    checks::{self, Mode, Modes, ServerChecks},
     economy,
     rating::{self, Outcome, RatedBattle, RatedSide},
     takt,
@@ -603,7 +603,7 @@ async fn db_w865_pay_bound_with_bounded_kills() {
     let mut conn = pool.acquire().await.unwrap();
     let mut tx = conn.begin().await.unwrap();
     let c: &mut PgConnection = &mut tx;
-    let mut cfg = ServerChecks { mode: Mode::Enforce, ..rules() };
+    let mut cfg = ServerChecks { modes: Modes::all(Mode::Enforce), ..rules() };
     for t in [0i16, 1, 2, 7, 8, 9, 26, 27] {
         cfg.vt.insert(t, (10, 1));
     }
