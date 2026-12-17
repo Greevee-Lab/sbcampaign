@@ -1829,6 +1829,12 @@ pub async fn trade_user_info(
         let pg = get_pool();
         let apply = async {
             let mut transaction = pg.begin().await?;
+            // Fork (W919 Nachtrag 4): both pilots' locks first (sorted), then
+            // their records, the order of every account change (checks::lock).
+            let mut both = [a.xuid, b.xuid];
+            both.sort();
+            crate::campaign_core::hangar::lock_pilot(&mut transaction, both[0]).await?;
+            crate::campaign_core::hangar::lock_pilot(&mut transaction, both[1]).await?;
             // Fork (W849): supply points handed over in the trade move on the
             // supply point accounts (campaign_core::checks::credit_trade).
             let mut sp = [(a.xuid, None, None), (b.xuid, None, None)];

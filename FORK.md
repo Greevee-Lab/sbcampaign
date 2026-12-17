@@ -931,6 +931,30 @@ and `purchase` since W820:
   window ends (`checks::battle_pending`). The marker gives no purchasing
   power (an open battle counts at most one battle's pay, S2).
 
+**Re-review fixes (Nachtrag 4, 17.12.):**
+- *New pilot clears a debt* (MUSS 1): since the debt is no longer raised
+  to 0, NewUserInfo after DelUserInfo set the bound to the start value and
+  dropped it (purchases over the account during an open battle, delete,
+  create, again: a VT farm). Now an existing account keeps a debt (`start +
+  min(old bound, 0)`; a living pilot `min(old bound, start)`), the record is
+  set to at most the bound. A floor of 0 (the pilot has a VT) no longer
+  lifts a debt either (`checks::raised`; `max(floor)` did that at the
+  purchase, the save check, the settlement and before an award).
+- *Audit dedup by reason* (SOLL 1): the key of `audit_once` is action,
+  outcome and reason; values from the client (price, type, reported supply
+  points, round) are only in the first row of the turn.
+- *Sortie marker* (SOLL 2): one open sortie per window. A sortie without a
+  result inside the window does not move the marker, so a waiting save is
+  compared once the window of the first sortie has ended (earlier peaks
+  audited, pending values cleared). The marker stays set for sorties with
+  VTs the server does not know: requiring an owned VT would bring back the
+  honest correction the time lapse found (the pilot whose only VT was
+  captured has none left).
+- K1: no round bonus for round 0; K2: TradeUserInfo takes both pilots'
+  locks before the records; K4: the migration uses `ADD COLUMN IF NOT
+  EXISTS`; K5: `reset_campaign.sh` passes the old database name as a psql
+  variable, `rmdir` on exit cannot fail the exit.
+
 **Missing before `capture` goes to `enforce` (and what `save` still needs):**
 - `save` (enforced since Nachtrag 3): the conditions of "Conditions for
   `enforce`" above (W849) remain the calibration list; watch every

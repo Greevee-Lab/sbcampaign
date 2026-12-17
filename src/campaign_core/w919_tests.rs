@@ -398,9 +398,10 @@ async fn db_w919_purchase_without_account() {
     assert_eq!(handed_out(c, a).await, 1);
     assert_eq!(
         actions(c, a).await,
-        pairs(&[("sp_account_missing", "enforce"), ("purchase_refused", "enforce"), ("purchase_refused", "enforce")])
+        pairs(&[("sp_account_missing", "enforce"), ("purchase_refused", "enforce")]),
+        "Nachtrag 4: the second price_not_covered in the turn writes no row"
     );
-    assert_eq!(outcomes(c, a, "price_not_covered price 4600").await, ["enforce"]);
+    assert_eq!(outcomes(c, a, "price_not_covered price 9200").await, ["enforce"]);
 
     // observe: handed out, audited, booked.
     let (b, (mut cl, _peer)) = (player(2), client(player(2), Faction::Prf));
@@ -701,7 +702,8 @@ async fn db_w919_round_bonus_only_closed_round() {
         .fetch_one(&mut *c)
         .await
         .unwrap();
-    assert_eq!(refused, 5);
+    // Nachtrag 4: one row per reason (not_the_closed_round, already_credited).
+    assert_eq!(refused, 2);
     tx.rollback().await.unwrap();
 }
 
@@ -844,4 +846,139 @@ async fn db_w919_unknown_vt_sortie_waits() {
     // Without the marker (sortie two hours ago) the same save is compared.
     sqlx::query("UPDATE sp_account SET sortie_at = now() - interval '3 hours' WHERE player_id = $1").bind(me).execute(&pool).await.unwrap();
     assert!(matches!(save(&pool, &c, me, 9_000, now).await, SaveCheck::OverBound { .. }));
+}
+
+// ---- Nachtrag 4 (re-review) ----------------------------------------------------------
+
+/// MUSS 1: a debt does not go away with a new pilot. Through VtAdd: during an
+/// open battle the pilot buys up to the account plus one battle's pay (a
+/// debt), deletes and creates his pilot; the next purchase is refused.
+#[tokio::test]
+async fn db_w919_new_pilot_keeps_debt() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = W821_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    isolate(c).await;
+    set_turn(c, 9919, 4, utc(2099, 1, 5, 6, 0)).await;
+    let cfg = rules_with(RESTART);
+    let now = Utc::now();
+    let a = Uuid::from_u64_pair(0x5739_3139_4D34_0001, u64::from(super::integration_tests::account()));
+    let (mut cl, _peer) = client(a, Faction::Prf);
+    sqlx::query("INSERT INTO accounts (xuid, faction, pilot) VALUES ($1, 'prf', $2)").bind(a).bind(pilot_with(1_000).to_vec()).execute(&mut *c).await.unwrap();
+    sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction) VALUES (5, 4499000001, $1, 'prf')").bind(a).execute(&mut *c).await.unwrap();
+    // An open battle (a sortie without a result) and a save of 900 000 waiting for it.
+    sqlx::query("INSERT INTO sp_account (player_id, bound, pending_reported, sortie_at) VALUES ($1, 1000, 900000, now())")
+        .bind(a)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let price = checks::price_of(c, cfg.rules, Faction::Prf, &[5]).await.unwrap();
+    let max = 1_000 + checks::open_battle_pay_max(&cfg);
+    let k = (max / price) as usize;
+    assert!(price * k as i64 > 1_000, "the purchase leaves a debt");
+    let r = checks::add_vts(c, &cfg, &mut cl, vec![5; k], now).await.unwrap();
+    assert_eq!(vt_add(&r).1.len(), k);
+    let debt = 1_000 - price * k as i64;
+    assert_eq!(bound(c, a).await, debt);
+    // DelUserInfo + NewUserInfo.
+    sqlx::query("UPDATE accounts SET pilot = NULL, faction = 'none' WHERE xuid = $1").bind(a).execute(&mut *c).await.unwrap();
+    let created = checks::check_new_pilot_in(c, &cfg, a, pilot_with(checks::START_SP)).await.unwrap();
+    assert_eq!(checks::sp_of(&created), Some(0));
+    assert_eq!(bound(c, a).await, debt, "the debt stays");
+    sqlx::query("UPDATE accounts SET pilot = $2, faction = 'prf' WHERE xuid = $1").bind(a).bind(created.to_vec()).execute(&mut *c).await.unwrap();
+    let r = checks::add_vts(c, &cfg, &mut cl, vec![5], now).await.unwrap();
+    assert_eq!(vt_add(&r), (economy::VT_ADD_REFUSED, vec![]));
+    tx.rollback().await.unwrap();
+}
+
+/// SOLL 1: repeated refusals with changing client values write one row per
+/// action, outcome and reason in a turn (the values of the first one).
+#[tokio::test]
+async fn db_w919_audit_once_ignores_client_values() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let round = own_round();
+    let now = Utc::now();
+    let (ty, price) = cheap_vt(&pool).await;
+    let me = pl(round, 93);
+    account(&pool, me, "hsd", 0).await;
+    give_vt(&pool, me, ty, 4_500_000_000 + i64::from(round) * 100 + 1, "hsd").await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(me).execute(&pool).await.unwrap();
+    for n in 1..=5usize {
+        assert!(matches!(checks::check_purchase(&pool, &c, me, Faction::Hsd, &vec![ty; n], now).await.unwrap(), PurchaseCheck::Refused { .. }));
+    }
+    sqlx::query("UPDATE accounts SET pilot = NULL WHERE xuid = $1").bind(me).execute(&pool).await.unwrap();
+    for sp in [6_000, 7_000, 8_000] {
+        checks::check_new_pilot(&pool, &c, me, pilot_with(sp)).await.unwrap();
+    }
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, detail FROM audit_log WHERE source = 'server-checks' AND player_id = $1 ORDER BY audit_id")
+            .bind(me)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [("purchase_refused", format!("price_not_covered price {price}")), ("sp_new_pilot_garage", "new_pilot reported 6000 start 0".to_string())]
+            .map(|(a, d)| (a.to_string(), d))
+            .to_vec()
+    );
+}
+
+/// SOLL 2: a second sortie without a result does not move the marker, so a
+/// waiting save is compared once the window of the first sortie has ended:
+/// the earlier (inflated) save is audited and the pending values are gone.
+#[tokio::test]
+async fn db_w919_sortie_marker_window() {
+    use crate::core_api::gateway::{GatewayCore, SortieRecord};
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let core = super::tests::test_core(&pool).await;
+    let me = pl(own_round(), 94);
+    account(&pool, me, "hsd", 1_000).await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 1000)").bind(me).execute(&pool).await.unwrap();
+    let sortie = || SortieRecord { identity_id: me, player_id: me, faction: Faction::Hsd, vts: vec![(2, 4_123_457)] };
+    core.record_sortie(sortie()).await.unwrap();
+    let first: DateTime<Utc> = sqlx::query_scalar("SELECT sortie_at FROM sp_account WHERE player_id = $1").bind(me).fetch_one(&pool).await.unwrap();
+    assert_eq!(save(&pool, &c, me, 900_000, Utc::now()).await, SaveCheck::Pending);
+    assert_eq!(save(&pool, &c, me, 2_000, Utc::now()).await, SaveCheck::Pending);
+    core.record_sortie(sortie()).await.unwrap();
+    let second: DateTime<Utc> = sqlx::query_scalar("SELECT sortie_at FROM sp_account WHERE player_id = $1").bind(me).fetch_one(&pool).await.unwrap();
+    assert_eq!(first, second, "a sortie without a result does not move the marker");
+    // The window of the first sortie has ended.
+    sqlx::query("UPDATE sp_account SET sortie_at = now() - interval '3 hours' WHERE player_id = $1").bind(me).execute(&pool).await.unwrap();
+    assert_eq!(save(&pool, &c, me, 2_000, Utc::now()).await, SaveCheck::Ok);
+    let earlier: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE player_id = $1 AND action = 'sp_over_bound' AND detail = 'reported 900000 allowed 5000 earlier_save'",
+    )
+    .bind(me)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(earlier, 1, "the inflated save is compared after the window");
+    let pending: (Option<i64>, Option<i64>) = sqlx::query_as("SELECT pending_reported, pending_peak FROM sp_account WHERE player_id = $1")
+        .bind(me)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, (None, None));
+}
+
+/// KANN 1: no round bonus for round 0 in round 1.
+#[tokio::test]
+async fn db_w919_no_round_bonus_for_round_zero() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = W821_DB.lock().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    sqlx::query("DELETE FROM settings").execute(&mut *c).await.unwrap();
+    set_turn(c, 1, 1, utc(2099, 2, 1, 6, 0)).await;
+    let me = Uuid::from_u64_pair(0x5739_3139_4D34_0002, u64::from(super::integration_tests::account()));
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 0)").bind(me).execute(&mut *c).await.unwrap();
+    assert!(!checks::credit_round_bonus_in(c, &enforcing(SAVE_ENFORCE), me, 0, 1_000).await.unwrap());
+    assert_eq!(bound(c, me).await, 0);
+    tx.rollback().await.unwrap();
 }

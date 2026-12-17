@@ -126,7 +126,7 @@ completed=false
 on_exit() {
   if [ -n "$dumpdir" ] && [ -d "$dumpdir" ]; then
     rm -f "$dumpdir/accounts.sql"
-    rmdir "$dumpdir"
+    rmdir "$dumpdir" || true
   fi
   if $marked && ! $completed; then
     echo "ABORTED: $new is incomplete (reset_state not completed, the server refuses to start on it): drop it (dropdb $new) and run again" >&2
@@ -145,14 +145,14 @@ fi
 tables=$(psql_new -At -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')")
 [ "$tables" = 0 ] || { echo "$new is not empty ($tables tables): refused (only a new, empty database)" >&2; exit 2; }
 # One transaction (-1): the marker table exists with its open row, or not at all.
-psql_new -1 <<SQL
+psql_new -1 -v old="$old" -v accounts="$accounts" <<'SQL'
 CREATE TABLE public.reset_state (
     started_at   timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz,
     source       text,
     accounts     boolean     NOT NULL
 );
-INSERT INTO public.reset_state (source, accounts) VALUES (NULLIF('$old', ''), $accounts);
+INSERT INTO public.reset_state (source, accounts) VALUES (NULLIF(:'old', ''), :'accounts'::boolean);
 SQL
 marked=true
 

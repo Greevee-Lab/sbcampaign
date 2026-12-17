@@ -8,8 +8,10 @@
 -- (src/campaign_core/checks.rs, battle_pending). Example: a VT taken from the
 -- pilot by a capture the server let through (capture observed) is still in
 -- his game; his next battle with it was not recorded, so his honest save was
--- corrected by that battle's pay.
+-- corrected by that battle's pay. Nachtrag 4: only the oldest sortie without
+-- a result counts within the window (gateway.rs), so repeated sorties cannot
+-- keep saves waiting beyond it.
 
 ALTER TABLE sp_account
     -- Time of the last VtSortie of the pilot; NULL = none seen.
-    ADD COLUMN sortie_at timestamptz;
+    ADD COLUMN IF NOT EXISTS sortie_at timestamptz;
