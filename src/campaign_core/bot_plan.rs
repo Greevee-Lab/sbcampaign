@@ -260,6 +260,10 @@ pub enum BotPlanError {
     TableVersion(String, String),
     #[error("bot plan: no such plan")]
     NotFound,
+    /// W923: bot fill is switched off for this campaign (admin page): no
+    /// plan, and no bots in the battle.
+    #[error("bot plan: bot fill is off in this campaign")]
+    BotFillOff,
     #[error("bot plan: database: {0}")]
     Db(String),
 }
@@ -829,6 +833,14 @@ pub async fn bot_plan(
     bot_plan_linked(campaign, core, table, host, req, None).await
 }
 
+/// W923: whether the campaign fills free places with bots
+/// (`campaign_option.bot_fill`, `sql/fork/w923_admin.sql`, set on the admin
+/// page). A missing row is the default: on.
+pub async fn bot_fill_enabled(campaign: &PgPool) -> Result<bool, sqlx::Error> {
+    let v: Option<bool> = sqlx::query_scalar("SELECT bot_fill FROM campaign_option WHERE one").fetch_optional(campaign).await?;
+    Ok(v.unwrap_or(true))
+}
+
 /// W835: how a plan of the extension channel is found again (K17): wire id
 /// (low 64 bits of the random plan id, never 0), the key of the request (same
 /// host, same lobby shape and map -> same plan while it is open,
@@ -866,6 +878,11 @@ pub async fn bot_plan_linked(
     link: Option<&PlanLink>,
 ) -> Result<BotPlan, BotPlanError> {
     check_request(req)?;
+    // W923: the campaign's bot fill switch (admin page), before anything is
+    // read or stored: switched off, no plan is made or handed out again.
+    if !bot_fill_enabled(campaign).await? {
+        return Err(BotPlanError::BotFillOff);
+    }
     let (round, turn, turn_start) = current_turn(campaign).await?;
     if i32::from(req.turn) != i32::from(turn) {
         return Err(BotPlanError::TurnMismatch(req.turn, u16::try_from(turn).unwrap_or(0)));

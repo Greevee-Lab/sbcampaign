@@ -8,6 +8,7 @@
 
 #![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
+pub mod admin_view;
 pub mod battle;
 pub mod bot_plan;
 pub mod bot_result;
