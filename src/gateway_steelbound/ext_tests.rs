@@ -68,7 +68,7 @@ fn header_checks() {
     let mut b = good.clone();
     b[4] = 2;
     assert!(decode(&b).unwrap().is_some(), "version 2 (W852) is read");
-    for t in [0u8, 0x05, 0x7F, 0x80, 0x85, 0xFE] { // W911: 0x04/0x84 = lobby_key
+    for t in [0u8, 0x06, 0x7F, 0x80, 0x86, 0xFE] { // W911: 0x04/0x84 = lobby_key, W924: 0x05/0x85 = item_roll
         let mut b = good.clone();
         b[5] = t;
         assert_eq!(decode(&b), Err(FrameError::UnknownType), "type {t:#04x}");
@@ -384,4 +384,33 @@ async fn fuzz_read_frame_on_streams() {
             assert!(f.payload.len() <= MAX_PAYLOAD);
         }
     }
+}
+
+/// W924 (K22): `item_roll` (request = the lobby key's layout) and its answer.
+#[test]
+fn w924_item_roll_frames() {
+    assert_eq!(FrameType::from_u8(0x05), Some(FrameType::ItemRoll));
+    assert_eq!(FrameType::from_u8(0x85), Some(FrameType::ItemRollResp));
+    assert!(FrameType::ItemRoll.is_request());
+    assert!(!FrameType::ItemRollResp.is_request(), "a client never sends the answer");
+    // Request: 16 bytes, not all zero.
+    assert!(parse_lobby_key(&[7u8; 16]).is_some());
+    assert!(parse_lobby_key(&[0u8; 16]).is_none());
+    assert!(parse_lobby_key(&[7u8; 17]).is_none());
+    // Answer: hit, item (BE), tier.
+    assert_eq!(encode_item_roll_resp(Some(0x1D), 9), vec![1, 0x00, 0x1D, 9]);
+    assert_eq!(encode_item_roll_resp(None, 3), vec![0, 0xFF, 0xFF, 3]);
+    assert_eq!(parse_item_roll_resp(&[1, 0, 0x1D, 9]), Some((Some(0x1D), 9)));
+    assert_eq!(parse_item_roll_resp(&[0, 0xFF, 0xFF, 3]), Some((None, 3)));
+    for bad in [&[1u8, 0, 30, 1][..], &[1, 0xFF, 0xFF, 1], &[0, 0, 1, 1], &[2, 0, 1, 1], &[1, 0, 1], &[1, 0, 1, 1, 0]] {
+        assert_eq!(parse_item_roll_resp(bad), None, "{bad:?}");
+    }
+    use crate::core_api::ext::ItemRollOutcome as O;
+    assert_eq!(item_roll_answer(O::Rolled { item: Some(4), tier: 2 }), Ok(vec![1, 0, 4, 2]));
+    assert_eq!(item_roll_answer(O::Unavailable), Err(ErrorCode::Unavailable));
+    assert_eq!(item_roll_answer(O::NotClaimed), Err(ErrorCode::Refused));
+    // A whole frame round trip.
+    let b = encode(FrameType::ItemRoll, 42, &[9u8; 16]);
+    let (f, _) = decode(&b).unwrap().unwrap();
+    assert_eq!((f.kind, f.request_id, f.payload.len()), (FrameType::ItemRoll, 42, 16));
 }

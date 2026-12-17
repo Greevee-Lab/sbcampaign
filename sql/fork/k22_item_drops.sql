@@ -1,0 +1,65 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+--
+-- W924 (K22, #269): the original item drops of the campaign, rolled by the
+-- server (src/campaign_core/items.rs).
+--
+-- The game rolls once per battle after a win in the campaign (9 of 256) and,
+-- on a hit, gives every pilot of the winning side one item, weighted from
+-- the pool of the current turn; the item lands in the pilot record
+-- (Pilot+0x21C, 30 counters). Under Steelbound the server rolls instead of
+-- the game: a pilot asks over the extension channel with the lobby key of
+-- his mission (`item_roll`), the server rolls once per key (`item_roll`)
+-- and, on a hit, draws the pilot's item (`item_drop`, state 'rolled'). The
+-- game credits exactly that item after a win. At the settlement of the
+-- battle with that key the drop is confirmed for a pilot whose side won a
+-- scored battle and who reported the win himself; every other drop of the
+-- key is refused. Confirmed drops raise the pilot's item account
+-- (`item_account`), the upper bound of every item counter; a stored pilot
+-- record above it is corrected (`[item_drops] mode = "enforce"`) and audited.
+--
+-- Contents: numbers, times and the random lobby key (never exported). A
+-- season reset empties these tables like every table in schema public.
+
+CREATE TABLE item_roll (
+    lobby_key  bytea       PRIMARY KEY CHECK (octet_length(lobby_key) = 16),
+    round      smallint    NOT NULL,
+    turn       smallint    NOT NULL,
+    -- Item tier of the roll: the turn, the last turn of a round 9.
+    tier       smallint    NOT NULL,
+    hit        boolean     NOT NULL,
+    rolled_at  timestamptz NOT NULL
+);
+
+CREATE TABLE item_drop (
+    drop_id    bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    -- Season of the round (NULL without the K05 clock tables' row).
+    season_id  integer,
+    round      smallint    NOT NULL,
+    turn       smallint    NOT NULL,
+    tier       smallint    NOT NULL,
+    lobby_key  bytea       NOT NULL REFERENCES item_roll (lobby_key) ON DELETE CASCADE,
+    player_id  uuid        NOT NULL,
+    item       smallint    NOT NULL CHECK (item >= 0 AND item < 30),
+    -- rolled: drawn, battle not settled yet; confirmed: counted in the
+    -- account; refused: the pilot did not win this battle (reason).
+    state      text        NOT NULL DEFAULT 'rolled' CHECK (state IN ('rolled', 'confirmed', 'refused')),
+    reason     text,
+    battle_id  bigint      REFERENCES battle (battle_id) ON DELETE SET NULL,
+    rolled_at  timestamptz NOT NULL,
+    settled_at timestamptz,
+    -- At most one item per pilot and battle (one key per mission).
+    UNIQUE (player_id, lobby_key)
+);
+CREATE INDEX item_drop_key_idx ON item_drop (lobby_key) WHERE state = 'rolled';
+CREATE INDEX item_drop_player_idx ON item_drop (player_id, rolled_at DESC);
+
+-- The item account of a pilot: the most he can hold of each item (confirmed
+-- drops, minus what his saves showed less of).
+CREATE TABLE item_account (
+    player_id  uuid        PRIMARY KEY,
+    -- 30 counters, 0 .. 99, index = item (Pilot+0x21C + index).
+    items      smallint[]  NOT NULL CHECK (cardinality(items) = 30),
+    -- A save waits for the settlement of a battle of the pilot.
+    pending    boolean     NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);

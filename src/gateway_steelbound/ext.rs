@@ -40,7 +40,7 @@
 //! frame on an extension connection fails the magic.
 
 use crate::core_api::ext::{
-    BotOutcome, BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, LOBBY_KEY_LEN, LobbyKeyClaim, LobbyKeyOutcome,
+    BotOutcome, BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ItemRollOutcome, LOBBY_KEY_LEN, LobbyKeyClaim, LobbyKeyOutcome,
     MAX_BOTS, MAX_POWER, PlanHuman, PlanSide, PlanSideRequest, SIDE_CAP, SideActivity, SideCounts, SideFaction, Winner,
     vt_playable,
 };
@@ -75,6 +75,9 @@ pub enum FrameType {
     SideCountsReq = 0x03,
     /// Client -> server (W911): [`LobbyKeyClaim`].
     LobbyKey = 0x04,
+    /// Client -> server (W924): the 16-byte lobby key of the mission, like
+    /// [`FrameType::LobbyKey`].
+    ItemRoll = 0x05,
     /// Server -> client: [`BotPlan`].
     BotPlanResp = 0x81,
     /// Server -> client: `u8` 0 recorded, 1 not counted.
@@ -83,6 +86,9 @@ pub enum FrameType {
     SideCountsResp = 0x83,
     /// Server -> client (W911): `u8` 0 recorded, 1 not used.
     LobbyKeyAck = 0x84,
+    /// Server -> client (W924): `u8` hit (0/1), `u16` item (`0xFFFF` none),
+    /// `u8` item tier ([`encode_item_roll_resp`]).
+    ItemRollResp = 0x85,
     /// Server -> client: `u8` [`ErrorCode`].
     Error = 0xFF,
 }
@@ -94,10 +100,12 @@ impl FrameType {
             0x02 => FrameType::BotResult,
             0x03 => FrameType::SideCountsReq,
             0x04 => FrameType::LobbyKey,
+            0x05 => FrameType::ItemRoll,
             0x81 => FrameType::BotPlanResp,
             0x82 => FrameType::BotResultAck,
             0x83 => FrameType::SideCountsResp,
             0x84 => FrameType::LobbyKeyAck,
+            0x85 => FrameType::ItemRollResp,
             0xFF => FrameType::Error,
             _ => return None,
         })
@@ -105,7 +113,10 @@ impl FrameType {
 
     /// Types a client may send.
     pub fn is_request(self) -> bool {
-        matches!(self, FrameType::BotPlanReq | FrameType::BotResult | FrameType::SideCountsReq | FrameType::LobbyKey)
+        matches!(
+            self,
+            FrameType::BotPlanReq | FrameType::BotResult | FrameType::SideCountsReq | FrameType::LobbyKey | FrameType::ItemRoll
+        )
     }
 }
 
@@ -515,4 +526,33 @@ pub fn encode_lobby_key_ack(outcome: LobbyKeyOutcome) -> Vec<u8> {
         // cannot tell the two apart and need not.
         LobbyKeyOutcome::Recorded | LobbyKeyOutcome::Repeated => 0,
     }]
+}
+
+/// W924 `item_roll_resp`: `u8` hit (0/1), `u16` item (`0xFFFF` without a
+/// hit), `u8` item tier. Only for [`ItemRollOutcome::Rolled`].
+pub fn encode_item_roll_resp(item: Option<u16>, tier: u8) -> Vec<u8> {
+    let i = item.unwrap_or(crate::campaign_core::items::NO_ITEM);
+    vec![u8::from(item.is_some()), (i >> 8) as u8, i as u8, tier]
+}
+
+/// Parse an `item_roll_resp` (test clients): `(item, tier)`.
+pub fn parse_item_roll_resp(p: &[u8]) -> Option<(Option<u16>, u8)> {
+    let mut c = Cursor { b: p };
+    let (hit, item, tier) = (c.u8()?, c.u16()?, c.u8()?);
+    c.end()?;
+    match (hit, item) {
+        (0, 0xFFFF) => Some((None, tier)),
+        (1, i) if (i as usize) < crate::campaign_core::items::ITEM_COUNT => Some((Some(i), tier)),
+        _ => None,
+    }
+}
+
+/// The answer frame of an [`ItemRollOutcome`] (errors: no item drops =
+/// unavailable, a key that is not the newest claim = refused).
+pub fn item_roll_answer(o: ItemRollOutcome) -> Result<Vec<u8>, ErrorCode> {
+    match o {
+        ItemRollOutcome::Rolled { item, tier } => Ok(encode_item_roll_resp(item, tier)),
+        ItemRollOutcome::Unavailable => Err(ErrorCode::Unavailable),
+        ItemRollOutcome::NotClaimed => Err(ErrorCode::Refused),
+    }
 }

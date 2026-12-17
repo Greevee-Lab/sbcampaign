@@ -974,6 +974,21 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         })
         .collect();
     checks::credit_battle(&mut tx, c, battle_id, &pilots, now).await?;
+    // W924 (K22): item drops of the battle's key; a drop counts for a pilot
+    // who reported a win himself and whose side won the scored battle.
+    let item_reports: Vec<super::items::SettledReport> = users
+        .iter()
+        .enumerate()
+        .map(|(i, u)| super::items::SettledReport {
+            player_id: u.player_id,
+            won: d.outcome == Outcome::Scored
+                && !d.draw
+                && d.sides[i].is_some()
+                && d.sides[i] == d.winner
+                && reports[i].won == Some(true),
+        })
+        .collect();
+    super::items::settle_battle(&mut tx, &c.items, battle_id, d.outcome == Outcome::Scored, &item_reports, now).await?;
 
     tx.commit().await?;
     Ok(true)

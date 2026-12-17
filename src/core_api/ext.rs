@@ -200,6 +200,18 @@ pub enum LobbyKeyOutcome {
     Repeated,
 }
 
+/// W924 (K22): the answer to `item_roll` (the item drop of the battle with
+/// the pilot's newest lobby key, rolled by the server).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemRollOutcome {
+    /// The campaign has no item drops (or no clock).
+    Unavailable,
+    /// The key is not the pilot's newest claim.
+    NotClaimed,
+    /// Rolled: the pilot's item on a hit (`None`: no hit), the item tier.
+    Rolled { item: Option<u16>, tier: u8 },
+}
+
 /// Active pilots of one side (#209, K14).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SideActivity {
@@ -252,4 +264,12 @@ pub trait ExtCore: Send + Sync + 'static {
         pilot: &ResolvedIdentity,
         claim: &LobbyKeyClaim,
     ) -> impl Future<Output = Result<LobbyKeyOutcome, StoreError>> + Send;
+
+    /// W924 (K22): the item drop of the battle with `claim` (the pilot's
+    /// newest lobby key). The same key always gets the same answer.
+    fn item_roll(
+        &self,
+        pilot: &ResolvedIdentity,
+        claim: &LobbyKeyClaim,
+    ) -> impl Future<Output = Result<ItemRollOutcome, StoreError>> + Send;
 }

@@ -20,6 +20,7 @@ pub mod faction_swap;
 pub mod gateway;
 pub mod hangar;
 pub mod identity;
+pub mod items;
 pub mod leaderboard;
 pub mod meta_export;
 pub mod meta_map;
@@ -326,16 +327,23 @@ impl CampaignCore for SbCampaignCore {
     ) -> CommandResult {
         // W820 K02: a new pilot starts with the start value.
         let pilot_data = checks::check_new_pilot(&self.pool, checks::config(), client.xuid, pilot_data).await?;
+        // W924 (K22): a new pilot has no items.
+        let pilot_data = items::check_new_pilot(&self.pool, &checks::config().items, client.xuid, pilot_data).await?;
         command::new_user_info(client, pilot_name, xlive_name, faction, pilot_data).await
     }
     async fn update_pilot(&self, client: &mut Client, pilot_data: PilotData) -> CommandResult {
         let tx = command::set_user_info(client, pilot_data).await?;
         // W820 K02: supply points against the account (corrects the stored record).
         checks::check_save(&self.pool, checks::config(), client.xuid, &pilot_data, chrono::Utc::now()).await?;
+        // W924 (K22): item counters against the item account.
+        items::check_save(&self.pool, &checks::config().items, client.xuid, &pilot_data, chrono::Utc::now()).await?;
         Ok(tx)
     }
     async fn delete_pilot(&self, client: &mut Client) -> CommandResult {
-        command::del_user_info(client).await
+        let tx = command::del_user_info(client).await?;
+        // W924 (K22): a deleted pilot's items are gone (death, decision §7.4).
+        items::pilot_deleted(&self.pool, &checks::config().items, client.xuid, chrono::Utc::now()).await?;
+        Ok(tx)
     }
     async fn set_faction(&self, client: &mut Client, faction: Faction) -> CommandResult {
         command::set_user_faction(client, faction).await
@@ -437,6 +445,7 @@ impl CampaignCore for SbCampaignCore {
         if let crate::command::tx::TxCommand::AwardClaim { status: 0, .. } = &tx {
             checks::credit_award(&self.pool, checks::config(), client.xuid, categories, turn != 0).await?;
             checks::check_save(&self.pool, checks::config(), client.xuid, &pilot_data, chrono::Utc::now()).await?;
+            items::check_save(&self.pool, &checks::config().items, client.xuid, &pilot_data, chrono::Utc::now()).await?;
         }
         Ok(tx)
     }

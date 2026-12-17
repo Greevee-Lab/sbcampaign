@@ -31,7 +31,7 @@ use crate::{
     core_api::{
         ResolvedIdentity,
         ext::{
-            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, LobbyKeyClaim, LobbyKeyOutcome, PlanSide,
+            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanSide,
             SideActivity, SideCounts, SideFaction,
         },
         profile::StoreError,
@@ -214,6 +214,20 @@ impl ExtCore for SbCampaignCore {
             LobbyKeyOutcome::Recorded
         } else {
             LobbyKeyOutcome::Repeated
+        })
+    }
+
+    async fn item_roll(&self, pilot: &ResolvedIdentity, claim: &LobbyKeyClaim) -> Result<ItemRollOutcome, StoreError> {
+        let c = &self.checks().items;
+        if !c.enabled {
+            return Ok(ItemRollOutcome::Unavailable);
+        }
+        // The database clock, like the claim's time (`lobby_key_claim.at`).
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()").fetch_one(self.pool()).await?;
+        Ok(match super::items::roll(self.pool(), c, pilot.player_id, &claim.key, now).await? {
+            super::items::RollOutcome::Unavailable => ItemRollOutcome::Unavailable,
+            super::items::RollOutcome::NotClaimed => ItemRollOutcome::NotClaimed,
+            super::items::RollOutcome::Rolled { item, tier } => ItemRollOutcome::Rolled { item, tier: tier.clamp(0, 255) as u8 },
         })
     }
 

@@ -47,3 +47,4 @@ once        fork/w880_war_fields.sql
 once        fork/w880_leaderboards.sql
 once        fork/w880_public_files.sql
 once        fork/w919_sortie_seen.sql
+once        fork/k22_item_drops.sql
