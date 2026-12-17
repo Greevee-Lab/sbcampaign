@@ -1838,13 +1838,15 @@ pub async fn trade_user_info(
             // Fork (W849): supply points handed over in the trade move on the
             // supply point accounts (campaign_core::checks::credit_trade).
             let mut sp = [(a.xuid, None, None), (b.xuid, None, None)];
+            let mut befores: [Option<Vec<u8>>; 2] = [None, None];
             for (i, s) in [&a, &b].into_iter().enumerate() {
                 let before: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 FOR UPDATE")
                     .bind(s.xuid)
                     .fetch_optional(&mut *transaction)
                     .await?;
                 let pilot = s.pilot.expect("pilot data of a TradeUserInfo side");
-                sp[i] = (s.xuid, before.flatten().as_deref().and_then(crate::campaign_core::checks::sp_of), crate::campaign_core::checks::sp_of(&pilot));
+                befores[i] = before.flatten();
+                sp[i] = (s.xuid, befores[i].as_deref().and_then(crate::campaign_core::checks::sp_of), crate::campaign_core::checks::sp_of(&pilot));
                 sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1")
                     .bind(s.xuid)
                     .bind(pilot)
@@ -1852,9 +1854,34 @@ pub async fn trade_user_info(
                     .await?;
             }
             crate::campaign_core::checks::credit_trade(&mut transaction, crate::campaign_core::checks::config(), sp).await?;
-            transaction.commit().await
+            // Fork (W924 I6): items handed over move on the item accounts,
+            // only on the same side and as far as the giver holds them;
+            // refused in `enforce` otherwise (nothing is stored).
+            let (pa, pb) = (a.pilot.expect("pilot data"), b.pilot.expect("pilot data"));
+            let items = crate::campaign_core::items::credit_trade(
+                &mut transaction,
+                &crate::campaign_core::checks::config().items,
+                a.faction as u8 == b.faction as u8,
+                [
+                    crate::campaign_core::items::TradeParty { player: a.xuid, before: befores[0].as_deref(), after: &pa },
+                    crate::campaign_core::items::TradeParty { player: b.xuid, before: befores[1].as_deref(), after: &pb },
+                ],
+                chrono::Utc::now(),
+            )
+            .await?;
+            match items {
+                Ok(()) => transaction.commit().await.map(|()| Ok(())),
+                Err(refused) => {
+                    drop(transaction);
+                    refused.audit(pg, &crate::campaign_core::checks::config().items).await?;
+                    Ok(Err(refused.wire()))
+                }
+            }
         };
-        apply.await.map_err(|_: sqlx::Error| "database")
+        match apply.await {
+            Ok(r) => r,
+            Err::<_, sqlx::Error>(_) => Err("database"),
+        }
     })
     .await?;
 

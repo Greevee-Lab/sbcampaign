@@ -374,3 +374,222 @@ async fn db_w924_refusals_observe_new_pilot() {
     assert_eq!(acct(&pool, q).await, [0; ITEM_COUNT]);
     assert_eq!(drop_state(&pool, q, &k3).await.1.as_deref(), Some("pilot_deleted"));
 }
+
+// ---- I6: trade --------------------------------------------------------------
+
+#[test]
+fn w924_handed_over() {
+    let z = [0i16; ITEM_COUNT];
+    let mut b0 = z;
+    b0[2] = 3;
+    b0[7] = 1;
+    let mut a0 = b0;
+    a0[2] = 1; // gives 2 of item 2
+    a0[9] = 1; // gains item 9 that nobody gave
+    let mut a1 = z;
+    a1[2] = 2;
+    a1[7] = 1; // gains item 7, the giver kept it: no hand-over
+    let m = items::handed_over([&b0, &z], [&a0, &a1]);
+    assert_eq!(m, vec![(0, 2, 2)]);
+    // Gave 2, the other side shows only 1 more: only 1 counts as handed over.
+    let mut a1 = z;
+    a1[2] = 1;
+    assert_eq!(items::handed_over([&b0, &z], [&a0, &a1]), vec![(0, 2, 1)]);
+    // The other direction.
+    assert_eq!(items::handed_over([&z, &b0], [&a1, &a0]), vec![(1, 2, 1)]);
+}
+
+async fn set_acct(pool: &PgPool, player: Uuid, it: &[(usize, i16)]) {
+    let mut v = vec![0i16; ITEM_COUNT];
+    for &(i, n) in it {
+        v[i] = n;
+    }
+    sqlx::query("INSERT INTO item_account (player_id, items) VALUES ($1, $2) ON CONFLICT (player_id) DO UPDATE SET items = excluded.items")
+        .bind(player)
+        .bind(v)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// TradeUserInfo like `command::trade_user_info`: both locks, store both
+/// records, move the items; a refusal stores nothing.
+async fn trade(pool: &PgPool, c: &ItemDrops, same_side: bool, a: (Uuid, &[u8]), b: (Uuid, &[u8]), now: DateTime<Utc>) -> Result<(), &'static str> {
+    let mut tx = pool.begin().await.unwrap();
+    let mut both = [a.0, b.0];
+    both.sort();
+    for p in both {
+        crate::campaign_core::hangar::lock_pilot(&mut tx, p).await.unwrap();
+    }
+    let mut befores = Vec::new();
+    for (p, rec) in [a, b] {
+        let before: Vec<u8> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 FOR UPDATE").bind(p).fetch_one(&mut *tx).await.unwrap();
+        befores.push(before);
+        sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(p).bind(rec.to_vec()).execute(&mut *tx).await.unwrap();
+    }
+    let r = items::credit_trade(
+        &mut tx,
+        c,
+        same_side,
+        [
+            items::TradeParty { player: a.0, before: Some(&befores[0]), after: a.1 },
+            items::TradeParty { player: b.0, before: Some(&befores[1]), after: b.1 },
+        ],
+        now,
+    )
+    .await
+    .unwrap();
+    match r {
+        Ok(()) => {
+            tx.commit().await.unwrap();
+            Ok(())
+        }
+        Err(refused) => {
+            drop(tx);
+            refused.audit(pool, c).await.unwrap();
+            Err(refused.wire())
+        }
+    }
+}
+
+async fn trades(pool: &PgPool, giver: Uuid) -> Vec<(String, Option<String>, i16, i16)> {
+    sqlx::query_as("SELECT state, reason, item, amount FROM item_trade WHERE giver_id = $1 ORDER BY trade_id")
+        .bind(giver)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Same side: the hand-over moves on the accounts, once; another side or
+/// items the giver does not hold: refused in enforce (nothing stored),
+/// audited in observe; a gain nobody gave is corrected.
+#[tokio::test]
+async fn db_w924_trade_items() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (a, b, x) = (pl(round, 31), pl(round, 32), pl(round, 33));
+    let c = checks(Mode::Enforce).items;
+    account(&pool, a, "hsd", &pilot(&[(0, 2)])).await;
+    account(&pool, b, "hsd", &pilot(&[])).await;
+    account(&pool, x, "prf", &pilot(&[])).await;
+    set_acct(&pool, a, &[(0, 2)]).await;
+
+    // A gives B one item 0: moved on both accounts and stored.
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[(0, 1)])), (b, &pilot(&[(0, 1)])), s(0)).await, Ok(()));
+    assert_eq!((acct(&pool, a).await[0], acct(&pool, b).await[0]), (1, 1));
+    assert_eq!(stored(&pool, b).await[0], 1);
+    assert_eq!(trades(&pool, a).await, vec![("applied".into(), None, 0, 1)]);
+    assert_eq!(audits(&pool, b, "item_trade").await, 1);
+    // The same records again (a repeated command): nothing changes hands twice.
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[(0, 1)])), (b, &pilot(&[(0, 1)])), s(5)).await, Ok(()));
+    assert_eq!((acct(&pool, a).await[0], acct(&pool, b).await[0]), (1, 1));
+    assert_eq!(trades(&pool, a).await.len(), 1);
+    // B gives it back.
+    assert_eq!(trade(&pool, &c, true, (b, &pilot(&[])), (a, &pilot(&[(0, 2)])), s(10)).await, Ok(()));
+    assert_eq!((acct(&pool, a).await[0], acct(&pool, b).await[0]), (2, 0));
+
+    // Another side: refused, nothing stored.
+    assert_eq!(trade(&pool, &c, false, (a, &pilot(&[(0, 1)])), (x, &pilot(&[(0, 1)])), s(20)).await, Err("item_other_side"));
+    assert_eq!((stored(&pool, a).await[0], stored(&pool, x).await[0]), (2, 0));
+    assert_eq!(acct(&pool, a).await[0], 2);
+    assert_eq!(audits(&pool, a, "item_trade_refused").await, 1);
+    // Item 1 is in A's record but not in his account (an old record): refused.
+    account(&pool, a, "hsd", &pilot(&[(0, 2), (1, 2)])).await;
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[(0, 2), (1, 1)])), (b, &pilot(&[(1, 1)])), s(30)).await, Err("item_not_owned"));
+    assert_eq!(stored(&pool, b).await[1], 0);
+    // A gain nobody gave (B shows item 4 out of nothing): B is corrected.
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[(0, 1), (1, 2)])), (b, &pilot(&[(0, 1), (4, 1)])), s(40)).await, Ok(()));
+    assert_eq!(stored(&pool, b).await[4], 0, "enforce: no item out of nothing");
+    assert_eq!(stored(&pool, b).await[0], 1);
+    assert_eq!(audits(&pool, b, "item_over_account").await, 1);
+
+    // Observe: another side is audited, the trade goes through, nothing moves
+    // on the accounts and the receiver's record above his account is kept.
+    let o = checks(Mode::Observe).items;
+    assert_eq!(trade(&pool, &o, false, (a, &pilot(&[(1, 2)])), (x, &pilot(&[(0, 1)])), s(50)).await, Ok(()));
+    assert_eq!(stored(&pool, x).await[0], 1);
+    assert_eq!((acct(&pool, a).await[0], acct(&pool, x).await[0]), (0, 0));
+    assert_eq!(audits(&pool, x, "item_over_account").await, 1);
+}
+
+/// An item from a drop of a battle not settled yet (the debriefing trade
+/// right after the battle) waits and moves with the confirmed drop; a
+/// refused drop refuses the hand-over and the receiver's item is corrected.
+#[tokio::test]
+async fn db_w924_trade_waits_for_drop() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (w, mate, l) = (pl(round, 41), pl(round, 42), pl(round, 43));
+    let c = checks(Mode::Enforce);
+    account(&pool, w, "hsd", &pilot(&[])).await;
+    account(&pool, mate, "hsd", &pilot(&[])).await;
+    account(&pool, l, "prf", &pilot(&[])).await;
+
+    // Battle 1: W wins and gets item 0, hands it to his mate in the debriefing.
+    let k = key();
+    let mut sorties = Vec::new();
+    for (p, f) in [(w, "hsd"), (l, "prf")] {
+        claim(&pool, p, &k, s(0)).await;
+        sorties.push(sortie(&pool, p, f, &[0], s(1)).await);
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k, s(2), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    assert_eq!(save(&pool, &c.items, w, &pilot(&[(0, 1)]), s(60)).await, SaveCheck::Pending);
+    assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 1)])), s(70)).await, Ok(()));
+    assert_eq!(trades(&pool, w).await, vec![("pending".into(), None, 0, 1)]);
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 1)]), s(80)).await, SaveCheck::Pending, "the mate's save waits");
+    // A second hand-over of the same drop: not covered, refused.
+    assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (l, &pilot(&[(0, 1)])), s(85)).await, Ok(()), "W gives nothing new");
+    for (sortie, result) in sorties.into_iter().zip([
+        report(&pool, (round, 2, 1), w, "hsd", true, s(90), &k).await,
+        report(&pool, (round, 2, 1), l, "prf", false, s(91), &k).await,
+    ]) {
+        sqlx::query("UPDATE battle_vt SET result_id = $2 WHERE battle_vt_id = $1").bind(sortie).bind(result).execute(&pool).await.unwrap();
+    }
+    battle::settle_due_in(&pool, &c, s(400), Some(round)).await.unwrap();
+    assert_eq!(drop_state(&pool, w, &k).await.0, "confirmed");
+    assert_eq!(trades(&pool, w).await, vec![("applied".into(), None, 0, 1)]);
+    assert_eq!((acct(&pool, w).await[0], acct(&pool, mate).await[0]), (0, 1));
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 1)]), s(500)).await, SaveCheck::Ok, "the mate keeps the item");
+    assert_eq!(stored(&pool, mate).await[0], 1);
+
+    // Battle 2: W's drop is refused (no win reported): the hand-over is
+    // refused, the mate's item taken back at his next save.
+    let k2 = key();
+    let mut sorties = Vec::new();
+    for (p, f) in [(w, "hsd"), (l, "prf")] {
+        claim(&pool, p, &k2, s(1000)).await;
+        sorties.push(sortie(&pool, p, f, &[0], s(1001)).await);
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k2, s(1002), (round, 2), &[0, 3]).await, RollOutcome::Rolled { item: Some(1), tier: 2 });
+    assert_eq!(save(&pool, &c.items, w, &pilot(&[(1, 1)]), s(1060)).await, SaveCheck::Pending);
+    assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 1), (1, 1)])), s(1070)).await, Ok(()));
+    assert_eq!(trades(&pool, w).await[1], ("pending".into(), None, 1, 1));
+    for (sortie, result) in sorties.into_iter().zip([
+        report(&pool, (round, 2, 2), w, "hsd", false, s(1090), &k2).await,
+        report(&pool, (round, 2, 2), l, "prf", true, s(1091), &k2).await,
+    ]) {
+        sqlx::query("UPDATE battle_vt SET result_id = $2 WHERE battle_vt_id = $1").bind(sortie).bind(result).execute(&pool).await.unwrap();
+    }
+    battle::settle_due_in(&pool, &c, s(1400), Some(round)).await.unwrap();
+    assert_eq!(drop_state(&pool, w, &k2).await.1.as_deref(), Some("not_won"));
+    assert_eq!(trades(&pool, w).await[1], ("refused".into(), Some("drop_refused".into()), 1, 1));
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 1), (1, 1)]), s(1500)).await, SaveCheck::Over(vec![(1, 1, 0)]));
+    assert_eq!(stored(&pool, mate).await[1], 0);
+
+    // A trade that waits on a drop whose battle never settles is resolved
+    // once the drop can no longer be confirmed (at the next save).
+    let k3 = key();
+    claim(&pool, w, &k3, s(2000)).await;
+    sortie(&pool, w, "hsd", &[0], s(2001)).await;
+    roll(&pool, &c.items, w, &k3, s(2001), (round, 2), &[0, 0]).await;
+    assert_eq!(save(&pool, &c.items, w, &pilot(&[(0, 1)]), s(2005)).await, SaveCheck::Pending);
+    assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 2)])), s(2010)).await, Ok(()));
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2)]), s(2020)).await, SaveCheck::Pending);
+    let late = s(2001) + Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES) + 10);
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2)]), late).await, SaveCheck::Over(vec![(0, 2, 1)]));
+    assert_eq!(trades(&pool, w).await[2].0, "refused");
+}

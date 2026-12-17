@@ -490,7 +490,7 @@ pub const SHOP_COST_UNIT: i64 = 100;
 
 /// Audit row of a check in `mode` (W919: the mode of that check; none in
 /// `off`, the account is then only kept for the other checks).
-async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+pub(super) async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
     if mode == Mode::Off {
         return Ok(());
     }

@@ -485,8 +485,27 @@ async fn db_carry_over_choice_and_automatic() {
     let q_vt = give(c, q, 12, "prf").await; // Prominence M2 (Gen 2)
     let q_g1 = give(c, q, 5, "prf").await; // PRF Gen 1
 
+    // W924 I7: items stay with the pilot over the round change (ENH §7.6):
+    // neither his record nor his item account is touched.
+    sqlx::query("UPDATE accounts SET pilot = overlay(pilot PLACING $3 FROM $2) WHERE xuid = $1")
+        .bind(h1)
+        .bind(crate::campaign_core::items::ITEM_OFFSET as i32 + 1)
+        .bind(vec![3u8, 0, 0, 0, 2])
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let mut h1_items = vec![0i16; crate::campaign_core::items::ITEM_COUNT];
+    h1_items[0] = 3;
+    h1_items[4] = 2;
+    sqlx::query("INSERT INTO item_account (player_id, items) VALUES ($1, $2)").bind(h1).bind(&h1_items).execute(&mut *c).await.unwrap();
+
     let sum = carryover::round_end(c, crate::get_config(), round).await.unwrap();
     assert_eq!((sum.pilots, sum.ranked), (4, 3));
+    let h1_pilot: Vec<u8> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1").bind(h1).fetch_one(&mut *c).await.unwrap();
+    let kept = crate::campaign_core::items::items_of(&h1_pilot).unwrap();
+    assert_eq!((kept[0], kept[4]), (3, 2), "the record keeps its items over the round change");
+    let acct: Vec<i16> = sqlx::query_scalar("SELECT items FROM item_account WHERE player_id = $1").bind(h1).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(acct, h1_items, "the item account is kept over the round change");
     let new = round + 1;
     // The garage is empty except the round prizes: H1 place 1 HSD ->
     // Juggernaut (3), H2 place 2 -> round prize 2 (20); P place 1 PRF -> Quasar (15).

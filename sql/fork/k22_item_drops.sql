@@ -63,3 +63,26 @@ CREATE TABLE item_account (
     pending    boolean     NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- I6 (K10): items handed over in the game's trade (ITEM TRADE, trade object
+-- kind 2: the giver's counter -n, the receiver's +n; both records arrive
+-- together in TradeUserInfo). Only a conserved hand-over between two pilots
+-- of the same side moves on the item accounts, and only what the giver's
+-- account covers. An item the giver holds from a drop of a battle not
+-- settled yet waits ('pending') and moves when that drop is confirmed;
+-- a refused drop refuses it ('refused'). One row per item and trade.
+CREATE TABLE item_trade (
+    trade_id    bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    giver_id    uuid        NOT NULL,
+    receiver_id uuid        NOT NULL CHECK (receiver_id <> giver_id),
+    item        smallint    NOT NULL CHECK (item >= 0 AND item < 30),
+    amount      smallint    NOT NULL CHECK (amount > 0 AND amount <= 99),
+    -- applied: moved on the accounts; pending: waits for the giver's drop;
+    -- refused: not moved (reason).
+    state       text        NOT NULL CHECK (state IN ('applied', 'pending', 'refused')),
+    reason      text,
+    traded_at   timestamptz NOT NULL,
+    settled_at  timestamptz
+);
+CREATE INDEX item_trade_giver_idx ON item_trade (giver_id) WHERE state = 'pending';
+CREATE INDEX item_trade_receiver_idx ON item_trade (receiver_id) WHERE state = 'pending';

@@ -386,23 +386,49 @@ pub async fn settle_battle(
             store(conn, player, &a).await?;
         }
     }
+    // Items the reporters handed over in a trade before this settlement
+    // (I6): they move now, or are refused with a refused drop. Only the
+    // receivers' accounts are touched (no pilot lock out of order); their
+    // stored records are checked at their next save.
+    for &player in &ids {
+        resolve_trades_of_giver(conn, c, player, now).await?;
+    }
     // Saves that waited for this battle.
     for &player in &ids {
-        let a = account_of(conn, player).await?;
-        if a.pending && !checks::battle_pending(conn, player, now).await? {
-            let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 AND pilot IS NOT NULL")
-                .bind(player)
-                .fetch_optional(&mut *conn)
-                .await?;
-            let mut a = a;
-            a.pending = false;
-            if let Some(reported) = stored.as_deref().and_then(items_of) {
-                compare(conn, c, player, &mut a, &reported).await?;
-            }
-            store(conn, player, &a).await?;
-        }
+        recheck(conn, c, player, now).await?;
     }
     Ok(())
+}
+
+/// A save of `player` waited (`pending`) and nothing holds it any more: check
+/// the stored record now. Under the player's lock.
+async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let a = account_of(conn, player).await?;
+    if !a.pending || waits(conn, player, now).await? {
+        return Ok(());
+    }
+    let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 AND pilot IS NOT NULL")
+        .bind(player)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let mut a = a;
+    a.pending = false;
+    if let Some(reported) = stored.as_deref().and_then(items_of) {
+        compare(conn, c, player, &mut a, &reported).await?;
+    }
+    store(conn, player, &a).await
+}
+
+/// Whether a check of the pilot's stored record has to wait: a battle of his
+/// is not settled, or an item trade of his waits for a drop.
+async fn waits(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    if checks::battle_pending(conn, player, now).await? {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_trade WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1))")
+        .bind(player)
+        .fetch_one(&mut *conn)
+        .await
 }
 
 // ---- Item account --------------------------------------------------------------
@@ -500,10 +526,11 @@ pub async fn check_save(pool: &PgPool, c: &ItemDrops, player: Uuid, pilot: &[u8]
         return Ok(SaveCheck::Off);
     }
     let Some(reported) = items_of(pilot) else { return Ok(SaveCheck::Off) };
+    resolve_trades_of(pool, c, player, now).await?;
     let mut tx = pool.begin().await?;
     super::hangar::lock_pilot(&mut tx, player).await?;
     let mut a = account_of(&mut tx, player).await?;
-    let r = if checks::battle_pending(&mut tx, player, now).await? {
+    let r = if waits(&mut tx, player, now).await? {
         a.pending = true;
         SaveCheck::Pending
     } else {
@@ -559,7 +586,268 @@ pub async fn pilot_deleted(pool: &PgPool, c: &ItemDrops, player: Uuid, now: Date
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    // His trades that wait: nothing moves to or from a deleted pilot.
+    sqlx::query(
+        "UPDATE item_trade SET state = 'refused', reason = 'pilot_deleted', settled_at = $2
+         WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1)",
+    )
+    .bind(player)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+// ---- Trade (I6) ----------------------------------------------------------------
+
+/// How long a drop not settled yet can still be confirmed: a result comes
+/// within the sortie window, the battle settles a match window later.
+fn rolled_open_since(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES))
+        - chrono::Duration::seconds(super::public::MATCH_WINDOW_SECS + super::battle::SETTLE_GRACE_SECS)
+}
+
+/// A trade refused in `enforce`: the caller drops its transaction (nothing
+/// is stored) and writes the audit row afterwards ([`TradeRefused::audit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeRefused {
+    pub reason: &'static str,
+    pub player: Uuid,
+    values: String,
+}
+
+impl TradeRefused {
+    /// Wire reason of the refusal (`trade refused (...)`).
+    pub fn wire(&self) -> &'static str {
+        match self.reason {
+            "other_side" => "item_other_side",
+            _ => "item_not_owned",
+        }
+    }
+
+    async fn audit_in(&self, conn: &mut PgConnection, c: &ItemDrops) -> Result<(), sqlx::Error> {
+        checks::audit_once(conn, c.mode, "item_trade_refused", self.player, self.reason, self.values.clone()).await
+    }
+
+    /// The audit row of the refusal, in its own transaction.
+    pub async fn audit(&self, pool: &PgPool, c: &ItemDrops) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        self.audit_in(&mut tx, c).await?;
+        tx.commit().await
+    }
+}
+
+/// One side of a TradeUserInfo: the pilot, his stored record before and the
+/// traded record.
+pub struct TradeParty<'a> {
+    pub player: Uuid,
+    pub before: Option<&'a [u8]>,
+    pub after: &'a [u8],
+}
+
+/// Items one side hands to the other: `(giver index, item, amount)`. Only
+/// what one side lost and the other gained (the game's trade object kind 2,
+/// `FUN_00109610`/`FUN_00109680`); a gain without a loss is not a hand-over
+/// (the save check catches it).
+pub fn handed_over(before: [&[i16; ITEM_COUNT]; 2], after: [&[i16; ITEM_COUNT]; 2]) -> Vec<(usize, usize, i16)> {
+    let mut out = Vec::new();
+    for i in 0..ITEM_COUNT {
+        let d0 = after[0][i] - before[0][i];
+        let d1 = after[1][i] - before[1][i];
+        if d0 < 0 && d1 > 0 {
+            out.push((0, i, (-d0).min(d1)));
+        } else if d1 < 0 && d0 > 0 {
+            out.push((1, i, (-d1).min(d0)));
+        }
+    }
+    out
+}
+
+/// TradeUserInfo (I6, ENH_ITEM_DROPS §4/§7.5): move handed-over items on
+/// the item accounts, in the caller's transaction, after both records are
+/// stored; the caller holds both pilots' locks.
+///
+/// - Only between pilots of the same side (`same_side`): otherwise audited,
+///   and in `enforce` the whole trade is refused (`Err`).
+/// - Only what the giver's account covers moves at once. An item he holds
+///   from a drop of a battle not settled yet waits (`item_trade` 'pending')
+///   and moves when the drop is confirmed. Anything beyond is audited, and
+///   in `enforce` the whole trade is refused.
+/// - Then both stored records are checked like a save (a receiver's gain
+///   that is no hand-over is corrected in `enforce`).
+///
+/// Repeating a trade cannot double it: the trade token admits one
+/// TradeUserInfo, and a refused trade stores nothing (the caller's
+/// transaction is dropped).
+pub async fn credit_trade(
+    conn: &mut PgConnection,
+    c: &ItemDrops,
+    same_side: bool,
+    parties: [TradeParty<'_>; 2],
+    now: DateTime<Utc>,
+) -> Result<Result<(), TradeRefused>, sqlx::Error> {
+    if !c.enabled {
+        return Ok(Ok(()));
+    }
+    let enforce = c.mode == Mode::Enforce;
+    let ids = [parties[0].player, parties[1].player];
+    let (Some(a0), Some(a1)) = (items_of(parties[0].after), items_of(parties[1].after)) else { return Ok(Ok(())) };
+    let zero = [0i16; ITEM_COUNT];
+    let b0 = parties[0].before.and_then(items_of).unwrap_or(zero);
+    let b1 = parties[1].before.and_then(items_of).unwrap_or(zero);
+    let moves = handed_over([&b0, &b1], [&a0, &a1]);
+
+    // Accounts in a fixed order (both rows locked).
+    let first = usize::from(ids[1] < ids[0]);
+    let mut acc = [Account { items: zero, pending: false }, Account { items: zero, pending: false }];
+    acc[first] = account_of(conn, ids[first]).await?;
+    acc[1 - first] = account_of(conn, ids[1 - first]).await?;
+
+    if !moves.is_empty() && !same_side {
+        let refused = TradeRefused { reason: "other_side", player: ids[moves[0].0], values: values_text(&[]) };
+        if enforce {
+            return Ok(Err(refused));
+        }
+        refused.audit_in(conn, c).await?;
+    } else {
+        for &(g, i, n) in &moves {
+            let r = 1 - g;
+            let covered = n.min(acc[g].items[i]);
+            let short = n - covered;
+            // Drops of the giver not settled yet, minus what already waits.
+            let open: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM item_drop WHERE player_id = $1 AND item = $2 AND state = 'rolled' AND rolled_at > $3)
+                      - (SELECT coalesce(sum(amount), 0) FROM item_trade WHERE giver_id = $1 AND item = $2 AND state = 'pending')",
+            )
+            .bind(ids[g])
+            .bind(i as i16)
+            .bind(rolled_open_since(now))
+            .fetch_one(&mut *conn)
+            .await?;
+            let wait = short.min(open.clamp(0, i64::from(ITEM_MAX)) as i16);
+            let beyond = short - wait;
+            if beyond > 0 {
+                let refused = TradeRefused { reason: "not_owned", player: ids[g], values: values_text(&[(i, n, covered + wait)]) };
+                if enforce {
+                    return Ok(Err(refused));
+                }
+                refused.audit_in(conn, c).await?;
+            }
+            if covered > 0 {
+                acc[g].items[i] -= covered;
+                acc[r].items[i] = (acc[r].items[i] + covered).min(ITEM_MAX);
+                trade_row(conn, ids[g], ids[r], i, covered, "applied", now).await?;
+                checks::audit(conn, c.mode, "item_trade", ids[r], format!("item {i} received {covered}")).await?;
+            }
+            if wait > 0 {
+                trade_row(conn, ids[g], ids[r], i, wait, "pending", now).await?;
+            }
+        }
+    }
+    for k in [first, 1 - first] {
+        store(conn, ids[k], &acc[k]).await?;
+    }
+    // Both stored records, checked like a save.
+    if c.mode != Mode::Off {
+        for (k, after) in [(0, &a0), (1, &a1)] {
+            let mut a = account_of(conn, ids[k]).await?;
+            if waits(conn, ids[k], now).await? {
+                a.pending = true;
+            } else {
+                a.pending = false;
+                compare(conn, c, ids[k], &mut a, after).await?;
+            }
+            store(conn, ids[k], &a).await?;
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn trade_row(conn: &mut PgConnection, giver: Uuid, receiver: Uuid, item: usize, amount: i16, state: &str, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO item_trade (giver_id, receiver_id, item, amount, state, traded_at, settled_at)
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $5 = 'applied' THEN $6 END)",
+    )
+    .bind(giver)
+    .bind(receiver)
+    .bind(item as i16)
+    .bind(amount)
+    .bind(state)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Move the waiting trades of `giver` whose drops are settled (or can no
+/// longer be): what his account covers now moves to the receiver, the rest
+/// is refused. Touches the receivers' accounts only (their records are
+/// checked at their next save). Under the giver's lock.
+async fn resolve_trades_of_giver(conn: &mut PgConnection, c: &ItemDrops, giver: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let waiting: Vec<(i64, Uuid, i16, i16)> = sqlx::query_as(
+        "SELECT t.trade_id, t.receiver_id, t.item, t.amount FROM item_trade t
+         WHERE t.giver_id = $1 AND t.state = 'pending'
+           AND NOT EXISTS (SELECT 1 FROM item_drop d WHERE d.player_id = t.giver_id AND d.item = t.item
+                           AND d.state = 'rolled' AND d.rolled_at > $2)
+         ORDER BY t.trade_id FOR UPDATE",
+    )
+    .bind(giver)
+    .bind(rolled_open_since(now))
+    .fetch_all(&mut *conn)
+    .await?;
+    for (trade_id, receiver, item, amount) in waiting {
+        let i = item as usize;
+        let mut g = account_of(conn, giver).await?;
+        let moved = amount.min(g.items[i]);
+        if moved > 0 {
+            let mut r = account_of(conn, receiver).await?;
+            g.items[i] -= moved;
+            r.items[i] = (r.items[i] + moved).min(ITEM_MAX);
+            store(conn, giver, &g).await?;
+            store(conn, receiver, &r).await?;
+            checks::audit(conn, c.mode, "item_trade", receiver, format!("item {i} received {moved}")).await?;
+        } else {
+            checks::audit_once(conn, c.mode, "item_trade_refused", giver, "drop_refused", values_text(&[(i, amount, 0)])).await?;
+        }
+        sqlx::query(
+            "UPDATE item_trade SET state = CASE WHEN $2 > 0 THEN 'applied' ELSE 'refused' END, amount = CASE WHEN $2 > 0 THEN $2 ELSE amount END,
+                 reason = CASE WHEN $2 = 0 THEN 'drop_refused' WHEN $2 < amount THEN 'short' END, settled_at = $3
+             WHERE trade_id = $1",
+        )
+        .bind(trade_id)
+        .bind(moved)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Before a save of `player`: resolve the waiting trades he is part of, each
+/// in its own transaction under both pilots' locks (sorted, like a trade),
+/// and check both stored records that waited for it.
+async fn resolve_trades_of(pool: &PgPool, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT giver_id, receiver_id FROM item_trade WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1)",
+    )
+    .bind(player)
+    .fetch_all(pool)
+    .await?;
+    for (giver, receiver) in pairs {
+        let mut tx = pool.begin().await?;
+        let mut both = [giver, receiver];
+        both.sort();
+        super::hangar::lock_pilot(&mut tx, both[0]).await?;
+        super::hangar::lock_pilot(&mut tx, both[1]).await?;
+        resolve_trades_of_giver(&mut tx, c, giver, now).await?;
+        if c.mode != Mode::Off {
+            for p in both {
+                recheck(&mut tx, c, p, now).await?;
+            }
+        }
+        tx.commit().await?;
+    }
     Ok(())
 }
 
