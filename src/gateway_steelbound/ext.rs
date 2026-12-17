@@ -123,6 +123,9 @@ pub enum ErrorCode {
     Unavailable = 4,
     /// Well-formed but refused (implausible for this campaign and host).
     Refused = 5,
+    /// W923: answer to `bot_plan_req` when the campaign does not fill free
+    /// places with bots (admin page): the host starts without bots.
+    NoBots = 6,
 }
 
 /// One frame.

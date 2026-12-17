@@ -21,6 +21,7 @@ script takes the ssh target from the environment.
 | `/etc/steelcore/steelcore-test.toml` | test config (database `steelcore_test`, port 23458) | deploy user, service |
 | `/etc/steelcore/core-api/` | Core API TLS: `ca.crt`, `server.crt`, `server.key` (0640) | deploy user, service |
 | `/etc/steelcore/gateway/` | Steelbound gateway TLS: `server.crt`, `server.key` (0640) | deploy user, service |
+| `/etc/steelcore/admin.token`, `admin-test.token` | W923: token of the admin page (0640, group `steelcore`; optional, see "Admin page") | deploy user, read by service |
 | `/etc/steelcore/annul/` | request file of `steelcore-annul` (normally empty) | deploy user, service |
 | `/etc/steelcore/maint/` | request files of `steelcore-maint` / `steelcore-test-maint` (normally empty, mode 2770) | deploy user, service |
 | `/etc/steelcore/backup-pubkey.asc` | OpenPGP public key for backups | deploy user |
@@ -262,6 +263,82 @@ python3 tools/core_api_client.py --port 47102 --ca ca.crt --cert steelnet-test.c
 ```
 
 Audit: `SELECT at, access_id, method, outcome FROM core.audit_log WHERE access_id IS NOT NULL ORDER BY at DESC LIMIT 20;`
+
+## Admin page
+
+W923. A small web page for the operator: the campaign at a glance (database,
+season, round, turn, pilots per side), the pilot list with search (gamertag or
+pilot name, side), a pilot with garage/inventory, vouchers, supply point
+account, last sorties and last audit rows, and the one switch an operator may
+change there: **bot fill** of this campaign (default on). Off means the server
+answers every bot plan request with "no bots" (extension channel error 6) and
+the host starts the battle without bots (client 0.10.0). The switch applies to
+the next plan request; battles already planned keep their plan and their
+result still counts. Every change writes an audit row (`audit_log`, action
+`admin_bot_fill`, source `admin-page`, detail `admin session <n> (<sign-in
+time>): bot fill on -> off`). A season reset empties the option with the
+campaign, so a new campaign starts with bot fill on.
+
+**Rule:** the page listens on loopback only and is exposed only in the
+operator's private network (Tailscale, HTTPS) by the host's admin tool, like
+the steelnet admin page. No public port, no firewall rule, no TLS code of its
+own. Production `127.0.0.1:47081`, test instance `127.0.0.1:47082`.
+
+1. **Token** (once per instance, as the deploy user; `/etc/steelcore` is
+   setgid `steelcore`, so the service can read the file):
+
+   ```sh
+   umask 027
+   python3 -c "import secrets; print(secrets.token_urlsafe(32))" > /etc/steelcore/admin.token
+   chmod 640 /etc/steelcore/admin.token
+   ```
+
+   The token never goes into a repository, a log or a chat. A new token:
+   replace the file and restart the service (every browser signs in again).
+   The service refuses to start if the file is missing, gives anything to
+   others or group write (mode other than 0640/0600/0440/0400), or the token
+   is shorter than 32 characters.
+
+2. **Config:** add to `/etc/steelcore/steelcore.toml` (test:
+   `steelcore-test.toml` with port 47082 and `admin-test.token`), then
+   restart the service. The units need no change.
+
+   ```toml
+   [admin]
+   listen = "127.0.0.1:47081"
+   token_file = "/etc/steelcore/admin.token"
+   ```
+
+3. **Exposure in the private network** (host admin tool / Tailscale, not in
+   this repository), e.g. HTTPS on a tailnet port forwarded to
+   `http://127.0.0.1:47081`. Behind HTTPS the session cookie is `Secure` with
+   the `__Host-` prefix; `secure_cookie = false` is only for a local test over
+   plain HTTP.
+
+4. **Check:** `status.sh` checks every configured admin page: listener on
+   loopback only, `/login` answers 200, `/` without a session only redirects
+   to `/login` (303). It never signs in.
+
+Security (details in Steelbound `poc-native/net/SECURITY.md`, "Admin page of
+the campaign service"): sign-in with the token once (SHA-256, constant-time
+compare), failed attempts share one bucket (5, then one per 12 s, then 429);
+a random session id in an `HttpOnly; SameSite=Strict` cookie, idle 30 min,
+at most 12 h, at most 8 sessions, gone on restart; every path except `/login`
+and `/style.css` needs a session; the only write and sign-out need the
+session's CSRF token, cross-site posts are refused; CSP without script,
+`X-Frame-Options: DENY`, `Cache-Control: no-store`, `Referrer-Policy:
+no-referrer`; bodies up to 4 KiB; every value from the database is
+HTML-escaped, invisible format characters (text direction overrides,
+zero-width characters) are shown as `[U+XXXX]`. The page shows no tickets,
+keys, tokens or IP addresses.
+
+Connections (W923 Nachtrag 1): HTTP/1.1 only, at most 16 at once (more are
+closed right after the accept), the request headers must arrive within 10 s
+(also between two requests of a kept-alive connection), a connection ends
+after 120 s at the latest. Refused sign-ins (wrong token, 429) and refused
+connections are logged at most once a minute, with a count, so a loop cannot
+trip journald's rate limit for the unit. The units set `LimitNOFILE=4096` as
+headroom above the listeners' own limits.
 
 ## Steelbound gateway
 

@@ -162,3 +162,17 @@ burst = 40
 # release is used; a broken file stops the start.
 #[bots]
 #strength_table = "/etc/steelcore/bot_strength_table.toml"
+
+# W923: admin page (pilots, inventory, bot fill switch of this campaign).
+# Without the section there is no listener. Loopback only (any other address
+# stops the start); the host's admin tool exposes it in the operator's private
+# network. The token file must exist with mode 0640 or 0600 (nothing for
+# others) and hold one token of 32..256 printable characters; see
+# deploy/README.md "Admin page".
+#[admin]
+#listen = "127.0.0.1:47082"
+#token_file = "/etc/steelcore/admin-test.token"
+# Plain HTTP test without TLS in front only: drop Secure and the __Host- prefix.
+#secure_cookie = true
+# Session ends after this many minutes without a request (1..720).
+#idle_minutes = 30

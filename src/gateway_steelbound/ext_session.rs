@@ -18,7 +18,7 @@ use crate::{
     command,
     core_api::{
         CampaignCore, ResolvedIdentity, VerifiedBy,
-        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, SideFaction},
+        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, PlanAnswer, SideFaction},
         gateway::{GameWrite, GatewayCore},
         transport::BoxedTransport,
     },
@@ -165,14 +165,16 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 return (Answer::Error(ErrorCode::Refused), "implausible");
             }
             match core.bot_plan(identity, &req).await {
-                Ok(Some(plan)) if ext::plan_matches(&plan, &req) => {
+                Ok(PlanAnswer::Plan(plan)) if ext::plan_matches(&plan, &req) => {
                     (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan, frame.version)), "ok")
                 }
-                Ok(Some(_)) => {
+                Ok(PlanAnswer::Plan(_)) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
                     (Answer::Error(ErrorCode::Unavailable), "error")
                 }
-                Ok(None) => (Answer::Error(ErrorCode::Unavailable), "ok"),
+                Ok(PlanAnswer::Fallback) => (Answer::Error(ErrorCode::Unavailable), "ok"),
+                // W923: the campaign does not fill with bots; the host starts without them.
+                Ok(PlanAnswer::NoBots) => (Answer::Error(ErrorCode::NoBots), "no_bots"),
                 Err(e) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan: {}", sid, e);
                     (Answer::Error(ErrorCode::Unavailable), "error")

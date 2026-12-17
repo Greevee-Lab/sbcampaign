@@ -25,6 +25,8 @@ tokio-stream = "0.1.19"
 tokio-util = {version="0.7.20", features = ["codec", "rt"]}
 toml = "1.2.1"
 uuid = "1.29.0"
+# W923: session ids and CSRF tokens of the admin page (OS random source).
+getrandom = "0.2"
 
 # Core API (steelcore.v1): gRPC and Connect-JSON over mutual TLS.
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }

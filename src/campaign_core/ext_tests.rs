@@ -800,3 +800,103 @@ fn db_ext_side_counts_without_ext_rows_and_cached() {
         assert!(fresh.sides[2].recent > first.unwrap().sides[2].recent);
     });
 }
+
+/// W923: bot fill switched off on the admin page. A plan request gets error 6
+/// (no bots), nothing is stored, the audit row says `no_bots`; switched on
+/// again, the same lobby gets a plan. A plan made before the switch keeps
+/// counting (a battle already planned is not touched).
+#[test]
+fn db_w923_bot_fill_off_answers_no_bots() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), generous_limits());
+        let host = synthetic_account(923);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("W923Fill", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let player = player_of(&pool, host).await.unwrap();
+        let turn = current_turn(&pool).await;
+        let plans = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM battle_plan WHERE host_player_id = $1")
+                .bind(player)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let before = plans().await;
+        let who = format!("w923 gateway test {host}");
+        // Off and on again before any assertion, so a failure never leaves it off.
+        let set = |on: bool| {
+            let (pool, who) = (pool.clone(), who.clone());
+            async move { super::admin_view::set_bot_fill(&pool, on, &who).await.unwrap() }
+        };
+        let req = lobby(host, turn);
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        set(true).await;
+        set(false).await;
+        let off = ask(&mut c, FrameType::BotPlanReq, 1, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        let after_off = plans().await;
+        set(true).await;
+        let on = ask(&mut c, FrameType::BotPlanReq, 2, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        drop(c);
+        task.await.unwrap();
+        assert_eq!((off.kind, error_of(&off)), (FrameType::Error, Some(ErrorCode::NoBots as u8)));
+        assert_eq!(after_off, before, "no plan stored while bot fill is off");
+        let plan = ext::parse_bot_plan_resp(&on.payload, on.version).expect("a plan when bot fill is on again");
+        assert_eq!(plans().await, before + 1);
+
+        // Switched off after the plan: its result still counts (battles
+        // already planned are not touched).
+        sqlx::query("UPDATE battle_plan SET created_at = created_at - interval '10 minutes' WHERE host_player_id = $1")
+            .bind(player)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut bots = Vec::new();
+        for (i, s) in plan.sides.iter().enumerate() {
+            for &vt in &s.bot_vts {
+                bots.push(BotOutcome { side: i as u8, vt_type: vt, kills: 0, losses: 0, bases: 0 });
+            }
+        }
+        let report = BotResultReport {
+            plan_id: plan.plan_id,
+            fallback: false,
+            winner: Winner::Side0,
+            turn,
+            map: 1,
+            factions: [SideFaction::Hsd, SideFaction::Prf],
+            bots,
+        };
+        set(false).await;
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let ack = ask(&mut c, FrameType::BotResult, 1, &ext::encode_bot_result(&report)).await.unwrap();
+        set(true).await;
+        drop(c);
+        task.await.unwrap();
+        assert_eq!((ack.kind, ack.payload.clone()), (FrameType::BotResultAck, vec![0u8]), "planned before the switch: recorded");
+
+        let outcomes: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM audit_log WHERE player_id = $1 AND method = 'ExtBotPlan' ORDER BY audit_id",
+        )
+        .bind(player)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(outcomes[outcomes.len() - 2..], ["no_bots".to_owned(), "ok".to_owned()]);
+        let changes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT outcome, detail FROM audit_log WHERE action = 'admin_bot_fill' AND detail LIKE $1 ORDER BY audit_id",
+        )
+        .bind(format!("{who}:%"))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let d = |s: &str| format!("{who}: bot fill {s}");
+        assert_eq!(changes[changes.len() - 4..], [
+            ("ok".to_owned(), d("on -> off")),
+            ("ok".to_owned(), d("off -> on")),
+            ("ok".to_owned(), d("on -> off")),
+            ("ok".to_owned(), d("off -> on")),
+        ]);
+    });
+}

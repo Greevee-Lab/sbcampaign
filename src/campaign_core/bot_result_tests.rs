@@ -842,7 +842,7 @@ async fn db_bot_result_rules_off_is_upstream() {
             crate::core_api::ext::PlanSideRequest { faction: SideFaction::Prf, bot_slots: 3, humans: vec![] },
         ],
     };
-    assert_eq!(ExtCore::bot_plan(&core, &identity(host), &req).await.unwrap(), None);
+    assert_eq!(ExtCore::bot_plan(&core, &identity(host), &req).await.unwrap(), crate::core_api::ext::PlanAnswer::Fallback);
     let r = BotResultReport { plan_id: 5, fallback: false, winner: Winner::Side0, turn: 1, map: 1, factions: [SideFaction::Hsd, SideFaction::Prf], bots: vec![] };
     assert_eq!(core.bot_result(&identity(host), &r).await.unwrap(), crate::core_api::ext::BotResultOutcome::NotCounted);
     let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM bot_result WHERE host_player_id = $1").bind(host).fetch_one(&pool).await.unwrap();
