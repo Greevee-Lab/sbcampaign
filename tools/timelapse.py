@@ -65,6 +65,20 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import gateway_client as gc  # noqa: E402  (ticket format, SPKI pin)
 
+# 17.12.: auf Windows nie ein Konsolenfenster je Kindprozess oeffnen (Server, initdb, pg_ctl, psql) - Laeufe aus
+# fensterlosen Elternprozessen (Hintergrund-Worker) haben sonst je Start ein sichtbares Fenster aufgemacht.
+_NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run(*a, **k):
+    k.setdefault("creationflags", _NOWIN)
+    return subprocess.run(*a, **k)
+
+
+def _popen(*a, **k):
+    k.setdefault("creationflags", _NOWIN)
+    return subprocess.Popen(*a, **k)
+
 SIDES = ["hsd", "prf", "rb"]
 FACTION_BYTE = {"none": 0, "hsd": 1, "prf": 2, "rb": 3, "jar": 4}
 BYTE_FACTION = {v: k for k, v in FACTION_BYTE.items()}
@@ -156,7 +170,7 @@ class Pg:
             if os.path.exists(os.path.join(self.dir, "postmaster.pid")):
                 raise SetupError("--pgdata: the cluster in %s is running (stop it first)" % self.dir)
         else:
-            out = subprocess.run([self.exe("initdb"), "-D", self.dir, "-U", self.user, "-A", "trust", "-E", "UTF8",
+            out = _run([self.exe("initdb"), "-D", self.dir, "-U", self.user, "-A", "trust", "-E", "UTF8",
                                   "--no-locale"], capture_output=True, text=True)
             if out.returncode != 0:
                 raise SetupError("initdb failed: %s" % out.stderr[-400:])
@@ -165,7 +179,7 @@ class Pg:
         # The postmaster inherits pg_ctl's handles: never a pipe here, or the call never returns.
         logp = os.path.join(os.path.dirname(self.dir), "pg_ctl.log")
         with open(logp, "ab") as lf:
-            rc = subprocess.run([self.exe("pg_ctl"), "-D", self.dir, "-l", os.path.join(os.path.dirname(self.dir), "postgres.log"),
+            rc = _run([self.exe("pg_ctl"), "-D", self.dir, "-l", os.path.join(os.path.dirname(self.dir), "postgres.log"),
                                  "-o", opts, "-w", "start"], stdout=lf, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL).returncode
         if rc != 0:
@@ -174,7 +188,7 @@ class Pg:
 
     def stop(self):
         if self.started:
-            subprocess.run([self.exe("pg_ctl"), "-D", self.dir, "-m", "fast", "-w", "stop"], stdout=subprocess.DEVNULL,
+            _run([self.exe("pg_ctl"), "-D", self.dir, "-m", "fast", "-w", "stop"], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
             self.started = False
 
@@ -184,7 +198,7 @@ class Pg:
         cmd = [self.exe("psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", str(self.port),
                "-U", self.user, "-d", db or self.db] + args
         with self.lock:
-            out = subprocess.run(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8", env=self.env())
+            out = _run(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8", env=self.env())
         if out.returncode != 0:
             raise RuntimeError("psql: %s" % out.stderr.strip()[-600:])
         return out.stdout
@@ -348,7 +362,7 @@ def synthetic_vt_table(shop):
 
 
 def vt_table_from_doc(path):
-    out = subprocess.run([sys.executable, os.path.join(HERE, "server_checks_vt.py"), path], capture_output=True, text=True)
+    out = _run([sys.executable, os.path.join(HERE, "server_checks_vt.py"), path], capture_output=True, text=True)
     m = re.search(r"vt = \{(.*)\}", out.stdout)
     if out.returncode != 0 or not m:
         raise SetupError("server_checks_vt.py could not read %s" % path)
@@ -491,7 +505,7 @@ class Server:
 
     def start(self, ports):
         self.logf = open(self.log_path, "ab")
-        self.proc = subprocess.Popen([self.binary, self.config], stdout=self.logf, stderr=subprocess.STDOUT,
+        self.proc = _popen([self.binary, self.config], stdout=self.logf, stderr=subprocess.STDOUT,
                                      cwd=os.path.dirname(self.config))
         deadline = now() + 30
         while now() < deadline:
@@ -518,7 +532,7 @@ class Server:
 
     def export(self):
         t = now()
-        out = subprocess.run([self.binary, self.config, "--public-export"], capture_output=True, text=True,
+        out = _run([self.binary, self.config, "--public-export"], capture_output=True, text=True,
                              cwd=os.path.dirname(self.config))
         return out.returncode, (out.stdout + out.stderr)[-500:], now() - t
 
