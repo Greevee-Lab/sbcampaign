@@ -488,6 +488,8 @@ with pin, ticket, identity known), never mixed into the original protocol:
 | `0x83` side_counts_resp | S→C | `u16 season (0 = unknown), u16 round, u16 turn`, HSD/PRF/RB x `u16 last 15 min, u16 today (UTC), u16 this turn` |
 | `0x04` lobby_key | C→S | W911: the 16-byte lobby key of the pilot's current mission (never all zero); refused without a side |
 | `0x84` lobby_key_ack | S→C | `u8` 0 recorded (W920: also for a repeat of the pilot's newest key, which only renews its time) |
+| `0x05` item_roll | C→S | W924: the 16-byte lobby key (as `lobby_key`); must be the pilot's newest claim; refused without a side |
+| `0x85` item_roll_resp | S→C | `u8 hit (0/1), u16 item (0xFFFF without a hit, else 0..29), u8 item tier`; error 4 without `[item_drops]`, 5 not the newest key |
 | `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused |
 
 Rules per lobby: 1..3 factions, different per side, humans + bots ≤ 5 per
@@ -989,6 +991,71 @@ needs a battle per cycle, is audited with `capture = "observe"`
   `db_capture_once_through_the_hangar`). With the lobby key (W911) a battle
   is known exactly; the capture check still uses the sortie window and
   could use the key later.
+
+## Item drops (W924, K22, #269)
+
+The game (LoC 1.0) rolls after a **campaign battle won** (result code 0/1):
+`rand() & 0xFF <= 8` (9 of 256), and on a hit every pilot of the winning
+side gets one item, drawn by weight from the pool of the current turn (an
+item is in the pool from its first turn on). The item adds 1 to its counter
+in the pilot record (`Pilot+0x21C + item`, 30 counters, at most 99), which
+travels with every save; there is no item command in the protocol.
+
+Under Steelbound **the server rolls** (`src/campaign_core/items.rs`,
+`sql/fork/k22_item_drops.sql`), so neither the roll nor the item can be
+chosen by a client:
+
+1. Right after its lobby key (W911) the Steelbound client sends `item_roll`
+   with the same key. It must be the pilot's newest claim within the sortie
+   window, i.e. the key his result report will carry.
+2. The server rolls **once per key** (`item_roll`; every pilot of a lobby
+   sees the same roll, like the game) and on a hit draws **this pilot's**
+   item from the pool of the tier (`item_drop`, state `rolled`, at most one
+   per pilot and key). Tier = the turn of the round; the last turn
+   (`TURNS_PER_ROUND`) rolls with tier 9, so the two tier-9 items are
+   reachable (PO decision 17.12.2026). Asking again returns the stored answer.
+3. The game credits exactly that item, and only after its own win check.
+   Without an answer (no channel, a server without item drops) the game
+   credits nothing.
+4. At the **settlement** of the battle with that key the drop is
+   `confirmed` for a pilot who reported a win himself and whose side won the
+   **scored** battle (K01 pairing; bots count as a party like for the war
+   points). Every other drop of the key is `refused` (`not_won`,
+   `not_scored` = unpaired or annulled, `no_report`, `pilot_deleted`).
+   Empty places and bots never ask, so they never get an item. Known limit:
+   a win against an opponent who quits (no loss report) is unpaired and gives
+   no item, like it gives no war points.
+
+**Item account** (`item_account`, the shadow stock): per pilot the most he
+can hold of each item. A confirmed drop raises it by 1; a save that holds less
+lowers it (the game used or lost the item; consumption, RE W924 §5, is not
+modelled further); a new pilot (NewUserInfo) and a deleted one (DelUserInfo,
+death: items are lost like in the game) start at 0. A stored record (SetUserInfo,
+AwardClaim) above the account is audited (`item_over_account`, `audit_once`
+with reason `over_account`, values only in the first row of the turn) and in
+`enforce` corrected to the account; a new pilot with items is audited
+(`item_new_pilot`) and stored with 0 in `enforce`. Like the supply points, a
+save while a battle of the pilot is not settled yet waits for the settlement
+(the game saves before it reports). Trades (TradeUserInfo, I6) are not
+booked yet: until then a received item is above the account.
+
+Configuration (without the section: no rolls, no item check, `item_roll`
+answers unavailable):
+
+```toml
+[item_drops]
+mode = "enforce"   # "off" | "observe" | "enforce" (default "observe")
+chance = 9         # hits per 256 battles (game: 9); 256 only in test campaigns
+# Item index -> [drop weight, first turn 1..9]. Game data (table 0x2860A8 of
+# the game, Steelbound docs/loc/LOC_ITEMS.tsv): server configuration only.
+items = { "0" = [200, 1], "1" = [100, 4] }
+```
+
+A season reset empties `item_roll`, `item_drop` and `item_account` (all
+tables of schema public). The round end of the server (carry-over, K12)
+does not touch them or the pilot record: items stay with the pilot (PO
+decision 17.12.2026); what the game itself does at a round change is checked
+with I7.
 
 ## Shop catalog
 
