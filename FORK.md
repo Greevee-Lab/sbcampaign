@@ -1036,8 +1036,31 @@ with reason `over_account`, values only in the first row of the turn) and in
 `enforce` corrected to the account; a new pilot with items is audited
 (`item_new_pilot`) and stored with 0 in `enforce`. Like the supply points, a
 save while a battle of the pilot is not settled yet waits for the settlement
-(the game saves before it reports). Trades (TradeUserInfo, I6) are not
-booked yet: until then a received item is above the account.
+(the game saves before it reports).
+
+**Trade** (I6, `item_trade`): the game hands items over in its trade (ITEM
+TRADE, trade object kind 2: `FUN_00109610` takes n from the giver's counter,
+`FUN_00109680` adds n to the receiver's); both records arrive together in
+TradeUserInfo. The server moves on the item accounts only what one side lost
+and the other gained (`handed_over`), only between two pilots of the **same
+side** (PO decision 17.12.2026), and only as far as the giver's account
+covers it. An item the giver holds from a drop of a battle not settled yet
+(the debriefing trade right after the battle) waits (`pending`) and moves
+when the drop is confirmed; a refused drop refuses it (`drop_refused`), and
+the receiver's item is taken back at his next save. A drop that can no
+longer be confirmed (older than the sortie window plus the match window)
+resolves a waiting trade at the next save of either pilot. In `enforce` a
+trade across sides (`item_other_side`) or beyond the giver's account
+(`item_not_owned`) is **refused as a whole** (nothing stored; the audit row
+`item_trade_refused` is written in its own transaction); in `observe` it is
+audited and goes through without moving the accounts. Afterwards both stored
+records are checked like a save. A repeated command cannot double a trade:
+the token admits one TradeUserInfo, and the same records again hand nothing
+over. The receiver's audit row `item_trade` names item and amount.
+
+**View** (`GetPilotCampaign`, W924): `items` lists the held items of the
+stored pilot record (`PilotItem { item, count }`), for the launcher's
+campaign tab.
 
 Configuration (without the section: no rolls, no item check, `item_roll`
 answers unavailable):
@@ -1051,11 +1074,16 @@ chance = 9         # hits per 256 battles (game: 9); 256 only in test campaigns
 items = { "0" = [200, 1], "1" = [100, 4] }
 ```
 
-A season reset empties `item_roll`, `item_drop` and `item_account` (all
-tables of schema public). The round end of the server (carry-over, K12)
-does not touch them or the pilot record: items stay with the pilot (PO
-decision 17.12.2026); what the game itself does at a round change is checked
-with I7.
+A season reset empties `item_roll`, `item_drop`, `item_account` and
+`item_trade` (all tables of schema public; test `db_core_survives_season_reset`).
+The round end of the server (carry-over, K12) does not touch them or the
+pilot record: items stay with the pilot (PO decision 17.12.2026; test in
+`db_carry_over_choice_and_automatic`). The game itself does not reset them
+either (I7, RE): the only writers of `Pilot+0x21C` are the drop credit
+(`FUN_000FEDC0`), a new pilot (`FUN_00126E30`, 99 each only outside the
+campaign), the consumption after a battle (`FUN_00127460`) and the trade
+(`FUN_00109610`/`FUN_00109680`); the round of the campaign status
+(`FUN_000DEC20`/`FUN_0010D590`) only sets the clock.
 
 ## Shop catalog
 

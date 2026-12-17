@@ -119,6 +119,8 @@ pub struct PilotCampaign {
     pub hangars: Vec<HangarView>,
     pub carryover: Option<CarryoverView>,
     pub purchases: Vec<PurchaseView>,
+    /// W924: items of the stored pilot record, `(item, count)`, only held ones.
+    pub items: Vec<(u32, u32)>,
     /// For the audit of the write call only (never in an answer).
     pub identity_id: Option<Uuid>,
     pub player_id: Option<Uuid>,
@@ -138,6 +140,7 @@ impl PilotCampaign {
             hangars: Vec::new(),
             carryover: None,
             purchases: Vec::new(),
+            items: Vec::new(),
             identity_id: None,
             player_id: None,
         }
