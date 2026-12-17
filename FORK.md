@@ -1552,8 +1552,17 @@ Operation: `deploy/README.md` "Admin page".
   base-uri 'none'`, `X-Frame-Options: DENY`, `Cache-Control: no-store`,
   `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
   `Cross-Origin-Opener-Policy`/`-Resource-Policy: same-origin`. Every value
-  from the database is HTML-escaped (control characters become U+FFFD).
-  Never shown: tickets, keys, tokens, IP addresses.
+  from the database is HTML-escaped (control characters become U+FFFD,
+  invisible format characters such as direction overrides and zero-width
+  characters are shown as `[U+XXXX]`, Nachtrag 1, so one name cannot pass
+  for another). Never shown: tickets, keys, tokens, IP addresses.
+- **Connections (Nachtrag 1, review W926):** own accept loop
+  (`admin_http::serve`, HTTP/1.1): at most 16 connections at once (more are
+  closed right after the accept), request headers within 10 s (hyper timer,
+  also between requests of a kept-alive connection), 120 s per connection at
+  most, all closed on shutdown. Refused sign-ins and refused connections are
+  logged at most once a minute with a count (`LogGate`). The units set
+  `LimitNOFILE=4096`.
 - **Bot fill:** `campaign_option.bot_fill` (`sql/fork/w923_admin.sql`, one
   row, default on = the behaviour before W923). The switch asks for a
   confirmation, then writes the option and one audit row in one transaction
@@ -1572,8 +1581,11 @@ Operation: `deploy/README.md` "Admin page".
 Tests: `admin_http::tests` (loopback only, token file rules and start,
 401/303 on every path, wrong token and the bucket, CSRF missing/wrong/of
 another session/cross-site, confirmation, escaping of a hostile gamertag,
-session limit, body limit), `campaign_core::w923_tests` (migration twice,
+session limit, body limit; Nachtrag 1: connection limit, header and
+connection timeout, cancel, log gate, sign-in flood, invisible characters),
+`campaign_core::w923_tests` (migration twice,
 switch with audit rows and its effect on `bot_plan`, pilot search and detail
 with inventory), `ext_tests::db_w923_bot_fill_off_answers_no_bots` (error 6
 through the gateway, nothing stored, audit `no_bots`, a plan made before the
-switch still counts).
+switch still counts), `reset_tests::db_core_survives_season_reset` (Nachtrag 1:
+bot fill off, season reset, on again).

@@ -328,7 +328,17 @@ and `/style.css` needs a session; the only write and sign-out need the
 session's CSRF token, cross-site posts are refused; CSP without script,
 `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Referrer-Policy:
 no-referrer`; bodies up to 4 KiB; every value from the database is
-HTML-escaped. The page shows no tickets, keys, tokens or IP addresses.
+HTML-escaped, invisible format characters (text direction overrides,
+zero-width characters) are shown as `[U+XXXX]`. The page shows no tickets,
+keys, tokens or IP addresses.
+
+Connections (W923 Nachtrag 1): HTTP/1.1 only, at most 16 at once (more are
+closed right after the accept), the request headers must arrive within 10 s
+(also between two requests of a kept-alive connection), a connection ends
+after 120 s at the latest. Refused sign-ins (wrong token, 429) and refused
+connections are logged at most once a minute, with a count, so a loop cannot
+trip journald's rate limit for the unit. The units set `LimitNOFILE=4096` as
+headroom above the listeners' own limits.
 
 ## Steelbound gateway
 

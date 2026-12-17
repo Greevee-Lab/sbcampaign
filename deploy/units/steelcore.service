@@ -26,6 +26,11 @@ MemoryDenyWriteExecute=true
 MemoryHigh=160M
 MemoryMax=192M
 TasksMax=64
+# W923 Nachtrag 1: explicit file descriptor limit. Sockets are bounded in the
+# service (gateway and Core API max_connections, admin page 16 connections
+# with header and connection timeouts); this is the headroom above them, so
+# a flood on one listener cannot starve the others or the database pool.
+LimitNOFILE=4096
 CPUWeight=50
 Nice=5
 

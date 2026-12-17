@@ -247,6 +247,136 @@ fn escaping_covers_markup_quotes_and_controls() {
     assert_eq!(html::esc("a\u{0}b\nc\u{1b}"), "a\u{FFFD}b\u{FFFD}c\u{FFFD}");
 }
 
+/// Nachtrag 1 (W926): invisible direction and zero-width characters are
+/// shown, ordinary letters of any script stay.
+#[test]
+fn escaping_shows_invisible_format_characters() {
+    assert_eq!(
+        html::esc("Ace\u{202E}nimdA\u{202C}\u{200B}x\u{2066}y\u{2069}\u{FEFF}\u{E0041}\u{200F}"),
+        "Ace[U+202E]nimdA[U+202C][U+200B]x[U+2066]y[U+2069][U+FEFF][U+E0041][U+200F]"
+    );
+    let plain = "Ünïcödé 名前 Пилот عربى 😀";
+    assert_eq!(html::esc(plain), plain);
+}
+
+#[tokio::test]
+async fn pages_show_invisible_characters_of_the_search() {
+    let (app, _) = app();
+    let cookie = sign_in(&app).await;
+    let (s, _, page) = send(&app, get_req("/pilots?q=a%E2%80%AEb", Some(&cookie))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("a[U+202E]b") && !page.contains('\u{202E}'));
+}
+
+/// Nachtrag 1 (W926): refused sign-ins are logged once a minute with a count.
+#[test]
+fn refused_sign_ins_are_logged_once_a_minute() {
+    let mut g = LogGate::default();
+    let t0 = Instant::now();
+    assert_eq!(g.hit(t0), Some(1));
+    for i in 1..=50 {
+        assert_eq!(g.hit(t0 + Duration::from_millis(i * 100)), None);
+    }
+    assert_eq!(g.hit(t0 + LOG_EVERY - Duration::from_millis(1)), None);
+    assert_eq!(g.hit(t0 + LOG_EVERY), Some(52));
+    assert_eq!(g.hit(t0 + LOG_EVERY + Duration::from_secs(1)), None);
+    assert_eq!(g.hit(t0 + 3 * LOG_EVERY), Some(2));
+}
+
+#[tokio::test]
+async fn sign_in_flood_still_answers_429_with_the_gate() {
+    let (app, _) = app();
+    let mut codes = Vec::new();
+    for _ in 0..20 {
+        codes.push(send(&app, post_req("/login", None, "token=wrong-wrong-wrong-wrong-wrong-wrong")).await.0);
+    }
+    assert!(codes[..5].iter().all(|c| *c == StatusCode::UNAUTHORIZED), "{codes:?}");
+    assert!(codes[5..].iter().all(|c| *c == StatusCode::TOO_MANY_REQUESTS), "{codes:?}");
+}
+
+// ---- Connection limits (Nachtrag 1, W926) ---------------------------------------------
+
+async fn listen(limits: ConnLimits) -> (SocketAddr, CancellationToken, JoinHandle<()>) {
+    let (app, _) = app();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let h = tokio::spawn(serve(listener, app, limits, cancel.clone()));
+    (addr, cancel, h)
+}
+
+/// Whether the server closes the connection within `within` (EOF or reset).
+async fn closed_within(s: &mut tokio::net::TcpStream, within: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 256];
+    let end = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(end, s.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return true,
+            Ok(Ok(_)) => continue, // e.g. a 408 before the close
+            Err(_) => return false,
+        }
+    }
+}
+
+async fn get_login(addr: SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.unwrap().unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn silent_connections_are_limited_and_closed() {
+    let limits = ConnLimits { max_connections: 2, header_timeout: Duration::from_millis(400), conn_timeout: Duration::from_secs(30) };
+    let (addr, cancel, h) = listen(limits).await;
+    // Two silent connections fill the limit.
+    let mut a = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut b = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A third is closed at once, unanswered.
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert!(closed_within(&mut c, Duration::from_millis(300)).await, "over the limit: closed");
+    // The header timeout closes the silent ones ...
+    assert!(closed_within(&mut a, Duration::from_secs(3)).await, "silent a closed");
+    assert!(closed_within(&mut b, Duration::from_secs(3)).await, "silent b closed");
+    // ... and the page answers again.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let page = get_login(addr).await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    // A connection that sends half a header is closed too.
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut d = tokio::net::TcpStream::connect(addr).await.unwrap();
+        d.write_all(b"GET /login HTTP/1.1\r\nHost: 127").await.unwrap();
+        assert!(closed_within(&mut d, Duration::from_secs(3)).await, "slow header closed");
+    }
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), h).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn connections_end_after_the_time_limit() {
+    use tokio::io::AsyncWriteExt;
+    // Header timeout long, connection limit short: a kept-alive connection
+    // that sent one request and then idles ends with the time limit.
+    let limits = ConnLimits { max_connections: 4, header_timeout: Duration::from_secs(30), conn_timeout: Duration::from_millis(500) };
+    let (addr, cancel, h) = listen(limits).await;
+    let mut a = tokio::net::TcpStream::connect(addr).await.unwrap();
+    a.write_all(b"GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    let started = std::time::Instant::now();
+    assert!(closed_within(&mut a, Duration::from_secs(3)).await, "closed by the time limit");
+    assert!(started.elapsed() >= Duration::from_millis(300), "not before the limit");
+    // Cancelling ends the loop and open connections.
+    let mut b = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel.cancel();
+    assert!(closed_within(&mut b, Duration::from_secs(3)).await, "closed on cancel");
+    tokio::time::timeout(Duration::from_secs(5), h).await.unwrap().unwrap();
+}
+
 // ---- Sign-in, sessions, CSRF ---------------------------------------------------------------
 
 #[tokio::test]

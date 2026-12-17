@@ -28,7 +28,13 @@
 //!   from this server, no frames, forms only to this server),
 //!   `X-Frame-Options: DENY`, `Cache-Control: no-store`,
 //!   `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`.
-//!   Bodies are limited to 4 KiB. Every value from the database is escaped.
+//!   Bodies are limited to 4 KiB. Every value from the database is escaped;
+//!   invisible format characters (direction overrides, zero-width) are shown
+//!   as `[U+XXXX]`.
+//! - Connections (Nachtrag 1, W926): HTTP/1.1, at most 16 at once (more are
+//!   closed right away), headers within 10 s, 120 s per connection at most.
+//!   Refused sign-ins and refused connections are logged at most once a
+//!   minute, with a count.
 
 pub mod html;
 #[cfg(test)]
@@ -52,7 +58,11 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use toml::Table;
 use uuid::Uuid;
@@ -77,6 +87,17 @@ pub const LOGIN_BURST: f64 = 5.0;
 pub const LOGIN_REFILL: Duration = Duration::from_secs(12);
 /// Largest request body.
 pub const BODY_MAX: usize = 4096;
+/// Nachtrag 1 (W926): connection limits of the listener. More connections at
+/// once are closed right after the accept; the headers of a request must
+/// arrive within `HEADER_TIMEOUT` (also while a kept-alive connection waits
+/// for its next request); a connection ends after `CONN_TIMEOUT` whatever it
+/// does. A flood of silent connections costs at most `MAX_CONNECTIONS` file
+/// descriptors for at most `HEADER_TIMEOUT`.
+pub const MAX_CONNECTIONS: usize = 16;
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CONN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Refused sign-ins are logged at most once in this time, with a count.
+pub const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Token length bounds.
 pub const TOKEN_MIN: usize = 32;
 pub const TOKEN_MAX: usize = 256;
@@ -222,6 +243,29 @@ impl Bucket {
     }
 }
 
+/// Nachtrag 1 (W926): refused sign-ins (wrong token, 429) are logged at most
+/// once per `LOG_EVERY`; the message counts the refusals since the last one,
+/// so a loop of attempts cannot flood the journal (and trip its rate limit
+/// for the whole unit).
+#[derive(Default)]
+struct LogGate {
+    last: Option<Instant>,
+    /// Refusals not yet in a message.
+    pending: u64,
+}
+
+impl LogGate {
+    /// Count one refusal; `Some(n)` = log now, n refusals since the last message.
+    fn hit(&mut self, now: Instant) -> Option<u64> {
+        self.pending += 1;
+        if self.last.is_some_and(|t| now.duration_since(t) < LOG_EVERY) {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
 /// State of the admin page.
 pub struct AdminState<S> {
     store: Arc<S>,
@@ -230,6 +274,7 @@ pub struct AdminState<S> {
     idle: Duration,
     sessions: Mutex<Sessions>,
     login: Mutex<Bucket>,
+    refused_log: Mutex<LogGate>,
 }
 
 impl<S> AdminState<S> {
@@ -241,6 +286,14 @@ impl<S> AdminState<S> {
             idle: Duration::from_secs(idle_minutes * 60),
             sessions: Mutex::new(Sessions::default()),
             login: Mutex::new(Bucket { tokens: LOGIN_BURST, at: Instant::now() }),
+            refused_log: Mutex::new(LogGate::default()),
+        }
+    }
+
+    /// Log a refused sign-in through the gate (`LogGate`).
+    fn log_refused(&self) {
+        if let Some(n) = self.refused_log.lock().unwrap().hit(Instant::now()) {
+            let _ = systemd_log!(4, "admin: {} refused sign-in(s) (wrong token or too many attempts) since the last message", n);
         }
     }
 
@@ -430,12 +483,12 @@ async fn login_post<S: AdminStore>(State(st): St<S>, headers: HeaderMap, body: B
         return forbidden("Cross-site request.");
     }
     if !st.login.lock().unwrap().take(Instant::now()) {
-        let _ = systemd_log!(4, "admin: sign-in refused (too many failed attempts)");
+        st.log_refused();
         return html(StatusCode::TOO_MANY_REQUESTS, html::login(Some("Too many failed attempts. Wait a minute.")));
     }
     let token = form_of(&body).and_then(|mut f| f.remove("token")).unwrap_or_default();
     if !same_digest(&digest(token.as_bytes()), &st.token) {
-        let _ = systemd_log!(4, "admin: failed sign-in");
+        st.log_refused();
         return html(StatusCode::UNAUTHORIZED, html::login(Some("Wrong token.")));
     }
     st.login.lock().unwrap().refund();
@@ -553,9 +606,61 @@ pub async fn start<S: AdminStore>(
     let listener = TcpListener::bind(cfg.listen).await?;
     let _ = systemd_log!(6, "admin page on http://{} (loopback only)", cfg.listen);
     let app = router(Arc::new(AdminState::new(store, token, cfg.secure_cookie, cfg.idle_minutes)));
-    Ok(Some(tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(cancel.cancelled_owned()).await {
-            let _ = systemd_log!(3, "admin page: {}", e);
-        }
-    })))
+    Ok(Some(tokio::spawn(serve(listener, app, ConnLimits::default(), cancel))))
+}
+
+/// Limits of the admin listener (`MAX_CONNECTIONS`, `HEADER_TIMEOUT`,
+/// `CONN_TIMEOUT`); tests use smaller ones.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnLimits {
+    pub max_connections: usize,
+    pub header_timeout: Duration,
+    pub conn_timeout: Duration,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self { max_connections: MAX_CONNECTIONS, header_timeout: HEADER_TIMEOUT, conn_timeout: CONN_TIMEOUT }
+    }
+}
+
+/// Accept loop of the admin page (Nachtrag 1, W926): HTTP/1.1 only, at most
+/// `max_connections` at once (more are closed at once), header timeout
+/// through hyper's timer, a hard time limit per connection. Ends on `cancel`,
+/// open connections with it.
+pub async fn serve(listener: TcpListener, app: Router, limits: ConnLimits, cancel: CancellationToken) {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let mut full_log = LogGate::default();
+    loop {
+        let tcp = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = listener.accept() => match r {
+                Ok((tcp, _peer)) => tcp,
+                Err(e) => {
+                    let _ = systemd_log!(4, "admin page: accept failed: {}", e);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(tcp);
+            if let Some(n) = full_log.hit(Instant::now()) {
+                let _ = systemd_log!(4, "admin page: {} connection(s) refused, limit of {} reached", n, limits.max_connections);
+            }
+            continue;
+        };
+        let svc = TowerToHyperService::new(app.clone());
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder.timer(TokioTimer::new()).header_read_timeout(limits.header_timeout);
+            let conn = builder.serve_connection(TokioIo::new(tcp), svc);
+            tokio::select! {
+                _ = tokio::time::timeout(limits.conn_timeout, conn) => {}
+                _ = cancel.cancelled() => {}
+            }
+        });
+    }
 }

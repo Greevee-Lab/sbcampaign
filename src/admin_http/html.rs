@@ -8,9 +8,41 @@ use crate::core_api::admin::{AdminOverview, PILOT_LIST_MAX, PilotDetail, PilotLi
 use chrono::{DateTime, Utc};
 use std::fmt::Write;
 
+/// Invisible format characters that change how the text around them shows
+/// (mostly Unicode category Cf): direction marks, embeddings, overrides and
+/// isolates, zero-width characters, word joiner and invisible operators,
+/// variation selectors, fillers that render empty, the byte order mark,
+/// interlinear annotation characters, tag characters.
+pub fn invisible(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F
+            | 0x1160
+            | 0x17B4
+            | 0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    )
+}
+
 /// HTML-escape text for element content and quoted attribute values.
 /// Control characters become U+FFFD, so nothing a player
-/// typed can change the page's structure.
+/// typed can change the page's structure. Invisible format characters
+/// ([`invisible`]: text direction overrides and isolates, zero-width
+/// characters, tags) are shown as `[U+XXXX]` (Nachtrag 1, W926), so a name
+/// cannot pass for another pilot's name in the list.
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -21,6 +53,9 @@ pub fn esc(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
             c if c.is_control() => out.push('\u{FFFD}'),
+            c if invisible(c) => {
+                let _ = write!(out, "[U+{:04X}]", u32::from(c));
+            }
             c => out.push(c),
         }
     }
