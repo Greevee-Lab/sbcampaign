@@ -805,19 +805,20 @@ receiver's (audit `sp_trade`). A trade that is not conserved moves nothing.
 ## Modes per check (W919)
 
 `[server_checks] mode` is the default of every check; `modes` sets single
-checks. The campaign restart with 0.10.0 (data wiped, beta) starts with:
+checks. The campaign restart with 0.10.0 (data wiped, beta) starts with
+(Nachtrag 3: `save` enforced as well, see below):
 
 ```toml
 [server_checks]
 mode = "observe"
-modes = { start_sp = "enforce", purchase = "enforce" }
+modes = { start_sp = "enforce", save = "enforce", purchase = "enforce" }
 ```
 
 | Check (`modes` key) | What `enforce` does | `observe` | Audit actions |
 |---|---|---|---|
-| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there; a first SetUserInfo without NewUserInfo above 5 000 is corrected to 5 000 (Nachtrag 1, S1); NewUserInfo over a living pilot does not raise his account; the start value is 5 000 only with an empty garage on the side, else 0 (delete/create loop) | the game's value is stored and becomes the account (NewUserInfo); audited | `sp_new_pilot`, `sp_new_pilot_living`, `sp_new_pilot_garage` |
-| `save` | SetUserInfo / AwardClaim: a stored value above the account (start value + mission pay bound + awards + round bonus + trades − purchases, at least 5 000 while the pilot has no VT on his side) is corrected to the bound; the first save is compared with the start value | audited, the stored value stays and becomes the account (calibration) | `sp_over_bound`, `sp_pay_unknown`, `sp_trade` |
-| `purchase` | VtAdd: outside the catalog (without the campaign rules) or not covered by the account: status 2, empty list, nothing handed out; a missing account is opened with 5 000 first | audited, handed out | `purchase_refused` (`price_not_covered`, `not_in_catalog`, refusals of the rules), `sp_account_missing` |
+| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there; a first SetUserInfo without NewUserInfo above 5 000 is corrected to 5 000 (Nachtrag 1, S1); NewUserInfo over a living pilot does not raise his account; the start value is 5 000 only without any VT on any side, else 0 (delete/create loop, side change) | the game's value is stored and becomes the account (NewUserInfo); audited | `sp_new_pilot`, `sp_new_pilot_living`, `sp_new_pilot_garage` |
+| `save` | SetUserInfo / AwardClaim: a stored value above the account (start value + mission pay bound + awards + round bonus + trades − purchases, at least 5 000 while the pilot has no VT on any side) is corrected to the bound; the first save is compared with the start value; the round bonus is credited only for the round just closed, once (other rounds: 0 points) | audited, the stored value stays and becomes the account (calibration) | `sp_over_bound`, `sp_pay_unknown`, `sp_trade`, `round_bonus_refused` |
+| `purchase` | VtAdd: outside the catalog (without the campaign rules) or not covered by the account: status 2, empty list, nothing handed out; a missing account is opened with the start value first; during an unsettled battle at most the account plus one battle's pay without an opponent | audited, handed out | `purchase_refused` (`price_not_covered`, `not_in_catalog`, refusals of the rules), `sp_account_missing` |
 | `capture` | VtCapture: only enemy VTs sortied and lost in the same battle | audited, all captured | `capture_refused` |
 
 - The mission pay has no key of its own: its bound only raises the account,
@@ -835,13 +836,25 @@ modes = { start_sp = "enforce", purchase = "enforce" }
   ignored, so `mode_purchase = "enforce"` would have changed nothing).
 
 **What the restart setting protects, and what not yet.** `start_sp`: no
-pilot starts above 5 000. `purchase`: no VT outside the catalog, and no
-purchase above the account; a changed client that sends VtAdd without the
-supply points is refused. **But** while `save` is `observe`, the account
-follows every stored value (calibration): a pilot who stores too many
-supply points is audited (`sp_over_bound`), keeps them, and can then buy
-with them. Test `w919_tests::db_w919_restart_manipulated_pilot` pins this.
-Supply point inflation is only closed with `save = "enforce"`.
+pilot starts above 5 000, also not by skipping, repeating or redoing
+NewUserInfo. `purchase`: no VT outside the catalog, no purchase above the
+account. `save` (Nachtrag 3, PO decision 16.12.): with `save = "observe"`
+the account followed every stored value, so SetUserInfo with 10^9 and a
+purchase afterwards made `purchase = "enforce"` void. The full time lapse
+with `save = "enforce"` (`--checks-mode restart`) corrects or refuses no
+honest pilot (check "honest pilots: no supply point correction or
+refusal"), so the restart enforces `save` too. Honest situations the bound
+still corrects (the time lapse does not model them; they cost an honest
+pilot part of one battle's pay, against unlimited inflation in `observe`):
+- a battle without a known opponent with kills (`sp_pay_unknown`: the pay
+  without the kill part, "Conditions for `enforce`" item 2),
+- a battle whose AddUserPoint never arrived (connection lost after the
+  save: the pay is in the record, never credited, item 5),
+- the pay formula itself is not measured against the game yet (item 8),
+- a defector who moves to a side without VTs while he owns VTs on another
+  side does not keep the game's 5 000 floor there (Nachtrag 3 M1).
+`pay_margin_*` widens the first three without a code change. Test
+`w919_tests::db_w919_restart_manipulated_pilot` pins the restart setting.
 
 **Review fixes (Nachtrag 1, 16.12.).** Paths that went around `start_sp`
 and `purchase` since W820:
@@ -875,12 +888,54 @@ and `purchase` since W820:
   NewUserInfo next to VTs is audited `sp_new_pilot_garage` and in
   `enforce` the record is corrected to 0. "Empty" = garage value 0 as in
   the game; every VT type 0..34 has a value above 0 (eng_data `+0xA0`), so
-  no VT = value 0. While `save` observes, a save of 5 000 afterwards still
-  raises the account (the known limit above).
+  no VT = value 0. (Nachtrag 3: counted over all sides.)
 
-**Missing before `save` and `capture` go to `enforce`:**
-- `save`: the conditions of "Conditions for `enforce`" above (W849): one to
-  two turns of `observe` with 0 `sp_over_bound` for honest pilots in battles
+**Review fixes (Nachtrag 3, 16.12., security review of `27130f8..ea2620d`):**
+- *Side change* (M1): the floor and the start value counted only the
+  garage of the requested side; DelUserInfo + NewUserInfo on an empty side,
+  or SetUserFaction to an empty side and a save of 5 000, carried 5 000
+  back to the side with the VTs. Now both count the garage over all sides
+  (one pilot, one account; `checks::floor`, `checks::start_value`).
+- *Round bonus again* (M2): NewUserInfo stored a fresh account and dropped
+  `bonus_round`; now only the bound is new, `bonus_round` and saves waiting
+  for a settlement stay.
+- *Round bonus for any round* (M3, from W820): the client names the round.
+  Only the round just closed (latest `settings` round − 1, what the game
+  sends on its first HQ visit) is credited, once per pilot; any other round
+  is answered with status 0 and 0 points (the game then stores the round as
+  claimed), audited `round_bonus_refused`.
+- *Parallel sessions* (S1): check, purchase and booking were three
+  transactions; two sessions of one player could both pass the check.
+  Now `add_vts` runs them in one transaction under the pilot's lock
+  (`hangar::lock_pilot`, the hangar's lock), every account change takes
+  that lock, a missing account is opened with `INSERT … ON CONFLICT DO
+  NOTHING` and read `FOR UPDATE`, and a debt is no longer raised to 0.
+- *Open battle* (S2, from W820): a purchase during an unsettled battle was
+  checked against the saved value (a sortie the pilot starts himself).
+  Now at most the account plus one battle's pay without an opponent
+  (`checks::open_battle_pay_max`), never more than the saved value.
+- *Settlement floor* (S3): the settlement raised every account to 5 000;
+  now only without any VT. Before an award hands out VTs, the account of a
+  pilot without any VT is raised to the floor the game gave him at the HQ
+  (`checks::raise_to_floor`), so that honest save is not corrected.
+- K2: refusals a client can repeat (purchase, NewUserInfo, round bonus)
+  write at most one audit row per pilot, action, detail and turn.
+- *Sortie with an unknown VT* (found by the time lapse with `save =
+  "enforce"`): a VT taken from a pilot by a capture the server let through
+  (`capture = "observe"`) is still in his game; his next sortie with it was
+  not recorded (`battle_vt` keeps only owned VTs, for the capture check),
+  so his save with the pay, sent before the report, was compared at once
+  and corrected by that battle's pay. Now the gateway marks every VtSortie
+  (`sp_account.sortie_at`, migration `fork/w919_sortie_seen.sql`); a save
+  after it waits for the settlement until a result arrives or the sortie
+  window ends (`checks::battle_pending`). The marker gives no purchasing
+  power (an open battle counts at most one battle's pay, S2).
+
+**Missing before `capture` goes to `enforce` (and what `save` still needs):**
+- `save` (enforced since Nachtrag 3): the conditions of "Conditions for
+  `enforce`" above (W849) remain the calibration list; watch every
+  `sp_over_bound` of a pilot without other signs of cheating in the first
+  turns, earlier: one to two turns of `observe` with 0 `sp_over_bound` for honest pilots in battles
   with kills and after trades; `sp_pay_unknown` battles lose the kill part;
   the special weapon case, items, battles without AddUserPoint and trade
   records are open points. Measure in production:

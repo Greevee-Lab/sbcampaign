@@ -38,10 +38,14 @@ jar_war_points = true
 # points of a new pilot), save (stored supply points against the account,
 # incl. mission pay, awards, trades), purchase (catalog, rules, price against
 # the account), capture. Unknown keys or values stop the start.
-# Campaign restart 0.10.0: start value and purchase enforced at once; save
-# (pay calibration, FORK.md "Conditions for enforce") and capture observed.
+# Campaign restart 0.10.0: start value, save and purchase enforced (with save
+# observed the account follows any stored value and a purchase check is
+# void, FORK.md "Modes per check (W919)"); capture observed. Honest pilots
+# can still lose part of one battle's pay in the cases of FORK.md
+# "Conditions for enforce" items 2, 5, 8: widen with pay_margin_* if the
+# audit shows it.
 mode = "observe"
-modes = { start_sp = "enforce", purchase = "enforce" }
+modes = { start_sp = "enforce", save = "enforce", purchase = "enforce" }
 # Headroom on the computed mission pay (the damage share and the item bonuses
 # of the game are not resolved yet).
 pay_margin_pct = 0
