@@ -7,8 +7,8 @@
 //! the operator's private network (Tailscale, HTTPS). No own TLS code.
 //!
 //! - Start: without `[admin]` there is no listener. `listen` must be a
-//!   loopback address, `token_file` must exist, be readable by the service
-//!   only (no group or other bits, Unix) and hold one token of 32..256
+//!   loopback address, `token_file` must exist, give nothing to others and
+//!   at most read to the group (0640/0600, Unix) and hold one token of 32..256
 //!   printable characters; anything else stops the start.
 //! - Sign-in: the token once through a form, compared as SHA-256 digests in
 //!   constant time. Failed attempts share one bucket (5, then one per 12 s);
@@ -117,10 +117,13 @@ impl AdminConfig {
     }
 }
 
-/// Unix permission bits of a token file: nothing for group or others.
+/// Unix permission bits of a token file: nothing for others, the group may
+/// only read (0600, 0640, 0400, 0440). The group read is the layout of
+/// `/etc/steelcore` (setgid group `steelcore`, written by the deploy user,
+/// read by the service), as for the TLS keys there.
 pub fn check_token_mode(mode: u32) -> Result<(), String> {
-    if mode & 0o077 != 0 {
-        return Err(format!("admin: token file is readable by others (mode {:o}); use chmod 600", mode & 0o777));
+    if mode & 0o037 != 0 {
+        return Err(format!("admin: token file is too open (mode {:o}); use chmod 640 or 600", mode & 0o777));
     }
     Ok(())
 }

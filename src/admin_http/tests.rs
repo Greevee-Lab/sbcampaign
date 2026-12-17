@@ -151,11 +151,11 @@ fn config_accepts_only_loopback() {
 
 #[test]
 fn token_file_rules() {
-    for ok in [0o600, 0o400, 0o100600, 0o700] {
+    for ok in [0o600, 0o400, 0o640, 0o440, 0o100640, 0o700, 0o2640] {
         assert!(check_token_mode(ok).is_ok(), "{ok:o}");
     }
-    for open in [0o640, 0o604, 0o644, 0o660, 0o100644, 0o606] {
-        assert!(check_token_mode(open).unwrap_err().contains("chmod 600"), "{open:o}");
+    for open in [0o604, 0o644, 0o660, 0o100644, 0o606, 0o601, 0o650, 0o620, 0o777] {
+        assert!(check_token_mode(open).unwrap_err().contains("too open"), "{open:o}");
     }
     assert_eq!(check_token(&format!("{TOKEN}\n")).unwrap(), TOKEN);
     assert_eq!(check_token(&format!("{TOKEN}\r\n")).unwrap(), TOKEN);
@@ -183,7 +183,7 @@ fn load_token_reads_a_good_file_and_refuses_others() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_token(&good).unwrap_err().contains("readable by others"));
+        assert!(load_token(&good).unwrap_err().contains("too open"));
     }
     std::fs::remove_file(&good).unwrap();
     let short = temp_file("short", "abc\n");
