@@ -178,6 +178,8 @@ struct Session {
     csrf: String,
     /// Shown in audit rows: number of the sign-in since the start and its time.
     label: String,
+    /// Number of the sign-in (the oldest session goes first).
+    n: u64,
     created: Instant,
     seen: Instant,
     flash: Option<String>,
@@ -275,12 +277,13 @@ impl<S> AdminState<S> {
         let mut s = self.sessions.lock().unwrap();
         s.purge(now, self.idle);
         while s.map.len() >= MAX_SESSIONS {
-            let Some(oldest) = s.map.iter().min_by_key(|(_, v)| v.created).map(|(k, _)| *k) else { break };
+            let Some(oldest) = s.map.iter().min_by_key(|(_, v)| v.n).map(|(k, _)| *k) else { break };
             s.map.remove(&oldest);
         }
         s.signed_in += 1;
+        let n = s.signed_in;
         let label = format!("admin session {} ({})", s.signed_in, chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"));
-        s.map.insert(digest(id.as_bytes()), Session { csrf: random_hex(), label, created: now, seen: now, flash: None });
+        s.map.insert(digest(id.as_bytes()), Session { csrf: random_hex(), label, n, created: now, seen: now, flash: None });
         id
     }
 

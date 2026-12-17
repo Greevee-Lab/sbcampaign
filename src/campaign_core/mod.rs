@@ -78,6 +78,8 @@ mod rating_tests;
 #[cfg(test)]
 mod bot_plan_tests;
 #[cfg(test)]
+mod w923_tests;
+#[cfg(test)]
 mod integration_tests;
 #[cfg(test)]
 mod supply_tests;
