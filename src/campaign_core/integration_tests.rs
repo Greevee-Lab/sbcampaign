@@ -18,7 +18,7 @@ use super::{
     battle::{self, ScoredPilot, rated_battle},
     bot_plan::{self, PlanSide},
     bot_strength,
-    checks::{self, Mode, ServerChecks},
+    checks::{self, Mode, Modes, ServerChecks},
     economy::{self, SteelboundRules, VtClass},
     identity::resolve_identity,
     rating,
@@ -39,7 +39,7 @@ const RULES: SteelboundRules = SteelboundRules { enabled: true };
 
 /// Server checks of these tests: pairing on, `observe`, campaign rules as given.
 fn cfg_of(rules: bool, mode: Mode) -> ServerChecks {
-    ServerChecks { paired_results: true, mode, rules: SteelboundRules { enabled: rules }, ..Default::default() }
+    ServerChecks { paired_results: true, modes: Modes::all(mode), rules: SteelboundRules { enabled: rules }, ..Default::default() }
 }
 
 // ---- Rated battle from a scored battle (pure) ---------------------------------
@@ -87,7 +87,7 @@ fn rated_battle_jar_and_refusals() {
 fn rules_switch_reaches_the_server_checks() {
     let root: toml::Table = "[campaign]\nsteelbound_rules = true\n[server_checks]\npaired_results = true\nmode = \"observe\"\n".parse().unwrap();
     let c = ServerChecks::from_toml(&root).unwrap();
-    assert_eq!((c.rules, c.mode), (RULES, Mode::Observe));
+    assert_eq!((c.rules, c.modes), (RULES, Modes::all(Mode::Observe)));
     let none: toml::Table = "[campaign]\n".parse().unwrap();
     assert_eq!(ServerChecks::from_toml(&none).unwrap().rules, SteelboundRules::default());
 }
@@ -101,13 +101,16 @@ fn deploy_examples_parse_with_the_new_sections() {
         let root: toml::Table = text.parse().unwrap_or_else(|e| panic!("{name}: {e}"));
         let c = ServerChecks::from_toml(&root).unwrap_or_else(|e| panic!("{name}: {e}"));
         // The examples leave every switch off (a running season is not changed).
-        assert_eq!((c.rules, c.mode, c.paired_results), (SteelboundRules::default(), Mode::Off, false), "{name}");
+        assert_eq!((c.rules, c.modes, c.paired_results), (SteelboundRules::default(), Modes::all(Mode::Off), false), "{name}");
         assert!(c.vt.is_empty(), "{name}: VT values are game data, never in the repository");
     }
-    // The complete example of the campaign rules: everything on, observe first.
+    // The complete example of the campaign rules: everything on; W919: start
+    // value, save (Nachtrag 3) and purchase enforced from the restart,
+    // capture observed first.
     let root: toml::Table = include_str!("../../deploy/config/steelbound-rules.toml.example").parse().unwrap();
     let c = ServerChecks::from_toml(&root).unwrap();
-    assert_eq!((c.rules, c.mode, c.paired_results, c.jar_war_points), (RULES, Mode::Observe, true, true));
+    let restart = Modes { start_sp: Mode::Enforce, save: Mode::Enforce, purchase: Mode::Enforce, capture: Mode::Observe };
+    assert_eq!((c.rules, c.modes, c.paired_results, c.jar_war_points), (RULES, restart, true, true));
     assert!(c.vt.is_empty(), "VT values are game data, never in the repository");
     assert!(root.get("bots").is_some_and(|b| b.as_table().is_some_and(|t| t.get("strength_table").is_none())));
 }
@@ -115,7 +118,7 @@ fn deploy_examples_parse_with_the_new_sections() {
 // ---- Database helpers --------------------------------------------------------
 
 /// A Steelbound account id of this test module, unique per run.
-fn account() -> u32 {
+pub(super) fn account() -> u32 {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
     0x4000_0000 | ((secs & 0x003F_FFFF) << 8) | (N.fetch_add(1, std::sync::atomic::Ordering::SeqCst) & 0xFF)
@@ -245,7 +248,7 @@ async fn audits(c: &mut PgConnection, player: Uuid, detail_like: &str) -> i64 {
 }
 
 /// A session of a pilot (no network peer; the commands under test do not send).
-fn client(player: Uuid, faction: Faction) -> (Client, tokio::io::DuplexStream) {
+pub(super) fn client(player: Uuid, faction: Faction) -> (Client, tokio::io::DuplexStream) {
     let (ours, theirs) = tokio::io::duplex(64);
     let mut client = session(Box::new(ours));
     client.xuid = player;
@@ -253,7 +256,7 @@ fn client(player: Uuid, faction: Faction) -> (Client, tokio::io::DuplexStream) {
     (client, theirs)
 }
 
-fn vt_add(tx: &TxCommand) -> (u8, Vec<u16>) {
+pub(super) fn vt_add(tx: &TxCommand) -> (u8, Vec<u16>) {
     match tx {
         TxCommand::VtAdd { status, vt_list } => (*status, vt_list.iter().map(|v| v.id()).collect()),
         _ => panic!("not a VtAdd answer"),

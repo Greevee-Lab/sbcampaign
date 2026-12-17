@@ -101,6 +101,8 @@ mod w910_tests;
 #[cfg(test)]
 mod w911_tests;
 #[cfg(test)]
+mod w919_tests;
+#[cfg(test)]
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;
@@ -194,6 +196,28 @@ impl SbCampaignCore {
     }
 }
 
+/// W919 S2: why the server must not start on this database, if it is the
+/// target of a campaign reset (`deploy/server/reset_campaign.sh`) that did
+/// not finish: the script writes a `reset_state` row before the schema and
+/// sets its `completed_at` only after the copy and every check passed. An
+/// aborted reset leaves a complete schema without the accounts; a server on
+/// it would treat every player as new.
+pub async fn unfinished_reset(conn: &mut sqlx::PgConnection) -> Result<Option<String>, sqlx::Error> {
+    let marked: bool = sqlx::query_scalar("SELECT to_regclass('public.reset_state') IS NOT NULL").fetch_one(&mut *conn).await?;
+    if !marked {
+        return Ok(None);
+    }
+    let open: Option<(String, String)> = sqlx::query_as(
+        "SELECT current_database()::text, started_at::text FROM public.reset_state
+         WHERE completed_at IS NULL ORDER BY started_at LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(open.map(|(db, at)| {
+        format!("database {db} is the target of a campaign reset started {at} that did not finish: drop it and run reset_campaign.sh again")
+    }))
+}
+
 /// Opens the core pool: the same server, database and login as `campaign`,
 /// with `search_path` set to the core schema only.
 pub async fn connect_core(campaign: &PgPool) -> Result<PgPool, sqlx::Error> {
@@ -235,10 +259,15 @@ impl CampaignCore for SbCampaignCore {
         command::war_influence(client, round, turn).await
     }
     async fn round_points(&self, client: &mut Client, round: u16) -> CommandResult {
-        let tx = command::round_points(client, round).await?;
+        let mut tx = command::round_points(client, round).await?;
         // W820 K02: the game adds the bonus once per round (Pilot+0x14).
-        if let crate::command::tx::TxCommand::RoundPoints { status: 0, points, .. } = &tx {
-            checks::credit_round_bonus(&self.pool, checks::config(), client.xuid, round as i16, i64::from(*points)).await?;
+        // Nachtrag 3 M3: only the round just closed, once per pilot; any other
+        // round is answered with 0 points (status 0: the game stores the
+        // round as claimed and adds nothing).
+        if let crate::command::tx::TxCommand::RoundPoints { status: 0, points, .. } = &mut tx
+            && !checks::credit_round_bonus(&self.pool, checks::config(), client.xuid, round as i16, i64::from(*points)).await?
+        {
+            *points = 0;
         }
         Ok(tx)
     }
@@ -400,6 +429,9 @@ impl CampaignCore for SbCampaignCore {
         pilot_data: PilotData,
     ) -> CommandResult {
         let categories = checks::award_categories(&self.pool, client.xuid, round as i16, turn as i16).await?;
+        // Nachtrag 3: the floor the game gave a pilot without any VT at the
+        // HQ, before the award VTs are in his garage.
+        checks::raise_to_floor(&self.pool, checks::config(), client.xuid).await?;
         let tx = command::award_claim(client, round, turn, vt_list, pilot_data).await?;
         // W820 K02: credit the award, then check the stored record.
         if let crate::command::tx::TxCommand::AwardClaim { status: 0, .. } = &tx {

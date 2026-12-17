@@ -10,6 +10,8 @@
 //! paired_results = true   # K01: war points only for scored battles (battle.rs)
 //! jar_war_points = true   # K03: accept JAR war point reports (needs paired_results)
 //! mode = "observe"        # K02: "off" | "observe" (audit only) | "enforce"
+//! # W919: the mode per check, `mode` is the default of the ones not named.
+//! modes = { start_sp = "enforce", save = "enforce", purchase = "enforce" }
 //! pay_margin_pct = 0      # K02: headroom on the computed mission pay (calibration)
 //! pay_margin_abs = 0
 //! # VT value (eng_data +0xA0) and generation (1..3) per VT type. Game data:
@@ -21,7 +23,11 @@
 //! bound of each pilot's supply points (`Pilot+0x464`, u32 LE): start value,
 //! plus the highest mission pay the game can have paid for each battle,
 //! plus awards and the round-end bonus, minus purchases, never below the
-//! game's minimum of 5 000. The game computes the pay itself and saves the
+//! game's minimum of 5 000 while the pilot has no VT on his side ([`floor`],
+//! W919 K1). Every account starts with the start value ([`start_value`]:
+//! 5 000 with an empty garage on the side, else 0), also one the server
+//! first sees at a save or a purchase (W919 S1, M1: a pilot that skipped
+//! NewUserInfo). The game computes the pay itself and saves the
 //! pilot (0x5024) before it reports the battle (0x5026); a save while a
 //! battle of the pilot is not settled yet waits for the settlement. A
 //! stored value above the bound is corrected to the bound and audited
@@ -34,6 +40,14 @@
 //! **Captures**: only enemy VTs that were sortied in the same battle (a
 //! sortie of the owner within the window of the capturer's own sortie,
 //! `battle_vt`), lost there, and not captured yet.
+//!
+//! **Modes per check** (W919, [`Check`]): `start_sp` (supply points of a new
+//! pilot), `save` (a stored pilot record against the account; the mission
+//! pay, awards, round bonus and trades only raise or move the account, they
+//! act through this check), `purchase` (catalog, rules, price against the
+//! account) and `capture`. The account itself ([`Modes::account`]) is kept
+//! while one of `start_sp`, `save`, `purchase` is not `off`; a check in `off`
+//! then neither audits nor corrects nor refuses.
 
 use super::battle::SettledPilot;
 use super::economy::{self, SteelboundRules};
@@ -48,7 +62,8 @@ use uuid::Uuid;
 
 /// Supply points of a new pilot (game code, KONZEPT_KAMPAGNE_VERLAUF §4.6a).
 pub const START_SP: i64 = 5_000;
-/// The game raises supply points below this (game code `0x117F36`).
+/// The game raises supply points below this, only while the pilot has no VT
+/// (game code `0x117EA0`/`0x117F36`, see [`floor`]).
 pub const FLOOR_SP: i64 = 5_000;
 /// Offset of the supply points in the pilot record.
 pub const SP_OFFSET: usize = 0x464;
@@ -63,11 +78,102 @@ pub enum Mode {
     Enforce,
 }
 
+impl Mode {
+    fn parse(v: &toml::Value, name: &str) -> Result<Mode, String> {
+        match v.as_str() {
+            Some("off") => Ok(Mode::Off),
+            Some("observe") => Ok(Mode::Observe),
+            Some("enforce") => Ok(Mode::Enforce),
+            _ => Err(format!("server_checks.{name} must be \"off\", \"observe\" or \"enforce\"")),
+        }
+    }
+
+    /// `outcome` of an audit row.
+    fn outcome(self) -> &'static str {
+        match self {
+            Mode::Enforce => "enforce",
+            _ => "observe",
+        }
+    }
+}
+
+/// W919: the checks with a mode of their own (`[server_checks] modes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Supply points of a new pilot ([`check_new_pilot`]).
+    StartSp,
+    /// A stored pilot record against the account ([`check_save`], the
+    /// earlier saves of [`credit_battle`]); also the audit rows of the pay
+    /// and trade bookings.
+    Save,
+    /// VtAdd ([`check_purchase_in`]).
+    Purchase,
+    /// VtCapture ([`check_capture`]).
+    Capture,
+}
+
+impl Check {
+    pub const ALL: [Check; 4] = [Check::StartSp, Check::Save, Check::Purchase, Check::Capture];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Check::StartSp => "start_sp",
+            Check::Save => "save",
+            Check::Purchase => "purchase",
+            Check::Capture => "capture",
+        }
+    }
+}
+
+/// W919: the mode of each check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modes {
+    pub start_sp: Mode,
+    pub save: Mode,
+    pub purchase: Mode,
+    pub capture: Mode,
+}
+
+impl Modes {
+    /// Every check in the same mode.
+    pub const fn all(m: Mode) -> Self {
+        Modes { start_sp: m, save: m, purchase: m, capture: m }
+    }
+
+    pub fn of(&self, c: Check) -> Mode {
+        match c {
+            Check::StartSp => self.start_sp,
+            Check::Save => self.save,
+            Check::Purchase => self.purchase,
+            Check::Capture => self.capture,
+        }
+    }
+
+    fn set(&mut self, c: Check, m: Mode) {
+        match c {
+            Check::StartSp => self.start_sp = m,
+            Check::Save => self.save = m,
+            Check::Purchase => self.purchase = m,
+            Check::Capture => self.capture = m,
+        }
+    }
+
+    /// The supply point account is kept (bound, credits, purchases): one of
+    /// the checks that read it is on.
+    pub fn account(&self) -> bool {
+        [self.start_sp, self.save, self.purchase].iter().any(|&m| m != Mode::Off)
+    }
+}
+
+/// Keys of `[server_checks]` (W919: any other key stops the start).
+const KEYS: [&str; 7] = ["paired_results", "jar_war_points", "mode", "modes", "pay_margin_pct", "pay_margin_abs", "vt"];
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerChecks {
     pub paired_results: bool,
     pub jar_war_points: bool,
-    pub mode: Mode,
+    /// W919: the mode per check (was one `mode` for all).
+    pub modes: Modes,
     pub pay_margin_pct: i64,
     pub pay_margin_abs: i64,
     /// VT type -> (value, generation).
@@ -90,6 +196,9 @@ impl ServerChecks {
         }
         let Some(t) = root.get("server_checks") else { return c.paired_for_the_rules() };
         let t = t.as_table().ok_or("server_checks: not a table")?;
+        if let Some(k) = t.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Err(format!("server_checks: unknown key {k:?}"));
+        }
         let flag = |name: &str| -> Result<bool, String> {
             match t.get(name) {
                 None => Ok(false),
@@ -110,12 +219,21 @@ impl ServerChecks {
         if c.jar_war_points && !c.paired_results {
             return Err("server_checks.jar_war_points needs paired_results (the side of a JAR pilot comes from the pairing)".into());
         }
-        c.mode = match t.get("mode").map(|v| v.as_str()) {
-            None | Some(Some("off")) => Mode::Off,
-            Some(Some("observe")) => Mode::Observe,
-            Some(Some("enforce")) => Mode::Enforce,
-            _ => return Err("server_checks.mode must be \"off\", \"observe\" or \"enforce\"".into()),
+        let default = match t.get("mode") {
+            None => Mode::Off,
+            Some(v) => Mode::parse(v, "mode")?,
         };
+        c.modes = Modes::all(default);
+        if let Some(m) = t.get("modes") {
+            let m = m.as_table().ok_or("server_checks.modes: not a table")?;
+            for (k, v) in m {
+                let check = Check::ALL
+                    .into_iter()
+                    .find(|c| c.key() == k)
+                    .ok_or_else(|| format!("server_checks.modes: unknown check {k:?} (start_sp, save, purchase, capture)"))?;
+                c.modes.set(check, Mode::parse(v, &format!("modes.{k}"))?);
+            }
+        }
         c.pay_margin_pct = int("pay_margin_pct")?;
         c.pay_margin_abs = int("pay_margin_abs")?;
         if let Some(vt) = t.get("vt") {
@@ -283,10 +401,21 @@ pub fn mission_pay_max(c: &ServerChecks, p: &SettledPilot) -> Option<i64> {
 /// unpaired battle; in `enforce` his next save above the bound is
 /// corrected (audit `sp_over_bound`), `pay_margin_abs` can widen it.
 pub fn mission_pay_unknown_max(c: &ServerChecks, p: &SettledPilot) -> i64 {
-    let won = p.won.unwrap_or(false);
+    pay_without_opponent(c, p.won.unwrap_or(false))
+}
+
+fn pay_without_opponent(c: &ServerChecks, won: bool) -> i64 {
     let t = 5_000 + if won { 3_000 } else { 1_000 };
     let pay = (t * ITEM_SP_PCT_MAX / 100).max(FLOOR_SP);
     pay + pay * c.pay_margin_pct / 100 + c.pay_margin_abs
+}
+
+/// Nachtrag 3 S2: what a purchase may count on from a battle that is not
+/// settled yet: the pay that needs no opponent, for a win
+/// ([`mission_pay_unknown_max`]). Never the value the client saved (an open
+/// battle is a sortie the pilot can start himself).
+pub fn open_battle_pay_max(c: &ServerChecks) -> i64 {
+    pay_without_opponent(c, true)
 }
 
 /// Supply points in a pilot record.
@@ -356,18 +485,57 @@ pub const SHOP_COST_UNIT: i64 = 100;
 
 // ---- Database ------------------------------------------------------------------
 
-async fn audit(conn: &mut PgConnection, c: &ServerChecks, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+/// Audit row of a check in `mode` (W919: the mode of that check; none in
+/// `off`, the account is then only kept for the other checks).
+async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+    if mode == Mode::Off {
+        return Ok(());
+    }
     sqlx::query("INSERT INTO audit_log (source, action, player_id, detail, outcome) VALUES ('server-checks', $1, $2, $3, $4)")
         .bind(action)
         .bind(player)
         .bind(detail)
-        .bind(match c.mode {
-            Mode::Enforce => "enforce",
-            _ => "observe",
-        })
+        .bind(mode.outcome())
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Nachtrag 3 K2: [`audit`] for checks a client can repeat at will (a
+/// refused purchase, NewUserInfo again, a round bonus): at most one row per
+/// pilot, action, outcome and `reason` in the current turn (since the end of
+/// the last turn that has ended, `settings.period`). Nachtrag 4: the key holds no value
+/// from the client (`detail` = `reason` and the values of the first case
+/// only), so changing values do not write new rows. Runs under the pilot's
+/// lock ([`lock`]).
+async fn audit_once(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, reason: &str, values: String) -> Result<(), sqlx::Error> {
+    if mode == Mode::Off {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO audit_log (source, action, player_id, detail, outcome)
+         SELECT 'server-checks', $1, $2, $3 || ' ' || $5, $4
+         WHERE NOT EXISTS (
+             SELECT 1 FROM audit_log WHERE source = 'server-checks' AND player_id = $2 AND action = $1
+             AND split_part(detail, ' ', 1) = $3 AND outcome = $4
+             AND at > coalesce((SELECT max(\"period\") FROM settings WHERE \"period\" <= now()), '-infinity'))",
+    )
+    .bind(action)
+    .bind(player)
+    .bind(reason)
+    .bind(mode.outcome())
+    .bind(values)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Nachtrag 3 S1: every change of a pilot's account runs under his lock
+/// until the end of the transaction, the same lock as his hangar
+/// ([`super::hangar::lock_pilot`]: purchase, capture, trade), so check,
+/// purchase and booking cannot interleave with a second session.
+async fn lock(conn: &mut PgConnection, player: Uuid) -> Result<(), sqlx::Error> {
+    super::hangar::lock_pilot(conn, player).await
 }
 
 #[derive(sqlx::FromRow, Debug, Clone)]
@@ -399,6 +567,21 @@ async fn account(conn: &mut PgConnection, player: Uuid) -> Result<Option<Account
         .await
 }
 
+/// The account, opened with `base` when missing (`INSERT … ON CONFLICT DO
+/// NOTHING`, then the row `FOR UPDATE`); `true` when it was opened here.
+async fn open_account(conn: &mut PgConnection, player: Uuid, base: i64) -> Result<(Account, bool), sqlx::Error> {
+    let opened: Option<bool> =
+        sqlx::query_scalar("INSERT INTO sp_account (player_id, bound) VALUES ($1, $2) ON CONFLICT (player_id) DO NOTHING RETURNING true")
+            .bind(player)
+            .bind(base)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let a = account(conn, player).await?.ok_or(sqlx::Error::RowNotFound)?;
+    Ok((a, opened.is_some()))
+}
+
+/// Store the account. The bound is not raised to 0 (S1): a purchase over it
+/// in `observe` leaves a debt the next saves are compared with.
 async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO sp_account (player_id, bound, pending_reported, pending_spent, bonus_round, pending_peak, pending_peak_spent)
@@ -408,7 +591,7 @@ async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(),
              pending_peak = excluded.pending_peak, pending_peak_spent = excluded.pending_peak_spent, updated_at = now()",
     )
     .bind(player)
-    .bind(a.bound.clamp(0, SP_CAP))
+    .bind(a.bound.min(SP_CAP))
     .bind(a.pending_reported)
     .bind(a.pending_spent)
     .bind(a.bonus_round)
@@ -420,19 +603,66 @@ async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(),
 }
 
 /// The pilot has a battle the server has not settled yet: a result in an
-/// open battle, or a sortie without result within the sortie window.
+/// open battle, or a sortie without result within the sortie window: a
+/// recorded one (`battle_vt`, owned VTs) or, W919 Nachtrag 3, any VtSortie
+/// the gateway saw (`sp_account.sortie_at`) without a result after it.
 async fn battle_pending(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM gateway_result g JOIN battle b ON b.battle_id = g.battle_id
                         WHERE g.player_id = $1 AND b.settled_at IS NULL)
              OR EXISTS (SELECT 1 FROM battle_vt v WHERE v.player_id = $1 AND v.result_id IS NULL
-                        AND v.sortied_at > $2 - make_interval(mins => $3) AND v.sortied_at <= $2)",
+                        AND v.sortied_at > $2 - make_interval(mins => $3) AND v.sortied_at <= $2)
+             OR EXISTS (SELECT 1 FROM sp_account a WHERE a.player_id = $1
+                        AND a.sortie_at > $2 - make_interval(mins => $3) AND a.sortie_at <= $2
+                        AND NOT EXISTS (SELECT 1 FROM gateway_result g WHERE g.player_id = $1 AND g.at >= a.sortie_at))",
     )
     .bind(player)
     .bind(now)
     .bind(crate::core_api::gateway::SORTIE_WINDOW_MINUTES)
     .fetch_one(&mut *conn)
     .await
+}
+
+/// W919 K1: the minimum the game can have raised the pilot's supply points
+/// to. The game does that only while the pilot has no VT: on entering the
+/// HQ (`0x117EA0`) it sets supply points below 5 000 to 5 000 when the value
+/// of his garage (`0x127A10`, the VT slots of the pilot record) is 0
+/// (`0x117F36`), not on a purchase. So [`FLOOR_SP`] when the pilot has no VT,
+/// otherwise 0.
+///
+/// Nachtrag 3 M1: over **all** sides of the pilot (one pilot, one account).
+/// The game only sees the garage of the side it is on, so a changed client
+/// (or DelUserInfo + NewUserInfo on an empty side) would get 5 000 on every
+/// empty side and carry them back to the side with the VTs. Consequence for
+/// an honest defector: whoever moves to a side where he has no VT while he
+/// still owns VTs on another side does not get the game's 5 000 there; the
+/// server keeps his real supply points (a save above them is corrected in
+/// `enforce`, a purchase above them refused).
+async fn floor(conn: &mut PgConnection, player: Uuid) -> Result<i64, sqlx::Error> {
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM garage WHERE xuid = $1)")
+        .bind(player)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(if empty { FLOOR_SP } else { 0 })
+}
+
+/// `bound` raised to the [`floor`] when there is one. Nachtrag 4: a floor of
+/// 0 (the pilot has a VT) never lifts a debt to 0 (`max(0)` did).
+fn raised(bound: i64, floor: i64) -> i64 {
+    if floor > 0 { bound.max(floor) } else { bound }
+}
+
+/// The start value of an account the server opens now (NewUserInfo, a first
+/// save or a purchase without an account). The game creates a pilot with
+/// 5 000 and an empty VT list (`0x126E30`, the record zeroed, no remainder
+/// of an earlier pilot); at the HQ it keeps 5 000 only as the floor of an
+/// empty garage ([`floor`]). The server keeps the garage of a deleted pilot
+/// (DelUserInfo), so a new pilot next to such VTs (on any side) starts at 0:
+/// otherwise delete, create and buy is a loop of 5 000 each. "Empty" is the
+/// game's garage value 0; every VT type has a value above 0 (eng_data
+/// `+0xA0`, types 0..34, LOC_BOTS_VT_WAFFEN_DATEN), so no VT = value 0.
+async fn start_value(conn: &mut PgConnection, player: Uuid) -> Result<i64, sqlx::Error> {
+    Ok(if floor(conn, player).await? > 0 { START_SP } else { 0 })
 }
 
 /// Write the corrected supply points into the stored pilot record.
@@ -451,8 +681,6 @@ async fn correct_stored(conn: &mut PgConnection, player: Uuid, sp: i64) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveCheck {
     Off,
-    /// First save the server sees: the value becomes the bound.
-    Baseline,
     Ok,
     /// Waits for the settlement of a battle.
     Pending,
@@ -467,15 +695,16 @@ pub enum SaveCheck {
 /// audited like the newest (the stored record is the newest one, so only
 /// that is corrected).
 async fn compare(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, a: &mut Account, reported: i64, spent: i64) -> Result<SaveCheck, sqlx::Error> {
+    let floor = floor(conn, player).await?;
     let newer = a.pending_reported != Some(reported) || a.pending_spent != spent;
     let earlier = [a.pending_peak.map(|r| (r, a.pending_peak_spent)), a.pending_reported.filter(|_| newer).map(|r| (r, a.pending_spent))];
     for (r, s) in earlier.into_iter().flatten() {
-        let allowed = (a.bound + s).max(FLOOR_SP);
+        let allowed = raised(a.bound + s, floor);
         if r > allowed {
-            audit(conn, c, "sp_over_bound", player, format!("reported {r} allowed {allowed} earlier_save")).await?;
+            audit(conn, c.modes.save, "sp_over_bound", player, format!("reported {r} allowed {allowed} earlier_save")).await?;
         }
     }
-    let allowed = (a.bound + spent).max(FLOOR_SP);
+    let allowed = raised(a.bound + spent, floor);
     a.pending_reported = None;
     a.pending_spent = 0;
     a.pending_peak = None;
@@ -484,12 +713,13 @@ async fn compare(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, a: &mu
         a.bound = reported - spent;
         return Ok(SaveCheck::Ok);
     }
-    audit(conn, c, "sp_over_bound", player, format!("reported {reported} allowed {allowed}")).await?;
-    if c.mode == Mode::Enforce {
+    audit(conn, c.modes.save, "sp_over_bound", player, format!("reported {reported} allowed {allowed}")).await?;
+    if c.modes.save == Mode::Enforce {
         correct_stored(conn, player, allowed).await?;
         a.bound = allowed - spent;
     } else {
-        // Observe: measure every save on its own (calibration).
+        // Observe (and off while the account is kept for another check):
+        // measure every save on its own (calibration).
         a.bound = reported - spent;
     }
     Ok(SaveCheck::OverBound { reported, allowed })
@@ -516,51 +746,103 @@ fn keep_peak(a: &mut Account, reported: i64) {
 /// A pilot record was stored (SetUserInfo, AwardClaim): check its supply
 /// points against the account. Run after the record is stored.
 pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[u8], now: DateTime<Utc>) -> Result<SaveCheck, sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(SaveCheck::Off);
     }
     let Some(reported) = sp_of(pilot) else { return Ok(SaveCheck::Off) };
     let mut tx = pool.begin().await?;
-    let r = match account(&mut tx, player).await? {
-        None => {
-            let a = Account::new(reported);
-            store(&mut tx, player, &a).await?;
-            audit(&mut tx, c, "sp_baseline", player, format!("reported {reported}")).await?;
-            SaveCheck::Baseline
+    lock(&mut tx, player).await?;
+    // The value the save check compares (the start value after a correction).
+    let mut checked = reported;
+    let mut start = None;
+    // W919 S1: no account yet = a pilot that skipped NewUserInfo (the game
+    // always sends it for a new pilot, which opens the account). His account
+    // starts with the start value like any new pilot's, never with the
+    // reported one (that made `start_sp` void); a higher value is the start
+    // value check's case. Start value: 0 next to VTs ([`start_value`]).
+    let base = start_value(&mut tx, player).await?;
+    let (mut a, opened) = open_account(&mut tx, player, base).await?;
+    if opened && reported > base {
+        let mode = c.modes.start_sp;
+        audit(&mut tx, mode, "sp_new_pilot", player, format!("reported {reported} start {base} first_save")).await?;
+        if mode == Mode::Enforce {
+            correct_stored(&mut tx, player, base).await?;
+            checked = base;
+            start = Some(SaveCheck::OverBound { reported, allowed: base });
         }
-        Some(mut a) => {
-            let r = if battle_pending(&mut tx, player, now).await? {
-                keep_peak(&mut a, reported);
-                a.pending_reported = Some(reported);
-                a.pending_spent = 0;
-                SaveCheck::Pending
-            } else {
-                compare(&mut tx, c, player, &mut a, reported, 0).await?
-            };
-            store(&mut tx, player, &a).await?;
-            r
-        }
+    }
+    let r = if battle_pending(&mut tx, player, now).await? {
+        keep_peak(&mut a, checked);
+        a.pending_reported = Some(checked);
+        a.pending_spent = 0;
+        SaveCheck::Pending
+    } else {
+        compare(&mut tx, c, player, &mut a, checked, 0).await?
     };
+    store(&mut tx, player, &a).await?;
     tx.commit().await?;
-    Ok(r)
+    Ok(start.unwrap_or(r))
 }
 
-/// A new pilot (NewUserInfo): supply points must be the start value.
-/// Returns the record to store (corrected in `enforce`).
-pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, mut pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
-    if c.mode == Mode::Off {
+/// A new pilot (NewUserInfo): supply points must be the start value
+/// ([`start_value`]: 5 000 only without any VT). Returns the record to store
+/// (corrected in `enforce`).
+pub async fn check_new_pilot(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    check_new_pilot_in(&mut conn, c, player, pilot).await
+}
+
+/// [`check_new_pilot`] on a connection (its own transaction, a savepoint
+/// when the connection is in one).
+pub async fn check_new_pilot_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, mut pilot: crate::core_api::PilotData) -> Result<crate::core_api::PilotData, sqlx::Error> {
+    if !c.modes.account() {
         return Ok(pilot);
     }
+    let mode = c.modes.start_sp;
     let reported = sp_of(&pilot).unwrap_or(0);
-    let mut tx = pool.begin().await?;
-    if reported != START_SP {
-        audit(&mut tx, c, "sp_new_pilot", player, format!("reported {reported} start {START_SP}")).await?;
-        if c.mode == Mode::Enforce {
-            set_sp(&mut pilot, START_SP);
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    lock(&mut tx, player).await?;
+    let start = start_value(&mut tx, player).await?;
+    if reported != start {
+        // `sp_new_pilot_garage`: a new pilot next to VTs that stayed
+        // (DelUserInfo keeps the garage): the delete/create loop.
+        let action = if start < START_SP { "sp_new_pilot_garage" } else { "sp_new_pilot" };
+        audit_once(&mut tx, mode, action, player, "new_pilot", format!("reported {reported} start {start}")).await?;
+    }
+    // W919: NewUserInfo over a living pilot (the game sends it only when the
+    // server has none: after DelUserInfo or on first contact) would reset
+    // his account to the start value while his garage stays, once per
+    // repetition. Such an account is never raised by it.
+    let living: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts WHERE xuid = $1 AND pilot IS NOT NULL)")
+        .bind(player)
+        .fetch_one(&mut *tx)
+        .await?;
+    let old = account(&mut tx, player).await?;
+    // Nachtrag 4 MUSS 1: a debt never goes away with a new pilot (purchases
+    // over the account during an open battle, S2, then DelUserInfo +
+    // NewUserInfo would otherwise farm VTs); a living pilot is never raised.
+    let bound = match (mode, &old) {
+        (Mode::Enforce, Some(a)) if living => a.bound.min(start),
+        (Mode::Enforce, Some(a)) => start + a.bound.min(0),
+        (Mode::Enforce, None) => start,
+        _ => reported,
+    };
+    if mode == Mode::Enforce {
+        // The start value, never above the account (0 with a debt).
+        let target = start.min(bound.max(0));
+        if reported != target {
+            set_sp(&mut pilot, target);
         }
     }
-    let bound = if c.mode == Mode::Enforce { START_SP } else { reported };
-    store(&mut tx, player, &Account::new(bound)).await?;
+    if let Some(a) = old.as_ref().filter(|_| living) {
+        audit_once(&mut tx, mode, "sp_new_pilot_living", player, "living", format!("bound {}", a.bound)).await?;
+    }
+    // Nachtrag 3 M2: only the bound is new; the round bonus already credited
+    // (`bonus_round`) and saves waiting for a settlement stay, or every
+    // delete/create would credit the round bonus again.
+    let mut a = old.unwrap_or_else(|| Account::new(bound));
+    a.bound = bound;
+    store(&mut tx, player, &a).await?;
     tx.commit().await?;
     Ok(pilot)
 }
@@ -582,7 +864,7 @@ async fn credit(conn: &mut PgConnection, player: Uuid, amount: i64) -> Result<()
 /// supply points of the stored record before, of the traded record). Runs in
 /// the caller's transaction. Returns the amount moved (0 = nothing).
 pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uuid, Option<i64>, Option<i64>); 2]) -> Result<i64, sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(0);
     }
     let delta = |i: usize| match sides[i] {
@@ -595,10 +877,27 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
         (r, g) if g < 0 && r > 0 => (1, 0, (-g).min(r)),
         _ => return Ok(0),
     };
+    // Both pilots' locks, sorted (like trade_market::lock_pilots).
+    let mut both = [sides[0].0, sides[1].0];
+    both.sort();
+    lock(conn, both[0]).await?;
+    lock(conn, both[1]).await?;
     let (Some(mut ag), Some(mut ar)) = (account(conn, sides[giver].0).await?, account(conn, sides[receiver].0).await?) else {
         return Ok(0);
     };
-    let amount = amount.min(ag.bound.max(0));
+    // Nachtrag 5 (PO decision): supply points from the floor cannot be
+    // handed over. A giver without any VT holds his floor only as long as
+    // his garage is empty (the game raises him again at the next HQ visit),
+    // so give away 5 000, be raised, give again would be an endless source
+    // for the receiver. Only what lies above the giver's floor moves; the
+    // receiver's save with the rest is corrected in `enforce` (intended).
+    let giver_floor = floor(conn, sides[giver].0).await?;
+    let wanted = amount;
+    let amount = amount.min((ag.bound - giver_floor).max(0));
+    if amount < wanted {
+        audit_once(conn, c.modes.save, "sp_trade_refused", sides[giver].0, "trade_floor", format!("handed {wanted} moved {amount} floor {giver_floor}"))
+            .await?;
+    }
     if amount == 0 {
         return Ok(0);
     }
@@ -606,7 +905,7 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
     ar.bound = (ar.bound + amount).min(SP_CAP);
     store(conn, sides[giver].0, &ag).await?;
     store(conn, sides[receiver].0, &ar).await?;
-    audit(conn, c, "sp_trade", sides[receiver].0, format!("received {amount}")).await?;
+    audit(conn, c.modes.save, "sp_trade", sides[receiver].0, format!("received {amount}")).await?;
     Ok(amount)
 }
 
@@ -614,14 +913,35 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
 /// checked. Upper bound: every ranked category with the highest amount of
 /// the list (turn awards `turn_points`, round awards `round_points`).
 pub async fn credit_award(pool: &PgPool, c: &ServerChecks, player: Uuid, ranked_categories: i64, is_turn: bool) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
     }
     let cfg = crate::get_config();
     let list = if is_turn { &cfg.turn_points } else { &cfg.round_points };
     let amount = ranked_categories * i64::from(list.iter().copied().max().unwrap_or(0));
     let mut tx = pool.begin().await?;
+    lock(&mut tx, player).await?;
     credit(&mut tx, player, amount).await?;
+    tx.commit().await
+}
+
+/// AwardClaim, before the claim hands out VTs: a pilot without any VT has
+/// been raised to the floor by the game when he entered the HQ (`0x117EA0`);
+/// once the award VT is in his garage the server could no longer see that
+/// ([`floor`] is then 0), and his honest save would be corrected.
+pub async fn raise_to_floor(pool: &PgPool, c: &ServerChecks, player: Uuid) -> Result<(), sqlx::Error> {
+    if !c.modes.account() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, player).await?;
+    if let Some(mut a) = account(&mut tx, player).await? {
+        let floor = floor(&mut tx, player).await?;
+        if floor > 0 && a.bound < floor {
+            a.bound = floor;
+            store(&mut tx, player, &a).await?;
+        }
+    }
     tx.commit().await
 }
 
@@ -638,40 +958,80 @@ pub async fn award_categories(pool: &PgPool, player: Uuid, round: i16, turn: i16
 }
 
 /// RoundPoints (SupplyPoint 0x1028): the game adds the bonus once per round
-/// and pilot (`Pilot+0x14`); the account credits it once per round.
-pub async fn credit_round_bonus(pool: &PgPool, c: &ServerChecks, player: Uuid, round: i16, amount: i64) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
-        return Ok(());
+/// and pilot (`Pilot+0x14`). Nachtrag 3 M3: the round comes from the client,
+/// so only the round just closed (the latest round in `settings` minus 1, the
+/// round the game sends on its first HQ visit, RE ANALYSE_WENIG_SPIELER 7.6)
+/// and only once per pilot (`bonus_round`). Returns whether it was credited;
+/// otherwise the caller answers with 0 points (status 0, so the game stores
+/// the round as claimed and does not ask again; status ≠ 0 would make it ask
+/// at every HQ visit).
+pub async fn credit_round_bonus(pool: &PgPool, c: &ServerChecks, player: Uuid, round: i16, amount: i64) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    credit_round_bonus_in(&mut conn, c, player, round, amount).await
+}
+
+/// [`credit_round_bonus`] on a connection (its own transaction, a savepoint
+/// when the connection is in one).
+pub async fn credit_round_bonus_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, round: i16, amount: i64) -> Result<bool, sqlx::Error> {
+    if !c.modes.account() {
+        return Ok(true);
     }
-    let mut tx = pool.begin().await?;
-    if let Some(mut a) = account(&mut tx, player).await?
-        && a.bonus_round.is_none_or(|r| r < round)
-    {
-        a.bound = (a.bound + amount).min(SP_CAP);
-        a.bonus_round = Some(round);
-        store(&mut tx, player, &a).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    lock(&mut tx, player).await?;
+    let current: Option<i16> = sqlx::query_scalar("SELECT max(round) FROM settings").fetch_one(&mut *tx).await?;
+    // Nachtrag 4 KANN 1: there is no round 0 (no bonus in round 1).
+    let closed = round >= 1 && current.is_some_and(|cur| round == cur - 1);
+    let mut credited = false;
+    match account(&mut tx, player).await? {
+        Some(mut a) if closed && a.bonus_round.is_none_or(|r| r < round) => {
+            a.bound = (a.bound + amount).min(SP_CAP);
+            a.bonus_round = Some(round);
+            store(&mut tx, player, &a).await?;
+            credited = true;
+        }
+        a => {
+            let why = match a {
+                None => "no_account",
+                Some(_) if !closed => "not_the_closed_round",
+                Some(_) => "already_credited",
+            };
+            let cur = current.map_or("-".to_string(), |r| r.to_string());
+            audit_once(&mut tx, c.modes.save, "round_bonus_refused", player, why, format!("round {round} current {cur}")).await?;
+        }
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(credited)
 }
 
 /// A settled battle (battle.rs): add each pilot's highest mission pay to his
 /// account, then check a save that waited for it.
 pub async fn credit_battle(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, pilots: &[SettledPilot], now: DateTime<Utc>) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
+    }
+    // Every pilot's lock, sorted (no cycle with a trade or a purchase).
+    let mut ids: Vec<Uuid> = pilots.iter().map(|p| p.player_id).collect();
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        lock(conn, id).await?;
     }
     for p in pilots {
         let Some(mut a) = account(conn, p.player_id).await? else { continue };
+        // Nachtrag 3 S3: the floor only without any VT ([`floor`]); an HQ
+        // visit without a VT before an award VT is raised by
+        // [`raise_to_floor`], before a purchase by the purchase check.
+        let floor = floor(conn, p.player_id).await?;
         match mission_pay_max(c, p) {
-            Some(pay) => a.bound = (a.bound.max(FLOOR_SP) + pay).min(SP_CAP),
+            Some(pay) => a.bound = (raised(a.bound, floor) + pay).min(SP_CAP),
             None => {
                 // W862: never unbounded (was SP_CAP: a pilot could cause it
                 // himself, e.g. kills without a sortie or a report nobody
                 // pairs, and then store any value). Only the part of the pay
                 // that needs no opponent; marked for the calibration.
                 let pay = mission_pay_unknown_max(c, p);
-                audit(conn, c, "sp_pay_unknown", p.player_id, format!("battle {battle_id} credited {pay}")).await?;
-                a.bound = (a.bound.max(FLOOR_SP) + pay).min(SP_CAP);
+                audit(conn, c.modes.save, "sp_pay_unknown", p.player_id, format!("battle {battle_id} credited {pay}")).await?;
+                a.bound = (raised(a.bound, floor) + pay).min(SP_CAP);
             }
         }
         // The battle itself is settled in this transaction already.
@@ -702,10 +1062,42 @@ pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, facti
     check_purchase_in(&mut conn, c, player, faction, types, now).await
 }
 
+/// W919 M1/K1: the account at a purchase, in the caller's transaction (under
+/// the pilot's lock), and the floor of the pilot now. Missing (the pilot
+/// skipped NewUserInfo and has not saved yet; before, the purchase was then
+/// neither compared nor booked): opened with the start value
+/// ([`start_value`]: 5 000 without any VT, else 0), all the server can have
+/// credited him, and audited by the purchase check (`sp_account_missing`).
+/// Below the floor while the pilot has no VT at all: raised to it, as the
+/// game has done before he reaches the shop ([`floor`]). Stored, so the
+/// purchase is booked from there ([`purchase_done`] takes the price off
+/// without any floor).
+async fn purchase_account(conn: &mut PgConnection, c: &ServerChecks, player: Uuid) -> Result<(Account, i64), sqlx::Error> {
+    let base = start_value(conn, player).await?;
+    let (mut a, opened) = open_account(conn, player, base).await?;
+    if opened {
+        audit(conn, c.modes.purchase, "sp_account_missing", player, format!("opened with {base}")).await?;
+    }
+    let floor = floor(conn, player).await?;
+    a.bound = raised(a.bound, floor);
+    store(conn, player, &a).await?;
+    Ok((a, floor))
+}
+
 /// [`check_purchase`] on a connection (in its own transaction, a savepoint
 /// when the connection is in one).
 pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, faction: Faction, types: &[u16], now: DateTime<Utc>) -> Result<PurchaseCheck, sqlx::Error> {
-    if c.mode == Mode::Off || types.is_empty() {
+    let mode = c.modes.purchase;
+    if !c.modes.account() || types.is_empty() {
+        return Ok(PurchaseCheck::Off);
+    }
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    lock(&mut tx, player).await?;
+    // The account the purchase is booked from, also with `purchase = "off"`
+    // while the account is kept for another check.
+    let (a, floor) = purchase_account(&mut tx, c, player).await?;
+    if mode == Mode::Off {
+        tx.commit().await?;
         return Ok(PurchaseCheck::Off);
     }
     let faction_enum = faction;
@@ -717,12 +1109,11 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
             None => counts.push((t as i16, 1)),
         }
     }
-    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let period: (i16, i16) = sqlx::query_as("SELECT round, turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1")
         .fetch_optional(&mut *tx)
         .await?
         .unwrap_or((0, 0));
-    let refuse = c.mode == Mode::Enforce;
+    let refuse = mode == Mode::Enforce;
     let mut price = 0i64;
     let mut reason = None;
     if c.rules.enabled {
@@ -731,7 +1122,7 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
         // economy::buy); the account is checked for the rest.
         let rules = purchase_rules(&mut tx, player, faction_enum, types).await?;
         for &(t, r) in &rules.refused {
-            audit(&mut tx, c, "purchase_refused", player, format!("{} type {t}", refusal_code(r))).await?;
+            audit_once(&mut tx, mode, "purchase_refused", player, refusal_code(r), format!("type {t}")).await?;
         }
         price = economy::capcom_price(&mut tx, &rules.granted).await?;
     } else {
@@ -750,23 +1141,24 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
         }
     }
     if reason.is_none() {
-        let available = match account(&mut tx, player).await? {
-            None => None, // no save seen yet: nothing to compare with
-            Some(a) => Some(match a.pending_reported {
-                // The pay of an unsettled battle is not known yet: the
-                // game's own value, checked at the settlement.
-                Some(r) if battle_pending(&mut tx, player, now).await? => (r - a.pending_spent).max(FLOOR_SP),
-                _ => a.bound.max(FLOOR_SP),
-            }),
+        let available = match a.pending_reported {
+            // Nachtrag 3 S2: the pay of an unsettled battle is not known yet:
+            // at most the account plus the pay any battle can bring without
+            // an opponent ([`open_battle_pay_max`]), and never more than the
+            // game's own value; checked at the settlement.
+            Some(r) if battle_pending(&mut tx, player, now).await? => {
+                raised((r - a.pending_spent).min(a.bound + open_battle_pay_max(c)), floor)
+            }
+            _ => a.bound,
         };
-        if available.is_some_and(|av| price > av) {
+        if price > available {
             reason = Some("price_not_covered");
         }
     }
     let r = match reason {
         None => PurchaseCheck::Ok { price },
         Some(reason) => {
-            audit(&mut tx, c, "purchase_refused", player, format!("{reason} price {price}")).await?;
+            audit_once(&mut tx, mode, "purchase_refused", player, reason, format!("price {price}")).await?;
             PurchaseCheck::Refused { reason, refuse }
         }
     };
@@ -782,29 +1174,38 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
 /// campaign rules (refused VTs are left out, status 2), otherwise upstream
 /// `vt_add`. What was handed out is taken off the account.
 ///
-/// Check, campaign purchase and booking run on `conn`, each in its own
-/// transaction (savepoints when `conn` is in one, as in the tests); the
-/// upstream purchase uses the server's pool.
+/// Nachtrag 3 S1: check, campaign purchase and booking run in **one**
+/// transaction on `conn` (a savepoint when `conn` is in one, as in the tests)
+/// under the pilot's lock, so a second session of the same player waits and
+/// sees the booked account. The upstream purchase (without the campaign
+/// rules) uses the server's pool; the lock still serialises it with every
+/// other purchase of the pilot.
 pub async fn add_vts(conn: &mut PgConnection, c: &ServerChecks, client: &mut Client, vt_list: VTIDList, now: DateTime<Utc>) -> CommandResult {
-    let check = check_purchase_in(conn, c, client.xuid, client.faction, &vt_list, now).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    lock(&mut tx, client.xuid).await?;
+    let check = check_purchase_in(&mut tx, c, client.xuid, client.faction, &vt_list, now).await?;
     if let PurchaseCheck::Refused { refuse: true, .. } = check {
+        tx.commit().await?;
         return Ok(TxCommand::VtAdd { status: economy::VT_ADD_REFUSED, vt_list: Vec::new() });
     }
-    let tx = if c.rules.enabled {
-        let (status, bought) = economy::buy(conn, client.xuid, client.faction, &vt_list).await?;
+    let answer = if c.rules.enabled {
+        let (status, bought) = economy::buy(&mut tx, client.xuid, client.faction, &vt_list).await?;
         TxCommand::VtAdd { status, vt_list: bought.into_iter().map(|(id, serial)| VTEntry::new(id, serial)).collect() }
     } else {
         crate::command::vt_add(client, vt_list).await?
     };
-    if check != PurchaseCheck::Off
-        && let TxCommand::VtAdd { vt_list: bought, .. } = &tx
+    // W919: booked whenever the account is kept, also with `purchase = "off"`
+    // (the save check compares with the account).
+    if c.modes.account()
+        && let TxCommand::VtAdd { vt_list: bought, .. } = &answer
         && !bought.is_empty()
     {
         let types: Vec<u16> = bought.iter().map(|v| v.id()).collect();
-        let price = price_of(conn, c.rules, client.faction, &types).await?;
-        purchase_done_in(conn, c, client.xuid, price).await?;
+        let price = price_of(&mut tx, c.rules, client.faction, &types).await?;
+        purchase_done_in(&mut tx, c, client.xuid, price).await?;
     }
-    Ok(tx)
+    tx.commit().await?;
+    Ok(answer)
 }
 
 /// Book a purchase that went through.
@@ -815,27 +1216,31 @@ pub async fn purchase_done(pool: &PgPool, c: &ServerChecks, player: Uuid, price:
 
 /// [`purchase_done`] on a connection.
 pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, price: i64) -> Result<(), sqlx::Error> {
-    if c.mode == Mode::Off {
+    if !c.modes.account() {
         return Ok(());
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    if let Some(mut a) = account(&mut tx, player).await? {
-        a.bound = a.bound.max(FLOOR_SP) - price;
-        if a.pending_reported.is_some() {
-            a.pending_spent += price;
-        }
-        if a.pending_peak.is_some() {
-            a.pending_peak_spent += price;
-        }
-        store(&mut tx, player, &a).await?;
+    lock(&mut tx, player).await?;
+    // W919: opened and raised to the floor by the check before the purchase
+    // ([`purchase_account`]); a missing one starts with the start value.
+    let base = start_value(&mut tx, player).await?;
+    let (mut a, _) = open_account(&mut tx, player, base).await?;
+    a.bound -= price;
+    if a.pending_reported.is_some() {
+        a.pending_spent += price;
     }
+    if a.pending_peak.is_some() {
+        a.pending_peak_spent += price;
+    }
+    store(&mut tx, player, &a).await?;
     tx.commit().await
 }
 
 /// VtCapture: the VTs of the list that may be captured. Observe returns the
 /// whole list (refusals audited); enforce only the allowed ones.
 pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, faction: Faction, vts: VTEntryList, now: DateTime<Utc>) -> Result<VTEntryList, sqlx::Error> {
-    if c.mode == Mode::Off || vts.is_empty() {
+    let mode = c.modes.capture;
+    if mode == Mode::Off || vts.is_empty() {
         return Ok(vts);
     }
     let faction = faction_text(faction);
@@ -866,7 +1271,7 @@ pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, factio
         .bind(super::public::MATCH_WINDOW_SECS as f64)
         .fetch_one(&mut *tx)
         .await?;
-        if ok || c.mode != Mode::Enforce {
+        if ok || mode != Mode::Enforce {
             allowed.push(vt);
         }
         if !ok {
@@ -874,7 +1279,7 @@ pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, factio
         }
     }
     if refused > 0 {
-        audit(&mut tx, c, "capture_refused", player, format!("{refused} of {total}")).await?;
+        audit(&mut tx, mode, "capture_refused", player, format!("{refused} of {total}")).await?;
     }
     tx.commit().await?;
     Ok(allowed)

@@ -6,7 +6,7 @@
 use super::{
     battle::{self, Enemy, SettledPilot},
     battle_tests::{checks_on, future, own_round, pl, report, stats},
-    checks::{self, Mode, PurchaseCheck, SaveCheck, ServerChecks},
+    checks::{self, Mode, Modes, PurchaseCheck, SaveCheck, ServerChecks},
     tests::test_pool,
 };
 use crate::client::Faction;
@@ -125,10 +125,10 @@ fn mission_pay_bound_covers_damage_share_and_item() {
 fn config_table() {
     let parse = |s: &str| ServerChecks::from_toml(&s.parse::<toml::Table>().unwrap());
     let c = parse("").unwrap();
-    assert_eq!((c.paired_results, c.jar_war_points, c.mode), (false, false, Mode::Off));
+    assert_eq!((c.paired_results, c.jar_war_points, c.modes), (false, false, Modes::all(Mode::Off)));
     let c = parse("[server_checks]\npaired_results = true\njar_war_points = true\nmode = \"observe\"\nvt = { \"0\" = [10, 1] }").unwrap();
     assert!(c.accept_jar_war_points());
-    assert_eq!(c.mode, Mode::Observe);
+    assert_eq!(c.modes, Modes::all(Mode::Observe));
     assert_eq!(c.vt.get(&0), Some(&(10, 1)));
     assert!(parse("[server_checks]\njar_war_points = true").is_err(), "JAR needs the pairing");
     assert!(parse("[server_checks]\nmode = \"strict\"").is_err());
@@ -149,13 +149,13 @@ fn sp_field() {
 
 // ---- Database ----------------------------------------------------------------
 
-fn pilot_with(sp: i64) -> [u8; 1816] {
+pub(super) fn pilot_with(sp: i64) -> [u8; 1816] {
     let mut d = [0u8; 1816];
     checks::set_sp(&mut d, sp);
     d
 }
 
-async fn account(pool: &PgPool, player: Uuid, faction: &str, sp: i64) {
+pub(super) async fn account(pool: &PgPool, player: Uuid, faction: &str, sp: i64) {
     sqlx::query("INSERT INTO accounts (xuid, faction, pilot) VALUES ($1, $2::faction, $3) ON CONFLICT (xuid) DO UPDATE SET pilot = excluded.pilot")
         .bind(player)
         .bind(faction)
@@ -165,19 +165,19 @@ async fn account(pool: &PgPool, player: Uuid, faction: &str, sp: i64) {
         .unwrap();
 }
 
-async fn stored_sp(pool: &PgPool, player: Uuid) -> i64 {
+pub(super) async fn stored_sp(pool: &PgPool, player: Uuid) -> i64 {
     let pilot: Vec<u8> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1").bind(player).fetch_one(pool).await.unwrap();
     checks::sp_of(&pilot).unwrap()
 }
 
 /// Save the pilot like SetUserInfo (store, then check).
-async fn save(pool: &PgPool, c: &ServerChecks, player: Uuid, sp: i64, now: DateTime<Utc>) -> SaveCheck {
+pub(super) async fn save(pool: &PgPool, c: &ServerChecks, player: Uuid, sp: i64, now: DateTime<Utc>) -> SaveCheck {
     let data = pilot_with(sp);
     sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(player).bind(data.to_vec()).execute(pool).await.unwrap();
     checks::check_save(pool, c, player, &data, now).await.unwrap()
 }
 
-async fn sortie(pool: &PgPool, player: Uuid, faction: &str, types: &[i16], at: DateTime<Utc>) -> i64 {
+pub(super) async fn sortie(pool: &PgPool, player: Uuid, faction: &str, types: &[i16], at: DateTime<Utc>) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO battle_vt (identity_id, player_id, faction, vt_type, vt_types, sortied_at)
          VALUES ($1, $1, $2::faction, $3, $4, $5) RETURNING battle_vt_id",
@@ -196,7 +196,7 @@ async fn link(pool: &PgPool, sortie: i64, result: i64) {
     sqlx::query("UPDATE battle_vt SET result_id = $2 WHERE battle_vt_id = $1").bind(sortie).bind(result).execute(pool).await.unwrap();
 }
 
-async fn audits(pool: &PgPool, player: Uuid, action: &str) -> i64 {
+pub(super) async fn audits(pool: &PgPool, player: Uuid, action: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE player_id = $1 AND action = $2")
         .bind(player)
         .bind(action)
@@ -236,7 +236,7 @@ async fn db_sp_account_honest_and_manipulated() {
     let created = checks::check_new_pilot(&pool, &c, me, pilot_with(99_999)).await.unwrap();
     assert_eq!(checks::sp_of(&created), Some(checks::START_SP));
     assert_eq!(audits(&pool, me, "sp_new_pilot").await, 1);
-    assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Baseline);
+    assert_eq!(save(&pool, &c, foe, 5_000, t0).await, SaveCheck::Ok, "W919 S1: the first save is checked against the start value");
 
     // Honest: 5 000 + 9 000 pay; the save waits for the battle, then fits.
     let check = battle_with_save(&pool, &c, round, 1, me, foe, t0, 14_000).await;
@@ -262,7 +262,7 @@ async fn db_sp_account_honest_and_manipulated() {
     assert_eq!(stored_sp(&pool, me).await, 23_000);
 
     // Observe: audited, the stored record stays as the game sent it.
-    let o = ServerChecks { mode: Mode::Observe, ..c.clone() };
+    let o = ServerChecks { modes: Modes::all(Mode::Observe), ..c.clone() };
     assert!(matches!(save(&pool, &o, me, 40_000, t2).await, SaveCheck::OverBound { .. }));
     assert_eq!(stored_sp(&pool, me).await, 40_000);
 }
@@ -275,7 +275,7 @@ async fn db_purchase_checks() {
     let me = pl(round, 41);
     account(&pool, me, "hsd", 5_000).await;
     let now = Utc::now();
-    assert_eq!(save(&pool, &c, me, 5_000, now).await, SaveCheck::Baseline);
+    assert_eq!(save(&pool, &c, me, 5_000, now).await, SaveCheck::Ok);
     let turn: i16 = sqlx::query_scalar("SELECT turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(&pool).await.unwrap();
     // W829: shop.cost is in hundreds of supply points (the game charges cost x 100).
     let (ty, cost): (i16, i32) = sqlx::query_as("SELECT \"type\", cost FROM shop WHERE faction = 'hsd' AND turn <= $1 AND cost * 100 <= 5000 ORDER BY cost DESC LIMIT 1")
@@ -309,7 +309,9 @@ async fn db_purchase_checks() {
     if let Some(later) = later {
         assert_eq!(buy(vec![later as u16]).await, PurchaseCheck::Refused { reason: "not_in_catalog", refuse: true });
     }
-    assert_eq!(audits(&pool, me, "purchase_refused").await, if later.is_some() { 3 } else { 2 });
+    // Nachtrag 3 K2: the second not_in_catalog refusal has the same detail in
+    // the same turn and is not written again.
+    assert_eq!(audits(&pool, me, "purchase_refused").await, 2);
 
     // A purchase that went through is taken off the account.
     checks::purchase_done(&pool, &c, me, i64::from(cost)).await.unwrap();
@@ -352,7 +354,7 @@ async fn db_capture_checks() {
     assert_eq!(allowed.iter().map(|v| v.serial()).collect::<Vec<_>>(), vec![serial(1) as u32]);
     assert_eq!(audits(&pool, me, "capture_refused").await, 1);
     // Observe: nothing is taken out, the refusal is audited.
-    let o = ServerChecks { mode: Mode::Observe, ..c.clone() };
+    let o = ServerChecks { modes: Modes::all(Mode::Observe), ..c.clone() };
     assert_eq!(checks::check_capture(&pool, &o, me, Faction::Hsd, list(), now).await.unwrap().len(), 4);
     // Once captured (now mine, not out on a sortie) it cannot be captured again.
     sqlx::query("UPDATE garage SET xuid = $1, faction = 'hsd', sortied = false WHERE \"serial\" = $2 AND \"type\" = 5")
@@ -363,4 +365,76 @@ async fn db_capture_checks() {
         .unwrap();
     let again = checks::check_capture(&pool, &c, me, Faction::Hsd, vec![VTEntry::new(5, serial(1) as u32)], now).await.unwrap();
     assert!(again.is_empty());
+}
+
+/// W916 (#207): a capture counts once, through the real capture path of the
+/// campaign rules (`hangar::capture`, not a hand-made owner change): after
+/// the VT moved to the captor, or was lost for want of hangar place, neither
+/// the captor nor a team mate of the same battle can capture it again.
+#[tokio::test]
+async fn db_capture_once_through_the_hangar() {
+    let Some(pool) = test_pool().await else { return };
+    super::hangar::init_with(super::hangar_tests::test_values());
+    assert_eq!(super::hangar::space(5), Some(15), "the test values are the configured ones");
+    let c = checks_on(Mode::Enforce);
+    let round = own_round();
+    let (me, mate, foe, full) = (pl(round, 61), pl(round, 62), pl(round, 63), pl(round, 64));
+    let now = Utc::now();
+    // Serials of this round only (u32 for VTEntry, apart from the other tests).
+    let serial = |n: i64| 3_916_000_000 + i64::from(round) * 100 + n;
+    let put = |owner: Uuid, f: &'static str, n: i64, sortied: bool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction, sortied) VALUES (5, $1, $2, $3::faction, $4)
+                         ON CONFLICT (\"type\", \"serial\") DO UPDATE SET xuid = excluded.xuid, faction = excluded.faction, sortied = excluded.sortied")
+                .bind(serial(n))
+                .bind(owner)
+                .bind(f)
+                .bind(sortied)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    // One battle: three HSD pilots and the PRF pilot sortie together.
+    for (p, f) in [(me, "hsd"), (mate, "hsd"), (full, "hsd"), (foe, "prf")] {
+        sortie(&pool, p, f, &[5], now - Duration::minutes(10)).await;
+    }
+    // Two enemy VTs out on the sortie; `full` has a full hangar (40 x 15 = 600).
+    put(foe, "prf", 1, true).await;
+    put(foe, "prf", 2, true).await;
+    for n in 10..50 {
+        put(full, "hsd", n, false).await;
+    }
+    let vt = |n: i64| vec![VTEntry::new(5, serial(n) as u32)];
+    let mut conn = pool.acquire().await.unwrap();
+
+    // Captured with place: the VT moves to the captor.
+    assert_eq!(checks::check_capture(&pool, &c, me, Faction::Hsd, vt(1), now).await.unwrap().len(), 1);
+    let got = super::hangar::capture(&mut conn, me, Faction::Hsd, &[(5, serial(1) as u32)], now, None).await.unwrap();
+    assert_eq!(got, [(5, serial(1) as u32)]);
+    let owner: (Uuid, String, bool) = sqlx::query_as("SELECT xuid, faction::text, sortied FROM garage WHERE \"type\" = 5 AND \"serial\" = $1")
+        .bind(serial(1))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, (me, "hsd".to_string(), false));
+    // ... and cannot be captured again, by the captor or by a team mate.
+    assert!(checks::check_capture(&pool, &c, me, Faction::Hsd, vt(1), now).await.unwrap().is_empty());
+    assert!(checks::check_capture(&pool, &c, mate, Faction::Hsd, vt(1), now).await.unwrap().is_empty());
+
+    // Captured without place: the VT is lost (the loser's row goes) ...
+    assert_eq!(checks::check_capture(&pool, &c, full, Faction::Hsd, vt(2), now).await.unwrap().len(), 1);
+    let got = super::hangar::capture(&mut conn, full, Faction::Hsd, &[(5, serial(2) as u32)], now, None).await.unwrap();
+    assert!(got.is_empty());
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM garage WHERE \"type\" = 5 AND \"serial\" = $1")
+        .bind(serial(2))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    // ... and nobody of the battle can capture it afterwards.
+    assert!(checks::check_capture(&pool, &c, mate, Faction::Hsd, vt(2), now).await.unwrap().is_empty());
+    assert_eq!(audits(&pool, me, "capture_refused").await, 1);
+    assert_eq!(audits(&pool, mate, "capture_refused").await, 2);
 }

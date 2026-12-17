@@ -9,7 +9,7 @@
 
 use super::{
     battle::{self, Decision, Outcome, Report},
-    checks::{Mode, ServerChecks},
+    checks::{Mode, Modes, ServerChecks},
     tests::test_pool,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -95,7 +95,7 @@ fn decide_jar_side() {
 // ---- Database ----------------------------------------------------------------
 
 pub(super) fn checks_on(mode: Mode) -> ServerChecks {
-    let mut c = ServerChecks { paired_results: true, jar_war_points: true, mode, ..Default::default() };
+    let mut c = ServerChecks { paired_results: true, jar_war_points: true, modes: Modes::all(mode), ..Default::default() };
     // Synthetic VT values (type -> value, generation), not the game's table.
     c.vt.insert(0, (10, 1));
     c.vt.insert(5, (20, 1));

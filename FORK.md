@@ -67,7 +67,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Fix: rank awards could not be claimed. `AwardAvailable` took the best place with `Option::min` over the four categories, which is `None` as soon as one category has no place (`None` orders before `Some`), so the game got an empty list ("No top-rank player awards can be received.") unless a pilot was placed in all four categories; now the best set place counts, like the original C server. `AwardRanks` reports the kill-points place as category 3 (kill points, as ranked by `give_turn_award`) instead of 2 (kill count) and answers an empty list instead of a database error when the award is gone; `AwardClaim` hands out nothing (status 1) without an open award or for a VT the award does not offer (the game claims with an empty list or exactly the offered VT) | `src/command.rs` (`best_award_rank`, `award_vt`, `award_available`, `award_ranks`, `award_claim`), `src/command/tx.rs` (log text), `src/campaign_core/award_tests.rs` | **yes** (the first two are upstream bugs of the Rust port) |
 | Trades in the chat room: the token is bound to the identity that asked for it and to the named partner pilot, expires, is used once per command and is never 0; exactly the issuer and the partner meet; VTs move only if both report the same swap and the giver owns every VT, both sides in one transaction (upstream paired the commands with a barrier only) | `src/command.rs`, `src/campaign_core/trade_tests.rs` | yes, after review (see "Trades") |
 | W820 battles and pairing (#205): every gateway result is assigned to a battle (same round, turn and map within 120 s, the W529 grouping), settled after the window: paired only when two parties reported, conflicts by majority of the reports, a tie annuls the battle (audit row); with `[server_checks] paired_results` war points (AddMissionPoint) wait for their battle and count only for scored battles and agreeing reporters; views `battle_scored` / `battle_scored_pilot` for the meta map and Elo; annulment subtracts only applied war points | `sql/fork/w820_fundament.sql`, `sql/fork/gateway_annul.sql`, `src/campaign_core/battle.rs`, `src/campaign_core/battle_tests.rs`, `src/campaign_core/gateway.rs`, `src/core_api/gateway.rs` (`ResultRecord.applied`), `src/gateway_steelbound/session.rs`, `src/main.rs` (settle loop) | no |
-| W820 server checks (#207), `[server_checks] mode = observe/enforce`: supply point account (`sp_account`, upper bound of `Pilot+0x464` from start value, game mission pay per battle, awards, round bonus, purchases; a save above it is corrected and audited), new pilots start with 5 000, purchases checked against catalog, campaign rules (`checks::purchase_rules`, filled by W821) and the account, captures only of enemy VTs sortied in the same battle | `src/campaign_core/checks.rs`, `src/campaign_core/checks_tests.rs`, `src/campaign_core/mod.rs` (hooks), `deploy/config/*.example` | no |
+| W820 server checks (#207), `[server_checks] mode = observe/enforce` (W919: per check, `modes`): supply point account (`sp_account`, upper bound of `Pilot+0x464` from start value, game mission pay per battle, awards, round bonus, purchases; a save above it is corrected and audited), new pilots start with 5 000, purchases checked against catalog, campaign rules (`checks::purchase_rules`, filled by W821) and the account, captures only of enemy VTs sortied in the same battle | `src/campaign_core/checks.rs`, `src/campaign_core/checks_tests.rs`, `src/campaign_core/mod.rs` (hooks), `deploy/config/*.example` | no |
 | W820 JAR war points: with `[server_checks] jar_war_points` the gateway accepts AddMissionPoint for JAR, the points count for the side the mercenary fought for (named by the game, or the side of his team mates in the pairing) | `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/battle.rs` | no |
 | Fix: `shop_drop` got `1 / drops` instead of the number of drops (original C server: `CALL shop_drop(turn, DROP_COUNT)`), so `random() * 1/28 < missing` was always true and every drop refilled a missing VT; now a missing VT comes back with chance missing / 28 per drop (W829: only with `[campaign] steelbound_rules`, the running season keeps the upstream argument) | `src/service.rs`, test in `src/campaign_core/battle_tests.rs` | **yes** (upstream bug of the Rust port) |
 | Steelbound campaign rules (W821, K05–K07, K13), switch `[campaign] steelbound_rules` (default `false` = upstream): clock Season → Round → Turn (turn change Monday 06:00 UTC, 8 turns; W835: no fixed number of rounds per season, tables `season`, `round`), idempotent turn-change job with a journal (`takt_step`) and named hooks (turn awards, carry-over, hall of fame, round awards, meta map); catalog classes and Capcom prices (`shop.class`, `shop.capcom_cost`), release by turn, round prizes never sold; purchase limits weak Gen 2 / Jaralaccs N per pilot, side and turn (`purchase_count`), VtAdd refuses with status 2; underdog factor per side and turn (`underdog`), JAR underdog bonus, farm brake. Test fix: `trade_tests` buys a PRF VT without a stock limit (it raced with the stock check of `shop_tests`) | `src/campaign_core/takt.rs`, `src/campaign_core/economy.rs`, `src/campaign_core/takt_tests.rs`, `src/campaign_core/economy_tests.rs`, `src/campaign_core/trade_tests.rs`, `src/campaign_core/mod.rs`, `src/service.rs` (`steelbound_inner`), `src/command.rs` (`vt_add`, `shop_list`), `src/main.rs` (config field), `sql/fork/k05_takt.sql`, `sql/fork/k06_economy.sql`, `deploy/config/*.example` | no (Steelbound rules) |
@@ -107,6 +107,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W911 (15.12.2026, user decision: in 0.10.0, beta without migration): **battles by lobby key** (fixes the W910 limit). The Steelbound host draws 16 random bytes per mission and hands them to the members over the lobby's encrypted rule channel; every pilot sends them over **his own** extension connection (`lobby_key`, `0x04`, answer `0x84`; bound to the ticket identity, only pilots with a side, `ExtLobbyKey` audit rows, the usual extension limits). They land in `lobby_key_claim`. **The key is mandatory:** the gateway looks up the pilot's newest claim inside the sortie window (120 min, `GatewayCore::lobby_key_of`) before a result (`AddUserPoint`, `AddMissionPoint`) is applied; without one the result is refused (answered like every refused result, nothing applied or recorded, audit outcome `no_lobby_key`, journal line). The checked key goes with the record (`ResultRecord::lobby_key`) into `gateway_result.lobby_key`, and `battle::assign` only ever groups reports of the same key (`battle.lobby_key`). Both columns are `NOT NULL` in the base schema (`w820_fundament.sql`, together with `lobby_key_claim`); **no migration**: the changed `once` file makes `migrate.sh` stop on an existing database, the deploy starts from a new database (deploy/README.md "Lobby keys"). The key is no proof: a pilot can only file his own reports under it; a wrong key separates only his own reports (unpaired, as if he had not reported), a guessed one reaches nobody (128 bits), a known foreign key still meets the majority and once-per-battle rules. Random, not personal, never exported (export schemas unchanged). `db_w910_same_map_parallel_lobbies_wanted` is on and passes; the other W910 tests now show reports that share one key (rules unchanged); W911 tests for every report order, wrong/foreign/missing key, rematch, restart, the claim link, and the refusal over the gateway protocol (`gateway_tests`); the time lapse sends keys, checks one battle per key and no `no_lobby_key` refusal. **Active pilots** (user decision on W910 finding 2): `sides[].active` counts the pilots of this or the last turn, in turn 1 including the last turn of the round before (`public::active_by_side`; before, every round started with 0/0/0) | `sql/fork/w820_fundament.sql`, `src/campaign_core/battle.rs` (`assign`, `LOBBY_KEY_WINDOW_MINUTES`), `src/campaign_core/gateway.rs` (`lobby_key_of`), `src/core_api/gateway.rs` (`ResultRecord::lobby_key`, `GatewayCore::lobby_key_of`), `src/gateway_steelbound/session.rs`, `src/campaign_core/ext.rs` (`record_lobby_key`), `src/core_api/ext.rs` (`LobbyKeyClaim`, `LobbyKeyOutcome`, `ExtCore::lobby_key`), `src/gateway_steelbound/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `src/campaign_core/public.rs` (`active_by_side`), tests (`w910_tests`, `w911_tests`, `gateway_tests`, fixtures with the shared test key), `tools/timelapse.py`, `tools/public_demo_seed.sql`, `deploy/README.md` | no (Steelbound rules) |
 | W920 (16.12.2026, review of W911 before the deploy): lobby keys get their own slow limit per identity (`identity_key_rate`/`identity_key_burst`, 1/min, burst 4; honest use is one to three per mission, retries included), `lobby_key_claim` holds one row per pilot and key (`UNIQUE (player_id, lobby_key)`, a repeat only renews `at` and stays the newest claim, `LobbyKeyOutcome::Repeated`, answered as 0 recorded, **no audit row**), `LobbyKeyClaim` prints only a 32-bit tag in `Debug`, never the key; `gateway_result.lobby_key` is `NOT NULL` from the start (the W911 transition `UPDATE ... md5(...)` / `SET NOT NULL` removed, the schema needs a new database anyway). Tests in `w911_tests` (repeat writes no row, limit and honest use) | `sql/fork/w820_fundament.sql`, `src/campaign_core/ext.rs` (`record_lobby_key`), `src/core_api/ext.rs`, `src/gateway_steelbound/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/w911_tests.rs` | no (Steelbound rules) |
 | W920 addendum 1 (16.12.2026, review of W920): (1) only a repeat of the pilot's **newest** claim is silent (`record_lobby_key` reads the newest claim under a per-pilot advisory lock); a switch back to an older key (A, B, A) changes the battle of his next result, so it is recorded with an audit row and its row becomes the newest again (fresh `claim_id`). (2) A plan or lobby key frame that the general extension limit refuses gives its token of the own limit back (`KeyedLimiter::refund`), so a refusal costs no token. (3) Every `*_burst` of `[gateway_steelbound.limits]` must be at least 1 (`Limits::check_bursts`, config error at start; a smaller burst never lets a request through) | `src/campaign_core/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `limits.rs`, `tests.rs`, `src/campaign_core/ext_tests.rs`, `w911_tests.rs` | no (Steelbound rules) |
+| W919 (16.12.2026, campaign restart with 0.10.0, #207): **mode per server check**. `[server_checks] mode` is the default, `modes = { start_sp, save, purchase, capture }` sets single checks (`checks::Modes`, `checks::Check`); an unknown key in `[server_checks]` or `modes`, an unknown check or value stops the start (before, unknown keys were ignored). Each check refuses, corrects and audits by its own mode (audit `outcome` = that mode, no row in `off`); the supply point account is kept while `start_sp`, `save` or `purchase` is not `off` (`Modes::account`), a purchase is taken off it then also with `purchase = "off"`. Example configuration of the restart: `start_sp` and `purchase` `enforce`, `save` (mission pay, awards, trades) and `capture` `observe`. No migration (beta, wiped). **Reset with the accounts:** `deploy/server/reset_campaign.sh` fills a new database (full schema, pre-season seed) and copies only the core account tables from the old one (`pg_dump --data-only`, sequences, checks), the old database is only read. See "Modes per check (W919)" and deploy/README.md "Campaign restart with a new database" | `src/campaign_core/checks.rs`, `src/campaign_core/w919_tests.rs`, `src/campaign_core/checks_tests.rs` (W916 test `db_capture_once_through_the_hangar`), tests adjusted (`battle_tests`, `integration_tests`, `w845_swap_tests`, `w865_tests`), `deploy/config/steelbound-rules.toml.example`, `deploy/server/reset_campaign.sh`, `deploy/README.md`, `tools/timelapse.py` (`--checks-mode restart`, `--pgdata`) | no (Steelbound rules) |
 
 ## Players, identities and the core boundary
 
@@ -699,7 +700,7 @@ a bot result in such a merged battle is rejected (`more_humans_than_plan`).
 ## Mission pay and war points (W849)
 
 From the game code (RE `orchestra/kampagne/RE_LOHN_PUNKTE.md` in the
-Steelbound repository, W848). Only `[server_checks]`; mode stays `observe`.
+Steelbound repository, W848). Only `[server_checks]`; the mode of `save` stays `observe` (W919: per check).
 
 **War points** (AddMissionPoint, `FUN_0005C870` case 2): ⌊60/n⌋ for a win
 (result code 0/1), n = occupied places of the pilot's side including
@@ -800,6 +801,194 @@ receiver's (audit `sp_trade`). A trade that is not conserved moves nothing.
    plan, up to 5 opponents per side; the damage share of an opponent without
    a report is not in the bound (as in W849). Both would be exact with a
    lobby id from the client (K32 extension).
+
+## Modes per check (W919)
+
+`[server_checks] mode` is the default of every check; `modes` sets single
+checks. The campaign restart with 0.10.0 (data wiped, beta) starts with
+(Nachtrag 3: `save` enforced as well, see below):
+
+```toml
+[server_checks]
+mode = "observe"
+modes = { start_sp = "enforce", save = "enforce", purchase = "enforce" }
+```
+
+| Check (`modes` key) | What `enforce` does | `observe` | Audit actions |
+|---|---|---|---|
+| `start_sp` | NewUserInfo: a new pilot's supply points become `START_SP` (5 000), the account starts there; a first SetUserInfo without NewUserInfo above 5 000 is corrected to 5 000 (Nachtrag 1, S1); NewUserInfo over a living pilot does not raise his account; the start value is 5 000 only without any VT on any side, else 0 (delete/create loop, side change) | the game's value is stored and becomes the account (NewUserInfo); audited | `sp_new_pilot`, `sp_new_pilot_living`, `sp_new_pilot_garage` |
+| `save` | SetUserInfo / AwardClaim: a stored value above the account (start value + mission pay bound + awards + round bonus + trades − purchases, at least 5 000 while the pilot has no VT on any side) is corrected to the bound; the first save is compared with the start value; the round bonus is credited only for the round just closed, once (other rounds: 0 points) | audited, the stored value stays and becomes the account (calibration) | `sp_over_bound`, `sp_pay_unknown`, `sp_trade`, `round_bonus_refused` |
+| `purchase` | VtAdd: outside the catalog (without the campaign rules) or not covered by the account: status 2, empty list, nothing handed out; a missing account is opened with the start value first; during an unsettled battle at most the account plus one battle's pay without an opponent | audited, handed out | `purchase_refused` (`price_not_covered`, `not_in_catalog`, refusals of the rules), `sp_account_missing` |
+| `capture` | VtCapture: only enemy VTs sortied and lost in the same battle | audited, all captured | `capture_refused` |
+
+- The mission pay has no key of its own: its bound only raises the account,
+  it acts through `save` (like awards, round bonus and trades).
+- Refusals of the campaign rules (release, limits, round prizes, hangar,
+  vouchers) are status 2 in every mode (`economy::buy`); `purchase` adds
+  the catalog without the rules and the price against the account.
+- The account (`sp_account`) is kept while `start_sp`, `save` or `purchase`
+  is not `off` (`Modes::account`); a purchase that went through is taken off
+  it in every mode then. With all three `off` nothing is kept, as before.
+- A check in `off` neither audits nor corrects nor refuses. The audit
+  `outcome` is the mode of the check that wrote the row.
+- An unknown key in `[server_checks]` or `modes`, an unknown check or value
+  stops the start (before W919 unknown keys in `[server_checks]` were
+  ignored, so `mode_purchase = "enforce"` would have changed nothing).
+
+**What the restart setting protects, and what not yet.** `start_sp`: no
+pilot starts above 5 000, also not by skipping, repeating or redoing
+NewUserInfo. `purchase`: no VT outside the catalog, no purchase above the
+account. `save` (Nachtrag 3, PO decision 16.12.): with `save = "observe"`
+the account followed every stored value, so SetUserInfo with 10^9 and a
+purchase afterwards made `purchase = "enforce"` void. The full time lapse
+with `save = "enforce"` (`--checks-mode restart`) corrects or refuses no
+honest pilot (check "honest pilots: no supply point correction or
+refusal"), so the restart enforces `save` too. Honest situations the bound
+still corrects (the time lapse does not model them; they cost an honest
+pilot part of one battle's pay, against unlimited inflation in `observe`):
+- a battle without a known opponent with kills (`sp_pay_unknown`: the pay
+  without the kill part, "Conditions for `enforce`" item 2),
+- a battle whose AddUserPoint never arrived (connection lost after the
+  save: the pay is in the record, never credited, item 5),
+- the pay formula itself is not measured against the game yet (item 8),
+- a defector who moves to a side without VTs while he owns VTs on another
+  side does not keep the game's 5 000 floor there (Nachtrag 3 M1).
+`pay_margin_*` widens the first three without a code change. Test
+`w919_tests::db_w919_restart_manipulated_pilot` pins the restart setting.
+
+**Review fixes (Nachtrag 1, 16.12.).** Paths that went around `start_sp`
+and `purchase` since W820:
+- *VtAdd without an account* (NewUserInfo skipped): the purchase was not
+  compared, not audited, not booked. Now the account is opened with
+  `START_SP` (all the server can have credited such a pilot), audited
+  `sp_account_missing` in the mode of `purchase`, then checked and booked
+  as usual (`checks::purchase_account`).
+- *SetUserInfo without NewUserInfo*: the first save became the account
+  (`sp_baseline`, removed). Now every account starts at `START_SP`; a
+  higher first value is the case of `start_sp` (corrected in `enforce`),
+  then the save check compares as usual.
+- *Floor per purchase*: the account was raised to 5 000 before every
+  purchase, so VtAdd in a loop got 5 000 each time. The game raises only
+  while the pilot has no VT (`0x117EA0`: on entering the HQ, garage value
+  `0x127A10` = 0 and below 5 000). The server applies the floor only when
+  the pilot's garage on his side is empty (`checks::floor`), at the
+  purchase (raised and stored before it) and at the save check. The
+  settlement keeps it unconditional (the game may have raised at an HQ
+  visit the server does not see; once per settled battle).
+- *NewUserInfo again over a living pilot* (own finding): reset the account
+  to 5 000 while the garage stayed. Now such an account is never raised by
+  it (`sp_new_pilot_living`); after DelUserInfo a new pilot starts at 5 000.
+- *Delete/create loop* (Nachtrag 2): DelUserInfo keeps the garage
+  (upstream), so DelUserInfo + NewUserInfo gave a new pilot 5 000 next to
+  the old VTs, again and again. The game creates a pilot with 5 000 and an
+  empty VT list (`0x126E30`, record zeroed, no remainder); 5 000 is the
+  floor of an empty garage. So every account the server opens (NewUserInfo,
+  first save, purchase without an account) starts at 5 000 only with an
+  empty garage on the pilot's side, otherwise at 0 (`checks::start_value`);
+  NewUserInfo next to VTs is audited `sp_new_pilot_garage` and in
+  `enforce` the record is corrected to 0. "Empty" = garage value 0 as in
+  the game; every VT type 0..34 has a value above 0 (eng_data `+0xA0`), so
+  no VT = value 0. (Nachtrag 3: counted over all sides.)
+
+**Review fixes (Nachtrag 3, 16.12., security review of `27130f8..ea2620d`):**
+- *Side change* (M1): the floor and the start value counted only the
+  garage of the requested side; DelUserInfo + NewUserInfo on an empty side,
+  or SetUserFaction to an empty side and a save of 5 000, carried 5 000
+  back to the side with the VTs. Now both count the garage over all sides
+  (one pilot, one account; `checks::floor`, `checks::start_value`).
+- *Round bonus again* (M2): NewUserInfo stored a fresh account and dropped
+  `bonus_round`; now only the bound is new, `bonus_round` and saves waiting
+  for a settlement stay.
+- *Round bonus for any round* (M3, from W820): the client names the round.
+  Only the round just closed (latest `settings` round − 1, what the game
+  sends on its first HQ visit) is credited, once per pilot; any other round
+  is answered with status 0 and 0 points (the game then stores the round as
+  claimed), audited `round_bonus_refused`.
+- *Parallel sessions* (S1): check, purchase and booking were three
+  transactions; two sessions of one player could both pass the check.
+  Now `add_vts` runs them in one transaction under the pilot's lock
+  (`hangar::lock_pilot`, the hangar's lock), every account change takes
+  that lock, a missing account is opened with `INSERT … ON CONFLICT DO
+  NOTHING` and read `FOR UPDATE`, and a debt is no longer raised to 0.
+- *Open battle* (S2, from W820): a purchase during an unsettled battle was
+  checked against the saved value (a sortie the pilot starts himself).
+  Now at most the account plus one battle's pay without an opponent
+  (`checks::open_battle_pay_max`), never more than the saved value.
+- *Settlement floor* (S3): the settlement raised every account to 5 000;
+  now only without any VT. Before an award hands out VTs, the account of a
+  pilot without any VT is raised to the floor the game gave him at the HQ
+  (`checks::raise_to_floor`), so that honest save is not corrected.
+- K2: refusals a client can repeat (purchase, NewUserInfo, round bonus)
+  write at most one audit row per pilot, action, detail and turn.
+- *Sortie with an unknown VT* (found by the time lapse with `save =
+  "enforce"`): a VT taken from a pilot by a capture the server let through
+  (`capture = "observe"`) is still in his game; his next sortie with it was
+  not recorded (`battle_vt` keeps only owned VTs, for the capture check),
+  so his save with the pay, sent before the report, was compared at once
+  and corrected by that battle's pay. Now the gateway marks every VtSortie
+  (`sp_account.sortie_at`, migration `fork/w919_sortie_seen.sql`); a save
+  after it waits for the settlement until a result arrives or the sortie
+  window ends (`checks::battle_pending`). The marker gives no purchasing
+  power (an open battle counts at most one battle's pay, S2).
+
+**Re-review fixes (Nachtrag 4, 17.12.):**
+- *New pilot clears a debt* (MUSS 1): since the debt is no longer raised
+  to 0, NewUserInfo after DelUserInfo set the bound to the start value and
+  dropped it (purchases over the account during an open battle, delete,
+  create, again: a VT farm). Now an existing account keeps a debt (`start +
+  min(old bound, 0)`; a living pilot `min(old bound, start)`), the record is
+  set to at most the bound. A floor of 0 (the pilot has a VT) no longer
+  lifts a debt either (`checks::raised`; `max(floor)` did that at the
+  purchase, the save check, the settlement and before an award).
+- *Audit dedup by reason* (SOLL 1): the key of `audit_once` is action,
+  outcome and reason; values from the client (price, type, reported supply
+  points, round) are only in the first row of the turn.
+- *Sortie marker* (SOLL 2): one open sortie per window. A sortie without a
+  result inside the window does not move the marker, so a waiting save is
+  compared once the window of the first sortie has ended (earlier peaks
+  audited, pending values cleared). The marker stays set for sorties with
+  VTs the server does not know: requiring an owned VT would bring back the
+  honest correction the time lapse found (the pilot whose only VT was
+  captured has none left).
+- K1: no round bonus for round 0; K2: TradeUserInfo takes both pilots'
+  locks before the records; K4: the migration uses `ADD COLUMN IF NOT
+  EXISTS`; K5: `reset_campaign.sh` passes the old database name as a psql
+  variable, `rmdir` on exit cannot fail the exit.
+
+**Floor money is not transferable (Nachtrag 5, PO decision 17.12.):** a
+pilot without any VT holds the 5 000 floor again at every HQ visit. Handing
+them over by TradeUserInfo and being raised again was an endless source of
+supply points for the receiver (a second account or a partner), also with
+`save` and `purchase` enforced. `checks::credit_trade` moves only what lies
+above the giver's floor (`checks::floor`, over all sides; 0 with a VT); a
+cut or refused hand-over is audited `sp_trade_refused` (reason
+`trade_floor`, once per turn). **Rule:** the receiver's save with the part
+that did not move is corrected in `enforce` (intended). Other transfers:
+awards and the round bonus are credited to the pilot himself only; the
+trade market and TradeVT under the campaign rules are VT for VT (both sides
+give at least one VT, `hangar::swap_check`), so no hand-over empties a
+garage. **Known limit (documented, not built):** a capture by an
+accomplice empties the victim's garage, and his floor lives again; that
+needs a battle per cycle, is audited with `capture = "observe"`
+(`capture_refused` outside the battle) and is the same in the original game.
+
+**Missing before `capture` goes to `enforce` (and what `save` still needs):**
+- `save` (enforced since Nachtrag 3): the conditions of "Conditions for
+  `enforce`" above (W849) remain the calibration list; watch every
+  `sp_over_bound` of a pilot without other signs of cheating in the first
+  turns, earlier: one to two turns of `observe` with 0 `sp_over_bound` for honest pilots in battles
+  with kills and after trades; `sp_pay_unknown` battles lose the kill part;
+  the special weapon case, items, battles without AddUserPoint and trade
+  records are open points. Measure in production:
+  `SELECT action, count(*) FROM audit_log WHERE source = 'server-checks' AND outcome = 'observe' GROUP BY 1;`
+  and look at every `sp_over_bound` of a pilot without other signs of
+  cheating. Raise `pay_margin_*` rather than switch with false positives.
+- `capture`: 0 `capture_refused` of honest pilots over one to two turns
+  (the same battle = sorties at most `MATCH_WINDOW_SECS` apart; a capture
+  through the hangar counts once, W916 test
+  `db_capture_once_through_the_hangar`). With the lobby key (W911) a battle
+  is known exactly; the capture check still uses the sortie window and
+  could use the key later.
 
 ## Shop catalog
 

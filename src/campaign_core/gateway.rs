@@ -137,6 +137,21 @@ impl GatewayCore for SbCampaignCore {
         .bind(serials)
         .execute(self.pool())
         .await?;
+        // W919 Nachtrag 3: every sortie, also with VTs not (or no longer) in
+        // the garage, makes the pilot's next save wait for the settlement
+        // (checks::battle_pending); the game saves the pay before it reports.
+        // Nachtrag 4: one open sortie per window: a marker without a result
+        // inside the window is not moved, so sorties without results cannot
+        // keep saves waiting longer than the window.
+        sqlx::query(
+            "UPDATE sp_account a SET sortie_at = now() WHERE a.player_id = $1
+             AND (a.sortie_at IS NULL OR a.sortie_at <= now() - make_interval(mins => $2)
+                  OR EXISTS (SELECT 1 FROM gateway_result g WHERE g.player_id = $1 AND g.at >= a.sortie_at))",
+        )
+        .bind(r.player_id)
+        .bind(SORTIE_WINDOW_MINUTES)
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 

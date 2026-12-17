@@ -275,8 +275,10 @@ async fn db_w849_trade_moves_supply_points() {
         checks::set_sp(&mut p, sp);
         p
     };
-    assert_eq!(checks::check_save(&pool, &c, a, &pilot(20_000), now).await.unwrap(), SaveCheck::Baseline);
-    assert_eq!(checks::check_save(&pool, &c, b, &pilot(5_000), now).await.unwrap(), SaveCheck::Baseline);
+    // Accounts of 20 000 and 5 000 (W919: a first save no longer sets them).
+    for (p, sp) in [(a, 20_000i64), (b, 5_000)] {
+        sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, $2)").bind(p).bind(sp).execute(&pool).await.unwrap();
+    }
     let bound = |p: Uuid| {
         let pool = pool.clone();
         async move { sqlx::query_scalar::<_, i64>("SELECT bound FROM sp_account WHERE player_id = $1").bind(p).fetch_one(&pool).await.unwrap() }
@@ -300,9 +302,10 @@ async fn db_w849_trade_moves_supply_points() {
         checks::check_save(&pool, &c, b, &pilot(30_000), now).await.unwrap(),
         SaveCheck::OverBound { reported: 30_000, allowed: 10_000 }
     );
-    // The giver claims more than his bound: only the bound moves.
-    assert_eq!(trade([(a, Some(40_000), Some(0)), (b, Some(10_000), Some(50_000))], c.clone()).await, 15_000);
-    assert_eq!((bound(a).await, bound(b).await), (0, 25_000));
+    // The giver claims more than his bound: only the bound moves, and (W919
+    // Nachtrag 5) not his floor of 5 000 (he has no VT).
+    assert_eq!(trade([(a, Some(40_000), Some(0)), (b, Some(10_000), Some(50_000))], c.clone()).await, 10_000);
+    assert_eq!((bound(a).await, bound(b).await), (5_000, 20_000));
     // Checks off: nothing.
     assert_eq!(trade([(a, Some(1_000), Some(0)), (b, Some(0), Some(1_000))], checks::ServerChecks::default()).await, 0);
 }
