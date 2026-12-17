@@ -1047,7 +1047,11 @@ side** (PO decision 17.12.2026), and only as far as the giver's account
 covers it. An item the giver holds from a drop of a battle not settled yet
 (the debriefing trade right after the battle) waits (`pending`) and moves
 when the drop is confirmed; a refused drop refuses it (`drop_refused`), and
-the receiver's item is taken back at his next save. A drop that can no
+the receiver's item is taken back at his next save. While it waits, exactly
+that amount of that item counts as held (the receiver's record may show it on
+top of his account, the giver's account keeps it although his record no
+longer shows it); the rest of both records is checked as usual, so a waiting
+trade never holds a whole record. A drop that can no
 longer be confirmed (older than the sortie window plus the match window)
 resolves a waiting trade at the next save of either pilot. In `enforce` a
 trade across sides (`item_other_side`) or beyond the giver's account

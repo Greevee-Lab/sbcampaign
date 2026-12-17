@@ -395,16 +395,17 @@ pub async fn settle_battle(
     }
     // Saves that waited for this battle.
     for &player in &ids {
-        recheck(conn, c, player, now).await?;
+        recheck(conn, c, player, now, false).await?;
     }
     Ok(())
 }
 
 /// A save of `player` waited (`pending`) and nothing holds it any more: check
-/// the stored record now. Under the player's lock.
-async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+/// the stored record now (`force`: also without a waiting save, after a trade
+/// of his was resolved). Under the player's lock.
+async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: DateTime<Utc>, force: bool) -> Result<(), sqlx::Error> {
     let a = account_of(conn, player).await?;
-    if !a.pending || waits(conn, player, now).await? {
+    if !(a.pending || force) || waits(conn, player, now).await? {
         return Ok(());
     }
     let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 AND pilot IS NOT NULL")
@@ -420,15 +421,36 @@ async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: Date
 }
 
 /// Whether a check of the pilot's stored record has to wait: a battle of his
-/// is not settled, or an item trade of his waits for a drop.
+/// is not settled (the game saves before it reports). A trade that waits for
+/// a drop does not hold the whole record: [`compare`] allows exactly its
+/// amount of its item.
 async fn waits(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
-    if checks::battle_pending(conn, player, now).await? {
-        return Ok(true);
+    checks::battle_pending(conn, player, now).await
+}
+
+/// Amounts of the pilot's trades that wait for a drop: `(incoming, outgoing)`
+/// per item.
+async fn waiting_trades(conn: &mut PgConnection, player: Uuid) -> Result<([i16; ITEM_COUNT], [i16; ITEM_COUNT]), sqlx::Error> {
+    let rows: Vec<(bool, i16, i64)> = sqlx::query_as(
+        "SELECT receiver_id = $1, item, sum(amount) FROM item_trade WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1)
+         GROUP BY 1, 2",
+    )
+    .bind(player)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (mut inc, mut out) = ([0i16; ITEM_COUNT], [0i16; ITEM_COUNT]);
+    for (incoming, item, n) in rows {
+        let i = item as usize;
+        if i < ITEM_COUNT {
+            let n = n.clamp(0, i64::from(ITEM_MAX)) as i16;
+            if incoming {
+                inc[i] = n;
+            } else {
+                out[i] = n;
+            }
+        }
     }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_trade WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1))")
-        .bind(player)
-        .fetch_one(&mut *conn)
-        .await
+    Ok((inc, out))
 }
 
 // ---- Item account --------------------------------------------------------------
@@ -502,19 +524,27 @@ pub enum SaveCheck {
 }
 
 /// Compare stored counters with the account and lower the account to them.
-/// The audit key holds no client value (reason `over_account`, values in the
-/// first row of the turn only, W919 Nachtrag 4).
+/// Trades waiting for a drop (I6) count as held: the receiver may show their
+/// amount on top of his account, the giver keeps it in his account although
+/// his record shows it no longer. The audit key holds no client value
+/// (reason `over_account`, values in the first row of the turn only, W919
+/// Nachtrag 4).
 async fn compare(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, a: &mut Account, reported: &[i16; ITEM_COUNT]) -> Result<SaveCheck, sqlx::Error> {
-    let o = over(reported, &a.items);
+    let (inc, out) = waiting_trades(conn, player).await?;
+    let mut allowed = a.items;
+    let mut keep = [0i16; ITEM_COUNT];
     for i in 0..ITEM_COUNT {
-        a.items[i] = a.items[i].min(reported[i]);
+        allowed[i] = (a.items[i] + inc[i]).min(ITEM_MAX);
+        keep[i] = reported[i].min(allowed[i]);
+        a.items[i] = a.items[i].min(reported[i] + out[i]);
     }
+    let o = over(reported, &allowed);
     if o.is_empty() {
         return Ok(SaveCheck::Ok);
     }
     checks::audit_once(conn, c.mode, "item_over_account", player, "over_account", values_text(&o)).await?;
     if c.mode == Mode::Enforce {
-        correct_stored(conn, player, &a.items).await?;
+        correct_stored(conn, player, &keep).await?;
     }
     Ok(SaveCheck::Over(o))
 }
@@ -843,7 +873,7 @@ async fn resolve_trades_of(pool: &PgPool, c: &ItemDrops, player: Uuid, now: Date
         resolve_trades_of_giver(&mut tx, c, giver, now).await?;
         if c.mode != Mode::Off {
             for p in both {
-                recheck(&mut tx, c, p, now).await?;
+                recheck(&mut tx, c, p, now, true).await?;
             }
         }
         tx.commit().await?;

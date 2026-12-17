@@ -540,7 +540,10 @@ async fn db_w924_trade_waits_for_drop() {
     assert_eq!(save(&pool, &c.items, w, &pilot(&[(0, 1)]), s(60)).await, SaveCheck::Pending);
     assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 1)])), s(70)).await, Ok(()));
     assert_eq!(trades(&pool, w).await, vec![("pending".into(), None, 0, 1)]);
-    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 1)]), s(80)).await, SaveCheck::Pending, "the mate's save waits");
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 1)]), s(80)).await, SaveCheck::Ok, "the waiting item is allowed");
+    // Only that amount of that item: anything else in the mate's save is corrected at once.
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2), (3, 1)]), s(81)).await, SaveCheck::Over(vec![(0, 2, 1), (3, 1, 0)]));
+    assert_eq!((stored(&pool, mate).await[0], stored(&pool, mate).await[3]), (1, 0));
     // A second hand-over of the same drop: not covered, refused.
     assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (l, &pilot(&[(0, 1)])), s(85)).await, Ok(()), "W gives nothing new");
     for (sortie, result) in sorties.into_iter().zip([
@@ -588,7 +591,7 @@ async fn db_w924_trade_waits_for_drop() {
     roll(&pool, &c.items, w, &k3, s(2001), (round, 2), &[0, 0]).await;
     assert_eq!(save(&pool, &c.items, w, &pilot(&[(0, 1)]), s(2005)).await, SaveCheck::Pending);
     assert_eq!(trade(&pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 2)])), s(2010)).await, Ok(()));
-    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2)]), s(2020)).await, SaveCheck::Pending);
+    assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2)]), s(2020)).await, SaveCheck::Ok);
     let late = s(2001) + Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES) + 10);
     assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2)]), late).await, SaveCheck::Over(vec![(0, 2, 1)]));
     assert_eq!(trades(&pool, w).await[2].0, "refused");
