@@ -33,7 +33,13 @@ const PILOT_NAME_LEN: usize = 16;
 /// The pilot name in a pilot record, if there is one (lossy: the page shows
 /// what is there, escaped).
 pub fn pilot_name_of(pilot: &[u8]) -> Option<String> {
-    let raw = pilot.get(PILOT_NAME_OFFSET..PILOT_NAME_OFFSET + PILOT_NAME_LEN)?;
+    name_of_field(pilot.get(PILOT_NAME_OFFSET..PILOT_NAME_OFFSET + PILOT_NAME_LEN)?)
+}
+
+/// The pilot name from its 16-byte field (the list reads only this field,
+/// never the whole record).
+fn name_of_field(raw: &[u8]) -> Option<String> {
+    let raw = raw.get(..PILOT_NAME_LEN)?;
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let name = String::from_utf8_lossy(&raw[..end]).into_owned();
     (!name.is_empty()).then_some(name)
@@ -68,6 +74,8 @@ pub async fn set_bot_fill(campaign: &PgPool, on: bool, who: &str) -> Result<BotF
     Ok(BotFillChange { old, new: on })
 }
 
+/// Account row: id, gamertag, the 16-byte name field of the pilot record,
+/// side, ban, supply point bound, VTs.
 type AccountRow = (Uuid, Option<String>, Option<Vec<u8>>, String, bool, Option<i64>, i64);
 
 /// Names and Elo of these players (core).
@@ -91,7 +99,7 @@ fn pilot_row(a: AccountRow, names: &HashMap<Uuid, String>, ratings: &HashMap<Uui
     PilotRow {
         player_id,
         gamertag: names.get(&player_id).cloned().or(xname),
-        pilot_name: pilot.as_deref().and_then(pilot_name_of),
+        pilot_name: pilot.as_deref().and_then(name_of_field),
         side,
         banned,
         rating: ratings.get(&player_id).copied(),
@@ -105,7 +113,7 @@ fn pilot_row(a: AccountRow, names: &HashMap<Uuid, String>, ratings: &HashMap<Uui
 macro_rules! account_query {
     ($tail:literal) => {
         concat!(
-            "SELECT a.xuid, a.xname::text, a.pilot, a.faction::text, a.banned, s.bound,
+            "SELECT a.xuid, a.xname::text, substring(a.pilot from 41 for 16), a.faction::text, a.banned, s.bound,
                     (SELECT count(*) FROM garage g WHERE g.xuid = a.xuid)
              FROM accounts a LEFT JOIN sp_account s ON s.player_id = a.xuid ",
             $tail
@@ -186,7 +194,11 @@ impl AdminStore for SbCampaignCore {
             .fetch_optional(pool)
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let sp_saved = row.2.as_deref().and_then(super::checks::sp_of);
+        let record: Option<Vec<u8>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1")
+            .bind(player_id)
+            .fetch_one(pool)
+            .await?;
+        let sp_saved = record.as_deref().and_then(super::checks::sp_of);
         let (names, ratings) = core_facts(self.core_pool(), &[player_id]).await?;
         let suspended: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identity WHERE player_id = $1 AND suspended)")
