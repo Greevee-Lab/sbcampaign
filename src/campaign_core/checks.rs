@@ -885,7 +885,19 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
     let (Some(mut ag), Some(mut ar)) = (account(conn, sides[giver].0).await?, account(conn, sides[receiver].0).await?) else {
         return Ok(0);
     };
-    let amount = amount.min(ag.bound.max(0));
+    // Nachtrag 5 (PO decision): supply points from the floor cannot be
+    // handed over. A giver without any VT holds his floor only as long as
+    // his garage is empty (the game raises him again at the next HQ visit),
+    // so give away 5 000, be raised, give again would be an endless source
+    // for the receiver. Only what lies above the giver's floor moves; the
+    // receiver's save with the rest is corrected in `enforce` (intended).
+    let giver_floor = floor(conn, sides[giver].0).await?;
+    let wanted = amount;
+    let amount = amount.min((ag.bound - giver_floor).max(0));
+    if amount < wanted {
+        audit_once(conn, c.modes.save, "sp_trade_refused", sides[giver].0, "trade_floor", format!("handed {wanted} moved {amount} floor {giver_floor}"))
+            .await?;
+    }
     if amount == 0 {
         return Ok(0);
     }

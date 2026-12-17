@@ -982,3 +982,51 @@ async fn db_w919_no_round_bonus_for_round_zero() {
     assert_eq!(bound(c, me).await, 0);
     tx.rollback().await.unwrap();
 }
+
+// ---- Nachtrag 5: supply points from the floor are not transferable ------------------
+
+/// A pilot without any VT gives his supply points away by TradeUserInfo,
+/// saves (the floor raises him again at the HQ) and gives again: only what
+/// lies above his floor moves; the rest is refused and audited, and the
+/// receiver's save with the whole gift is corrected (`enforce`).
+#[tokio::test]
+async fn db_w919_floor_money_not_transferable() {
+    let Some(pool) = test_pool().await else { return };
+    let c = enforcing(SAVE_ENFORCE);
+    let round = own_round();
+    let now = Utc::now();
+    let (ty, _) = cheap_vt(&pool).await;
+    let (a, b) = (pl(round, 95), pl(round, 96));
+    account(&pool, a, "hsd", 8_000).await;
+    account(&pool, b, "hsd", 1_000).await;
+    give_vt(&pool, b, ty, 4_600_000_000 + i64::from(round) * 100 + 1, "hsd").await;
+    sqlx::query("INSERT INTO sp_account (player_id, bound) VALUES ($1, 8000), ($2, 1000)").bind(a).bind(b).execute(&pool).await.unwrap();
+    let trade = |sides: [(Uuid, Option<i64>, Option<i64>); 2]| {
+        let (pool, c) = (pool.clone(), c.clone());
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            let moved = checks::credit_trade(&mut tx, &c, sides).await.unwrap();
+            tx.commit().await.unwrap();
+            moved
+        }
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    // A hands B all 8 000: only the 3 000 above A's floor move.
+    assert_eq!(trade([(a, Some(8_000), Some(0)), (b, Some(1_000), Some(9_000))]).await, 3_000);
+    assert_eq!((bound(&mut conn, a).await, bound(&mut conn, b).await), (5_000, 4_000));
+    // A saves 0; his empty garage gives him the floor again at the HQ.
+    assert_eq!(save(&pool, &c, a, 0, now).await, SaveCheck::Ok);
+    assert_eq!(save(&pool, &c, a, 5_000, now).await, SaveCheck::Ok, "the floor of an empty garage");
+    // A hands B those 5 000: nothing moves.
+    assert_eq!(trade([(a, Some(5_000), Some(0)), (b, Some(9_000), Some(14_000))]).await, 0);
+    assert_eq!(bound(&mut conn, b).await, 4_000);
+    // B's save with both gifts is corrected to what he really got.
+    assert_eq!(save(&pool, &c, b, 14_000, now).await, SaveCheck::OverBound { reported: 14_000, allowed: 4_000 });
+    let refused: Vec<String> =
+        sqlx::query_scalar("SELECT detail FROM audit_log WHERE player_id = $1 AND action = 'sp_trade_refused' ORDER BY audit_id")
+            .bind(a)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(refused, ["trade_floor handed 8000 moved 3000 floor 5000"], "audited once per turn (reason trade_floor)");
+}

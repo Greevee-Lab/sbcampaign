@@ -955,6 +955,23 @@ and `purchase` since W820:
   EXISTS`; K5: `reset_campaign.sh` passes the old database name as a psql
   variable, `rmdir` on exit cannot fail the exit.
 
+**Floor money is not transferable (Nachtrag 5, PO decision 17.12.):** a
+pilot without any VT holds the 5 000 floor again at every HQ visit. Handing
+them over by TradeUserInfo and being raised again was an endless source of
+supply points for the receiver (a second account or a partner), also with
+`save` and `purchase` enforced. `checks::credit_trade` moves only what lies
+above the giver's floor (`checks::floor`, over all sides; 0 with a VT); a
+cut or refused hand-over is audited `sp_trade_refused` (reason
+`trade_floor`, once per turn). **Rule:** the receiver's save with the part
+that did not move is corrected in `enforce` (intended). Other transfers:
+awards and the round bonus are credited to the pilot himself only; the
+trade market and TradeVT under the campaign rules are VT for VT (both sides
+give at least one VT, `hangar::swap_check`), so no hand-over empties a
+garage. **Known limit (documented, not built):** a capture by an
+accomplice empties the victim's garage, and his floor lives again; that
+needs a battle per cycle, is audited with `capture = "observe"`
+(`capture_refused` outside the battle) and is the same in the original game.
+
 **Missing before `capture` goes to `enforce` (and what `save` still needs):**
 - `save` (enforced since Nachtrag 3): the conditions of "Conditions for
   `enforce`" above (W849) remain the calibration list; watch every
