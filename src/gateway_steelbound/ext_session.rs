@@ -11,22 +11,19 @@
 use super::{
     Gateway, SOURCE,
     ext::{self, ErrorCode, Frame, FrameError, FrameType, ReadError},
-    session::current_period,
+    session::{audit, current_period, new_client},
 };
 use crate::{
     client::{Client, Faction},
-    command,
     core_api::{
         CampaignCore, ResolvedIdentity, VerifiedBy,
         ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, PlanAnswer, SideFaction},
-        gateway::{GameWrite, GatewayCore},
+        gateway::GatewayCore,
         transport::BoxedTransport,
     },
     ticket::Ticket,
 };
 use tokio::io::AsyncWriteExt;
-use tokio_util::codec::Framed;
-use uuid::Uuid;
 
 /// W920: audit outcome of a request that writes no audit row (a repeat of
 /// the same lobby key).
@@ -44,15 +41,7 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
     session_id: u32,
     ticket: &Ticket,
 ) {
-    let mut client = Client {
-        codec: Framed::new(stream, command::CampaignCodec),
-        session_id,
-        xuid: Uuid::nil(),
-        xname: String::new(),
-        faction: Faction::None,
-        language: None,
-        banned: false,
-    };
+    let mut client = new_client(stream, session_id);
     let core = &*gw.core;
     let (provider, external_id) = ticket.identity();
     let identity = match core.resolve_identity(provider, &external_id, VerifiedBy::Ticket, SOURCE).await {
@@ -337,19 +326,4 @@ async fn send(client: &mut Client, version: u8, request_id: u32, answer: Answer)
 
 async fn close(client: &mut Client) {
     let _ = client.codec.get_mut().shutdown().await;
-}
-
-async fn audit<C: GatewayCore>(gw: &Gateway<C>, identity: &ResolvedIdentity, write: Option<&'static str>, outcome: &'static str) {
-    let Some(command) = write else { return };
-    let entry = GameWrite {
-        source: SOURCE,
-        provider: identity.provider,
-        identity_id: identity.identity_id,
-        player_id: identity.player_id,
-        command,
-        outcome,
-    };
-    if let Err(e) = gw.core.audit_game_write(entry).await {
-        let _ = systemd_log!(3, "gateway: audit row not written ({}): {}", command, e);
-    }
 }

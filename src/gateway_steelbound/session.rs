@@ -29,13 +29,10 @@ pub(crate) fn campaign_xname(display_name: &str) -> String {
     if name.is_empty() { "Pilot".to_owned() } else { name }
 }
 
-pub(super) async fn run<C: CampaignCore + GatewayCore>(
-    gw: &Gateway<C>,
-    stream: BoxedTransport,
-    session_id: u32,
-    ticket: &Ticket,
-) {
-    let mut client = Client {
+/// The client state of a gateway session (original protocol or extension
+/// channel) before the identity is known.
+pub(super) fn new_client(stream: BoxedTransport, session_id: u32) -> Client {
+    Client {
         codec: Framed::new(stream, command::CampaignCodec),
         session_id,
         xuid: Uuid::nil(),
@@ -43,7 +40,16 @@ pub(super) async fn run<C: CampaignCore + GatewayCore>(
         faction: Faction::None,
         language: None,
         banned: false,
-    };
+    }
+}
+
+pub(super) async fn run<C: CampaignCore + GatewayCore>(
+    gw: &Gateway<C>,
+    stream: BoxedTransport,
+    session_id: u32,
+    ticket: &Ticket,
+) {
+    let mut client = new_client(stream, session_id);
     let account = ticket.account;
     let result = session(gw, &mut client, ticket).await.map_err(closed_is_disconnect);
     let reply = match result {
@@ -292,7 +298,8 @@ pub(super) async fn current_period<C: CampaignCore>(core: &C, client: &mut Clien
     })
 }
 
-async fn audit<C: GatewayCore>(gw: &Gateway<C>, identity: &ResolvedIdentity, write: Option<&'static str>, outcome: &'static str) {
+/// The audit row of a game write (`write`: the command, none for reads).
+pub(super) async fn audit<C: GatewayCore>(gw: &Gateway<C>, identity: &ResolvedIdentity, write: Option<&'static str>, outcome: &'static str) {
     let Some(command) = write else { return };
     let entry = GameWrite {
         source: SOURCE,
