@@ -31,3 +31,5 @@ repeatable  give_round_award.sql
 repeatable  shop_drop.sql
 repeatable  fork/gateway_annul.sql
 repeatable  fork/season_reset.sql
+# Block 3 (W937, review W945 K3): leftovers of the old models dropped.
+once        fork/w937_drop_leftovers.sql

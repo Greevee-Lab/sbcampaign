@@ -39,7 +39,7 @@ pub(super) static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// W835: empty schema meta inside the caller's transaction (rolled back with
 /// it); hold [`META_DB`].
 pub(super) async fn isolate_meta(c: &mut sqlx::PgConnection) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_pilot_legacy, meta.war_vt").execute(c).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
 }
 
 /// The operations of decided turns and a live turn (as `export` builds them).
@@ -726,7 +726,7 @@ fn meta_export_size_limit_and_write_once() {
 
 /// Empty schema meta (the database tests own it while they hold [`META_DB`]).
 async fn reset_meta(pool: &sqlx::PgPool) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_pilot_legacy, meta.war_vt").execute(pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
 }
 
 /// Sector `sector` (0..24) of `round` goes to `winner` with 100 points.

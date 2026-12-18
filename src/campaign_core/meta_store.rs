@@ -217,7 +217,7 @@ pub async fn turn_score(c: &mut PgConnection, round: i16, turn: i16, map_base: i
     Ok(score_from_tides(&tides, map_base, turn))
 }
 
-const WAR_COLS: &str = "war, started_at, ended_at, winner, model, decided_side, decided_turn_end, decided_week, \
+const WAR_COLS: &str = "war, started_at, ended_at, winner, decided_side, decided_turn_end, decided_week, \
      decided_season, decided_round, decided_turn";
 
 #[derive(sqlx::FromRow)]
@@ -226,7 +226,6 @@ struct WarDbRow {
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
     winner: Option<String>,
-    model: String,
     decided_side: Option<String>,
     decided_turn_end: Option<DateTime<Utc>>,
     decided_week: Option<i32>,
@@ -236,11 +235,6 @@ struct WarDbRow {
 }
 
 fn decode_war(r: WarDbRow) -> Result<WarRow, MetaError> {
-    // Wars of the region model (before W880) do not exist since the campaign
-    // restart with 0.10.0 (new database); the column keeps its CHECK.
-    if r.model != "fields" {
-        return rule(format!("war {}: model {:?} is not supported", r.war, r.model));
-    }
     let decided = match (r.decided_side, r.decided_turn_end, r.decided_week, r.decided_season, r.decided_round, r.decided_turn)
     {
         (Some(s), Some(turn_end), Some(week), Some(season), Some(round), Some(turn)) => {
@@ -271,7 +265,7 @@ pub async fn war_row(c: &mut PgConnection, war: i32) -> Result<Option<WarRow>, M
 /// Create war `war` (field model) on the start board.
 async fn create_war(c: &mut PgConnection, war: i32, started_at: DateTime<Utc>) -> Result<(), MetaError> {
     let map = MetaMap::hai_shi_dao();
-    sqlx::query("INSERT INTO meta.war (war, map, started_at, model) VALUES ($1, $2, $3, 'fields')")
+    sqlx::query("INSERT INTO meta.war (war, map, started_at) VALUES ($1, $2, $3)")
         .bind(war)
         .bind(&map.id)
         .bind(started_at)

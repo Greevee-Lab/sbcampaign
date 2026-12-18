@@ -612,7 +612,8 @@ that outlast a season. Undo: restore the backup of step 2 (campaign only).
 The core tables (players, identities, names, Core API, ratings) live in
 schema `core`, the campaign in `public` (FORK.md, "Core and campaign"). The
 core split of 2026 that moved them there is part of the base schema since
-0.10.0 (W937); its report table `core.split_report` stays empty. The report
+0.10.0 (W937); its report table `core.split_report` is dropped by
+`sql/fork/w937_drop_leftovers.sql` (W937 Block 3). The report
 of a database:
 
 ```sh
@@ -634,9 +635,11 @@ plus one partial index on `public.gateway_result`). Since the campaign
 restart with 0.10.0 (new database, W919) every war is a war of the field
 model; the region model of the wars before W880, the legacy base of the war
 sums (`meta.war_pilot_legacy`, empty) and the read-only check before the
-W880 deploy are gone from the code (W937). The columns and the empty table
-stay in the base schema, which equals the schema of the old migrations
-(dropping them would be a new migration).
+W880 deploy are gone from the code (W937). Their columns and the empty
+table, kept by the base schema so it equals the schema of the old
+migrations, are dropped by the first `once` file after it,
+`sql/fork/w937_drop_leftovers.sql` (`meta.war.model`, `meta.turn.change_*`,
+`meta.war_pilot_legacy`; W937 Block 3).
 
 - **Leaderboards (addendum 6):** `meta.turn_pilot`, `meta.turn_pilot_vt`,
   one row per pilot and decided turn, written at every turn change. The

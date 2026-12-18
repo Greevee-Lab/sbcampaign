@@ -1649,8 +1649,8 @@ class Run:
         if self.sim is None:
             return
         rows = self.pg.q("SELECT war, week, hsd_won, hsd_possible, prf_won, prf_possible, rb_won, rb_possible, "
-                         "hsd_points, prf_points, rb_points, array_to_string(placement, ','), change_region, change_from, "
-                         "change_to, change_hq, war_won FROM meta.turn WHERE round = %s AND turn = %s "
+                         "hsd_points, prf_points, rb_points, array_to_string(placement, ','), war_won "
+                         "FROM meta.turn WHERE round = %s AND turn = %s "
                          "ORDER BY turn_end DESC LIMIT 1", rnd, turn)
         if not rows:
             self.check("war r%dt%d decided" % (rnd, turn), False, "no meta.turn row")
@@ -1722,9 +1722,9 @@ class Run:
         self.check("war r%dt%d placement, k and fields = meta_karte_hex_sim.step" % (rnd, turn), ok,
                    "server %s k=%d %s, sim %s k=%d %s" % (server_rank, server_k, server_takes, rank, k, takes))
         self.check("war r%dt%d decided / frozen / ended (rule b)" % (rnd, turn),
-                   ((r[16] == "t") == (newly is not None)) and server_frozen == (k == 0 and self.war_state[2] is not None)
+                   ((r[12] == "t") == (newly is not None)) and server_frozen == (k == 0 and self.war_state[2] is not None)
                    and server_ended == ended,
-                   "server decided %s frozen %s ended %s, replay %s %s %s" % (r[16], server_frozen, server_ended, newly,
+                   "server decided %s frozen %s ended %s, replay %s %s %s" % (r[12], server_frozen, server_ended, newly,
                                                                        self.war_state[2] is not None, ended))
         db = {self.region_code[a]: ((b or "neu"), [int(h), int(p), int(x), int(n)]) for a, b, h, p, x, n in self.pg.q(
             "SELECT region, owner, hsd, prf, rb, neutral FROM meta.region WHERE war = %s", war)}
