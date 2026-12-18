@@ -1615,6 +1615,28 @@ fn trade_refusal_in_band(why: &str) -> bool {
     )
 }
 
+/// W941 K1: the audit outcome of a trade refused in-band, with its reason
+/// (server-internal; the wire carries the status only).
+pub fn trade_refused_outcome(why: Option<&str>) -> &'static str {
+    match why {
+        Some("item_other_side") => "refused:item_other_side",
+        Some("item_side_change") => "refused:item_side_change",
+        Some("item_not_owned") => "refused:item_not_owned",
+        Some("vt_not_owned") => "refused:vt_not_owned",
+        Some("vt_for_vt_only") => "refused:vt_for_vt_only",
+        Some("value_unknown") => "refused:value_unknown",
+        Some("values_apart") => "refused:values_apart",
+        Some("hangar_full") => "refused:hangar_full",
+        Some("partner_gone") => "refused:partner_gone",
+        Some("partner_timeout") => "refused:partner_timeout",
+        Some("partner_refused") => "refused:partner_refused",
+        Some("vt_list_full") => "refused:vt_list_full",
+        Some("vt_part_mismatch") => "refused:vt_part_mismatch",
+        Some("vt_after_pilot_part") => "refused:vt_after_pilot_part",
+        _ => "refused",
+    }
+}
+
 /// Why a paired trade command was not booked. `by`: the identity that
 /// broke the protocol (W941 S1: only its command is rejected, the other side
 /// gets `TRADE_REFUSED`); `None`: refused for the trade's content, the same
@@ -1994,6 +2016,7 @@ where
                 } else {
                     // The partner took the entry just before: its booking
                     // decides, for both sides.
+                    let _ = systemd_log!(6, "trade: wait over while the partner books, waiting for its result");
                     match wait.await {
                         Ok(result) => result,
                         Err(_) => Err(TradeFail::content("partner_gone")),
@@ -2219,7 +2242,7 @@ pub async fn trade_user_info(
     .await?;
 
     let status = trade_status(client, "TradeUserInfo", outcome);
-    Ok(TxCommand::TradeUserInfo { status, delay: 0 })
+    Ok(TxCommand::TradeUserInfo { status, delay: 0, refused: outcome.err() })
 }
 
 /// Without the Steelbound rules a VT part is checked at TradeUserInfo for
@@ -2349,9 +2372,9 @@ pub async fn trade_vt(
     .await?;
 
     match trade_status(client, "TradeVT", outcome) {
-        0 => Ok(TxCommand::TradeVT { status: 0, vt_list: rx_vt_list }),
+        0 => Ok(TxCommand::TradeVT { status: 0, vt_list: rx_vt_list, refused: None }),
         // Nothing moved: no VT list to take over.
-        status => Ok(TxCommand::TradeVT { status, vt_list: VTEntryList::default() }),
+        status => Ok(TxCommand::TradeVT { status, vt_list: VTEntryList::default(), refused: outcome.err() }),
     }
 }
 
@@ -2506,6 +2529,16 @@ mod trade_tests {
         for why in ["vt_list_full", "vt_part_mismatch", "vt_after_pilot_part"] {
             assert!(trade_refusal_in_band(why), "{why}");
         }
+        // K1: every in-band reason has its own audit outcome.
+        for why in [
+            "item_other_side", "item_side_change", "item_not_owned", "vt_not_owned", "vt_for_vt_only", "value_unknown",
+            "values_apart", "hangar_full", "partner_gone", "partner_timeout", "partner_refused", "vt_list_full",
+            "vt_part_mismatch", "vt_after_pilot_part",
+        ] {
+            assert!(trade_refusal_in_band(why) || why == "partner_refused", "{why}");
+            assert_eq!(trade_refused_outcome(Some(why)), format!("refused:{why}"));
+        }
+        assert_eq!(trade_refused_outcome(None), "refused");
         // A list broken on its own is its sender's fault, a disagreement the arriving side's.
         let mut a = side(1, "AAA", "BBB");
         let mut b = side(2, "BBB", "AAA");

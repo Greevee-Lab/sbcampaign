@@ -49,7 +49,7 @@ async fn newest_vt(pool: &sqlx::PgPool, xuid: Uuid) -> (u16, u32) {
 
 /// W935: a TradeVT answered with the refusal status (nothing moved, no list).
 fn refused_vt(r: &Result<TxCommand, ClientError>) -> bool {
-    matches!(r, Ok(TxCommand::TradeVT { status: TRADE_REFUSED, vt_list }) if vt_list.is_empty())
+    matches!(r, Ok(TxCommand::TradeVT { status: TRADE_REFUSED, vt_list, .. }) if vt_list.is_empty())
 }
 
 fn token_of(answer: TxCommand) -> u32 {
