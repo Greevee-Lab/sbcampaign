@@ -468,6 +468,7 @@ pub fn refusal_code(r: economy::Refusal) -> &'static str {
         economy::Refusal::Limit => "limit",
         economy::Refusal::NoVoucher => "no_voucher",
         economy::Refusal::Hangar => "hangar",
+        economy::Refusal::Slots => "garage_full",
     }
 }
 
@@ -1180,7 +1181,8 @@ pub async fn add_vts(conn: &mut PgConnection, c: &ServerChecks, client: &mut Cli
         let (status, bought) = economy::buy(&mut tx, client.xuid, client.faction, &vt_list).await?;
         TxCommand::VtAdd { status, vt_list: bought.into_iter().map(|(id, serial)| VTEntry::new(id, serial)).collect() }
     } else {
-        crate::command::vt_add(client, vt_list).await?
+        // The pilot's lock is held here (W935 Nachtrag 2: not taken again).
+        crate::command::vt_add_lock_held(client, vt_list).await?
     };
     // W919: booked whenever the account is kept, also with `purchase = "off"`
     // (the save check compares with the account).

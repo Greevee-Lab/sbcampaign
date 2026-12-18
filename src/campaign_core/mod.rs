@@ -88,6 +88,8 @@ mod supply_tests;
 #[cfg(test)]
 mod hangar_tests;
 #[cfg(test)]
+mod vt_slots_tests;
+#[cfg(test)]
 mod w832_tests;
 #[cfg(test)]
 mod w845_swap_tests;

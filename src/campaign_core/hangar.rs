@@ -34,6 +34,12 @@ use uuid::Uuid;
 
 /// Hangar place per pilot and side.
 pub const CAPACITY: u32 = 600;
+/// W935 Nachtrag 2: VTs per pilot and side, the slots of the game's VT list
+/// (pilot record `+0x3C`, 60 entries; the game writes the server's list into
+/// them without a bound, a 61st would overwrite the item counters behind).
+/// Checked on every way into a garage, with or without the campaign rules:
+/// purchase, capture, award, trade; `VtOwned` never lists more.
+pub const VT_SLOTS: u32 = 60;
 /// How long a trade offer stays open (the round's end closes it earlier).
 pub const OFFER_DAYS: i64 = 7;
 
@@ -91,6 +97,12 @@ pub fn fits(used: u32, add: u32) -> bool {
     !configured() || used.saturating_add(add) <= CAPACITY
 }
 
+/// Do `add` more VTs still fit into a side's VT list with `count` taken
+/// ([`VT_SLOTS`])?
+pub fn slots_fit(count: u32, add: u32) -> bool {
+    count.saturating_add(add) <= VT_SLOTS
+}
+
 /// Trade rule: the values are at most 30 % apart, measured on the larger
 /// (`|a - b| <= 0.3 x max`); both must be known and above 0. KONZEPT example:
 /// Prominence M2 (60) for Siegeszug (60) yes, Quasar (85) for Vitzh (10) no.
@@ -142,6 +154,45 @@ pub async fn used(c: &mut PgConnection, player: Uuid, faction: Faction) -> Resul
     Ok(types.iter().map(|&t| place(t)).sum())
 }
 
+/// VTs in a pilot's garage on a side (sortied ones too: they come back),
+/// for [`VT_SLOTS`].
+pub async fn vt_count(c: &mut PgConnection, player: Uuid, faction: Faction) -> Result<u32, sqlx::Error> {
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM garage WHERE xuid = $1 AND faction = $2")
+        .bind(player)
+        .bind(faction)
+        .fetch_one(c)
+        .await?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// W935 Nachtrag 2: does a swap keep both VT lists within [`VT_SLOTS`]? `a`
+/// gives `a.2` and takes `b.2` onto side `a.1`, `b` the other way round.
+/// Takes both pilots' locks ([`lock_pilots`]) so the count holds until
+/// the end of the transaction. A side over the bound already (data from
+/// before the bound) may still trade as long as its list does not grow.
+pub async fn swap_slots(
+    c: &mut PgConnection,
+    a: (Uuid, Faction, &[(i16, i64)]),
+    b: (Uuid, Faction, &[(i16, i64)]),
+) -> Result<bool, sqlx::Error> {
+    lock_pilots(c, &[a.0, b.0]).await?;
+    for (me, other) in [(a, b), (b, a)] {
+        let (player, side, gives) = me;
+        let before = vt_count(c, player, side).await?;
+        let mut leaving = 0u32;
+        for &(t, s) in gives {
+            if garage_vt(c, t, s).await?.is_some_and(|g| g.xuid == player && g.faction as u8 == side as u8) {
+                leaving += 1;
+            }
+        }
+        let after = before.saturating_sub(leaving).saturating_add(other.2.len() as u32);
+        if after > VT_SLOTS && after > before {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// VtCapture under the campaign rules, after the capture check of W820: the
 /// VTs that fit go to the captor's hangar (like upstream: the row moves or is
 /// created) and do not come back by Time of Death; a VT without place is lost
@@ -158,10 +209,12 @@ pub async fn capture(
     let mut tx = sqlx::Connection::begin(c).await?;
     lock_pilot(&mut tx, player).await?;
     let mut taken = used(&mut tx, player, faction).await?;
+    let mut count = vt_count(&mut tx, player, faction).await?;
     let mut out = Vec::with_capacity(vts.len());
     for &(t, s) in vts {
         let (ty, serial) = (t as i16, i64::from(s));
-        if fits(taken, place(ty)) {
+        // W935 Nachtrag 2: a full VT list (60) is no place either.
+        if fits(taken, place(ty)) && slots_fit(count, 1) {
             sqlx::query(
                 "INSERT INTO garage (\"type\", \"serial\", xuid, faction) VALUES ($3, $4, $1, $2)
                  ON CONFLICT (\"type\", \"serial\") DO UPDATE SET sortied = false, faction = excluded.faction, xuid = excluded.xuid",
@@ -174,6 +227,7 @@ pub async fn capture(
             .await?;
             supply::cancel_time_of_death(&mut tx, ty, serial, now).await?;
             taken += place(ty);
+            count += 1;
             out.push((t, s));
         } else {
             let lost: Option<Faction> = sqlx::query_scalar(
@@ -226,6 +280,8 @@ pub enum TradeRefusal {
     Values,
     /// A hangar would be over 600 after the trade.
     Hangar,
+    /// A VT list would be over [`VT_SLOTS`] after the trade (W935 Nachtrag 2).
+    Slots,
     /// Offer unknown, not for this pilot, or no longer open.
     NoOffer,
     /// Offer expired (time or round over).
@@ -240,6 +296,7 @@ impl TradeRefusal {
             Self::UnknownValue => "value_unknown",
             Self::Values => "values_apart",
             Self::Hangar => "hangar_full",
+            Self::Slots => "garage_full",
             Self::NoOffer => "no_offer",
             Self::Expired => "offer_expired",
         }
@@ -254,7 +311,8 @@ fn value_sum(types: &[i16]) -> Option<u32> {
 /// Rule check of a swap: `a` gives `a_gives` and takes `b_gives`, `b` the
 /// other way round. Every VT must be in its giver's garage and not sortied,
 /// both lists non-empty, the value sums at most 30 % apart, and both hangars
-/// within 600 afterwards (a receiver takes the VTs on `*_side`).
+/// within 600 and both VT lists within [`VT_SLOTS`] afterwards (a receiver
+/// takes the VTs on `*_side`).
 pub async fn swap_check(
     c: &mut PgConnection,
     a: (Uuid, Faction, &[(i16, i64)]),
@@ -291,6 +349,9 @@ pub async fn swap_check(
         if !fits(now_used.saturating_sub(freed[i]), takes) {
             return Ok(Err(TradeRefusal::Hangar));
         }
+    }
+    if !swap_slots(c, a, b).await? {
+        return Ok(Err(TradeRefusal::Slots));
     }
     Ok(Ok(()))
 }
