@@ -334,7 +334,8 @@ async fn main_inner(client: &mut Client) -> Result<(), ClientError> {
                 pilot_name,
                 token,
                 pilot_data,
-            } => command::trade_user_info(client, pilot_name, token, pilot_data).await,
+                vt_part,
+            } => command::trade_user_info(client, pilot_name, token, pilot_data, vt_part).await,
             RxCommand::TradeVT {
                 token,
                 pilot_name,
