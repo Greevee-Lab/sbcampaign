@@ -106,7 +106,8 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         // limit refuses the frame (no token lost on a refusal).
         let own = match frame.kind {
             FrameType::BotPlanReq => Some(&gw.identity_plan),
-            FrameType::LobbyKey => Some(&gw.identity_key),
+            // W924: one roll per mission after the key, same limit.
+            FrameType::LobbyKey | FrameType::ItemRoll => Some(&gw.identity_key),
             _ => None,
         };
         let own_ok = own.is_none_or(|l| l.allow(&ticket.account));
@@ -140,6 +141,7 @@ fn write_name(kind: FrameType) -> Option<&'static str> {
         FrameType::BotPlanReq => Some("ExtBotPlan"),
         FrameType::BotResult => Some("ExtBotResult"),
         FrameType::LobbyKey => Some("ExtLobbyKey"),
+        FrameType::ItemRoll => Some("ExtItemRoll"),
         _ => None,
     }
 }
@@ -226,6 +228,34 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 }
                 Err(e) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: lobby key: {}", sid, e);
+                    (Answer::Error(ErrorCode::Unavailable), "error")
+                }
+            }
+        }
+        FrameType::ItemRoll => {
+            let Some(claim) = ext::parse_lobby_key(&frame.payload) else {
+                return (Answer::Error(ErrorCode::Malformed), "implausible");
+            };
+            // W924: only a campaign pilot gets a drop.
+            if matches!(client.faction, Faction::None) {
+                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: item roll refused (no pilot)", sid, ticket.account);
+                return (Answer::Error(ErrorCode::Refused), "implausible");
+            }
+            match core.item_roll(identity, &claim).await {
+                Ok(outcome) => match ext::item_roll_answer(outcome) {
+                    Ok(p) => (Answer::Frame(FrameType::ItemRollResp, p), "ok"),
+                    Err(ErrorCode::Refused) => {
+                        let why = match outcome {
+                            crate::core_api::ext::ItemRollOutcome::Refused(why) => why,
+                            _ => "refused",
+                        };
+                        let _ = systemd_log!(5, "gateway {:08x} account {}: ext: item roll refused ({})", sid, ticket.account, why);
+                        (Answer::Error(ErrorCode::Refused), "implausible")
+                    }
+                    Err(code) => (Answer::Error(code), "ok"),
+                },
+                Err(e) => {
+                    let _ = systemd_log!(3, "gateway {:08x}: ext: item roll: {}", sid, e);
                     (Answer::Error(ErrorCode::Unavailable), "error")
                 }
             }

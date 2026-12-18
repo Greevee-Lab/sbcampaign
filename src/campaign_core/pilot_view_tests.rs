@@ -171,7 +171,17 @@ async fn db_pilot_view_shows_own_data_only() {
         .unwrap();
     }
 
+    // W924 (K22): items of the stored record, only held ones; none without a record.
     let v = read_at(c, h, round, 5, now_end).await.unwrap();
+    assert!(v.items.is_empty(), "no record, no items");
+    let mut record = vec![0u8; 1816];
+    record[crate::campaign_core::items::ITEM_OFFSET] = 2;
+    record[crate::campaign_core::items::ITEM_OFFSET + 15] = 1;
+    record[crate::campaign_core::items::ITEM_OFFSET + 29] = 99;
+    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(h).bind(record).execute(&mut *c).await.unwrap();
+
+    let v = read_at(c, h, round, 5, now_end).await.unwrap();
+    assert_eq!(v.items, vec![(0, 2), (15, 1), (29, 99)]);
     assert_eq!(v.state, PilotState::Ok);
     assert_eq!((v.round, v.turn, v.turn_ends_at, v.side.as_str()), (i32::from(round), 5, now_end.timestamp(), "hsd"));
     let claims: Vec<(&str, &str, u32, u32)> = v.claims.iter().map(|x| (x.side.as_str(), x.tier.as_str(), x.place, x.of)).collect();

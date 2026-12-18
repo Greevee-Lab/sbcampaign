@@ -79,7 +79,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn parse(v: &toml::Value, name: &str) -> Result<Mode, String> {
+    pub(super) fn parse(v: &toml::Value, name: &str) -> Result<Mode, String> {
         match v.as_str() {
             Some("off") => Ok(Mode::Off),
             Some("observe") => Ok(Mode::Observe),
@@ -89,7 +89,7 @@ impl Mode {
     }
 
     /// `outcome` of an audit row.
-    fn outcome(self) -> &'static str {
+    pub(super) fn outcome(self) -> &'static str {
         match self {
             Mode::Enforce => "enforce",
             _ => "observe",
@@ -185,6 +185,8 @@ pub struct ServerChecks {
     pub rules: SteelboundRules,
     /// W835 (K17): how bot results count (`[campaign] bot_*`).
     pub bots: super::bot_result::BotRules,
+    /// W924 (K22): `[item_drops]`, the server's item roll and item check.
+    pub items: super::items::ItemDrops,
 }
 
 impl ServerChecks {
@@ -194,6 +196,7 @@ impl ServerChecks {
             c.rules = super::economy::parse_rules(campaign);
             c.bots = super::bot_result::BotRules::from_campaign(campaign)?;
         }
+        c.items = super::items::ItemDrops::from_toml(root)?;
         let Some(t) = root.get("server_checks") else { return c.paired_for_the_rules() };
         let t = t.as_table().ok_or("server_checks: not a table")?;
         if let Some(k) = t.keys().find(|k| !KEYS.contains(&k.as_str())) {
@@ -487,7 +490,7 @@ pub const SHOP_COST_UNIT: i64 = 100;
 
 /// Audit row of a check in `mode` (W919: the mode of that check; none in
 /// `off`, the account is then only kept for the other checks).
-async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
+pub(super) async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, detail: String) -> Result<(), sqlx::Error> {
     if mode == Mode::Off {
         return Ok(());
     }
@@ -508,7 +511,7 @@ async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, 
 /// from the client (`detail` = `reason` and the values of the first case
 /// only), so changing values do not write new rows. Runs under the pilot's
 /// lock ([`lock`]).
-async fn audit_once(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, reason: &str, values: String) -> Result<(), sqlx::Error> {
+pub(super) async fn audit_once(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, reason: &str, values: String) -> Result<(), sqlx::Error> {
     if mode == Mode::Off {
         return Ok(());
     }
@@ -606,7 +609,7 @@ async fn store(conn: &mut PgConnection, player: Uuid, a: &Account) -> Result<(),
 /// open battle, or a sortie without result within the sortie window: a
 /// recorded one (`battle_vt`, owned VTs) or, W919 Nachtrag 3, any VtSortie
 /// the gateway saw (`sp_account.sortie_at`) without a result after it.
-async fn battle_pending(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+pub(super) async fn battle_pending(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM gateway_result g JOIN battle b ON b.battle_id = g.battle_id
                         WHERE g.player_id = $1 AND b.settled_at IS NULL)

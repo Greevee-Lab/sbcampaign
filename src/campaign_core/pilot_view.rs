@@ -250,6 +250,16 @@ pub(super) async fn read_at(
             });
         }
     }
+    // W924 (K22): the items of the stored pilot record (what the game holds;
+    // in `enforce` never above the item account).
+    let record: Option<Vec<u8>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1")
+        .bind(player)
+        .fetch_optional(&mut *c)
+        .await?
+        .flatten();
+    if let Some(items) = record.as_deref().and_then(super::items::items_of) {
+        out.items = items.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| (i as u32, *n as u32)).collect();
+    }
     Ok(out)
 }
 

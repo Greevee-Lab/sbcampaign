@@ -355,8 +355,14 @@ pub async fn settle_due_on(conn: &mut PgConnection, c: &ServerChecks, now: DateT
     .await?;
     let mut settled = 0;
     for id in due {
-        if settle_one(conn, c, id, now).await? {
-            settled += 1;
+        // W932 S2: one battle's error (e.g. a deadlock abort) does not hold
+        // every battle after it until the next tick.
+        match settle_one(conn, c, id, now).await {
+            Ok(true) => settled += 1,
+            Ok(false) => {}
+            Err(e) => {
+                let _ = systemd_log!(3, "battle settlement: battle {}: {}", id, e);
+            }
         }
     }
     // W835 (K17): bot results without a battle, old unused plans.
@@ -379,6 +385,18 @@ pub async fn settle_loop(pool: PgPool, core: PgPool, cancel: tokio_util::sync::C
             _ = tick.tick() => {
                 if let Err(e) = settle_due(&pool, checks::config(), Utc::now()).await {
                     let _ = systemd_log!(3, "battle settlement: {}", e);
+                }
+                // W924 (K22), W932 S2/K4: expired rolls, hand-overs left
+                // open, stored records that waited for a settlement.
+                match pool.acquire().await {
+                    Ok(mut conn) => {
+                        if let Err(e) = super::items::sweep_on(&mut conn, &checks::config().items, Utc::now()).await {
+                            let _ = systemd_log!(3, "item sweep: {}", e);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = systemd_log!(3, "item sweep: {}", e);
+                    }
                 }
                 if let Err(e) = rate_due(&pool, &core, super::bot_strength::table()).await {
                     let _ = systemd_log!(3, "battle Elo: {}", e);
@@ -553,6 +571,8 @@ struct Row {
     vt_type: Option<i16>,
     /// W865: seconds from the pilot's sortie to this report (None: no sortie).
     fought_secs: Option<i64>,
+    /// When the report arrived (W933 N1: the item drop's report window).
+    at: DateTime<Utc>,
 }
 
 /// A user report of a settled battle, for the pay check (K02).
@@ -675,7 +695,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT g.result_id, g.player_id, g.identity_id, g.kind, g.faction::text AS faction, g.points,
                 g.applied_at IS NOT NULL AS applied, v.vt_types, v.vt_type,
-                floor(EXTRACT(EPOCH FROM (g.at - v.sortied_at)))::bigint AS fought_secs
+                floor(EXTRACT(EPOCH FROM (g.at - v.sortied_at)))::bigint AS fought_secs, g.at
          FROM gateway_result g LEFT JOIN battle_vt v ON v.result_id = g.result_id
          WHERE g.battle_id = $1 AND g.annulled_at IS NULL ORDER BY g.result_id FOR UPDATE OF g",
     )
@@ -974,6 +994,22 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         })
         .collect();
     checks::credit_battle(&mut tx, c, battle_id, &pilots, now).await?;
+    // W924 (K22): item drops of the battle's key; a drop counts for a pilot
+    // who reported a win himself and whose side won the scored battle.
+    let item_reports: Vec<super::items::SettledReport> = users
+        .iter()
+        .enumerate()
+        .map(|(i, u)| super::items::SettledReport {
+            player_id: u.player_id,
+            reported_at: u.at,
+            won: d.outcome == Outcome::Scored
+                && !d.draw
+                && d.sides[i].is_some()
+                && d.sides[i] == d.winner
+                && reports[i].won == Some(true),
+        })
+        .collect();
+    super::items::settle_battle(&mut tx, &c.items, battle_id, d.outcome == Outcome::Scored, &item_reports, now).await?;
 
     tx.commit().await?;
     Ok(true)

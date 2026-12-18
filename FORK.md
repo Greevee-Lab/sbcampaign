@@ -489,6 +489,8 @@ with pin, ticket, identity known), never mixed into the original protocol:
 | `0x83` side_counts_resp | S→C | `u16 season (0 = unknown), u16 round, u16 turn`, HSD/PRF/RB x `u16 last 15 min, u16 today (UTC), u16 this turn` |
 | `0x04` lobby_key | C→S | W911: the 16-byte lobby key of the pilot's current mission (never all zero); refused without a side |
 | `0x84` lobby_key_ack | S→C | `u8` 0 recorded (W920: also for a repeat of the pilot's newest key, which only renews its time) |
+| `0x05` item_roll | C→S | W924: the 16-byte lobby key (as `lobby_key`), sent at the mission end; one roll per pilot and key (W932); refused without a side |
+| `0x85` item_roll_resp | S→C | `u8 hit (0/1), u16 item (0xFFFF without a hit, else 0..29), u8 item tier`; error 4 without `[item_drops]`, 5 refused (`not_claimed`, `too_early`, `settled`, `stale`, `open_roll`, FORK.md "Item drops") |
 | `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused, 6 no bots (W923: answer to `bot_plan_req` when the campaign's bot fill is off; the host starts without bots) |
 
 Rules per lobby: 1..3 factions, different per side, humans + bots ≤ 5 per
@@ -995,6 +997,181 @@ needs a battle per cycle, is audited with `capture = "observe"`
   `db_capture_once_through_the_hangar`). With the lobby key (W911) a battle
   is known exactly; the capture check still uses the sortie window and
   could use the key later.
+
+## Item drops (W924, K22, #269)
+
+The game (LoC 1.0) rolls after a **campaign battle won** (result code 0/1):
+`rand() & 0xFF <= 8` (9 of 256), and on a hit every pilot of the winning
+side gets one item, drawn by weight from the pool of the current turn (an
+item is in the pool from its first turn on). The item adds 1 to its counter
+in the pilot record (`Pilot+0x21C + item`, 30 counters, at most 99), which
+travels with every save; there is no item command in the protocol.
+
+Under Steelbound **the server rolls** (`src/campaign_core/items.rs`,
+`sql/fork/k22_item_drops.sql`), so neither the roll nor the item can be
+chosen by a client:
+
+1. At the **end of its mission** (the game's mission-end flag, before the
+   debriefing credits) the Steelbound client sends `item_roll` with the
+   lobby key of the mission (W911), the key its result report will carry.
+2. The server rolls **once per pilot and key** (`item_roll`, security review
+   W932 M1: a hit belongs to the pilot and his battle, never to a key other
+   pilots could use) and on a hit draws his item from the pool of the tier
+   (`item_drop`, state `rolled`). Tier = the turn of the round; the last turn
+   (`TURNS_PER_ROUND`) rolls with tier 9, so the two tier-9 items are
+   reachable (PO decision 17.12.2026). While the roll is open, asking again
+   returns the stored answer. **Refused** (error `refused`, no item in this
+   mission; gateway log names the reason):
+   - `not_claimed`: the key is not the pilot's newest claim within the sortie
+     window;
+   - `too_early`: the claim is younger than `ROLL_MIN_CLAIM_AGE_SECS` (60 s;
+     the game claims at the mission start, so a roll right after the claim
+     cannot be a mission end);
+   - `settled`: a battle with the key is settled already, or the pilot's
+     roll of it is closed or expired; a key never carries a drop again;
+   - `stale`: the pilot's roll of the key, or a battle of the key, belongs to
+     another turn (a last-turn roll never gives tier 9 later);
+   - `open_roll`: the pilot has another open roll. A roll is open until the
+     battle of its key is settled, `ROLL_OPEN_SECS` (15 min) passed, or the
+     pilot reported his result with its key (review W933 N2: a quick
+     follow-up mission gets its roll), so a lost or refused roll is not
+     replaced by claiming a new key.
+3. The game credits exactly that item, and only after its own win check.
+   Without an answer (no channel, a server without item drops, a refusal)
+   the game credits nothing.
+4. At the **settlement** of the battle with that key every roll of the key is
+   closed, and a drop is `confirmed` for a pilot who reported a win himself
+   and whose side won the **scored** battle (K01 pairing; bots count as a
+   party like for the war points), rolled in the battle's turn and less than
+   `ROLL_OPEN_SECS` ago, whose own report arrived at most `ROLL_REPORT_SECS`
+   (120 s) after the roll (review W933 N1; the game reports about 3 s after
+   it), and no other battle of the key is settled already (N3). Every other
+   drop is `refused` (`not_won`, `not_scored` = unpaired or annulled,
+   `no_report`, `late_report`, `key_settled`, `stale_roll`, `expired`,
+   `pilot_deleted`, `new_pilot`; `late`/`expired` by the sweep). Empty places
+   and bots never ask, so they never get an item. Known limit: a win against
+   an opponent who quits (no loss report) is unpaired and gives no item, like
+   it gives no war points.
+
+**Why the roll comes at the mission end, not at the settlement.** The game
+credits the item in its debriefing (`FUN_000F3C00` -> `FUN_000FFAF0`, the same
+frame) and saves the pilot record right after; its result reports (0x5027,
+0x5026) go out only after that, and the battle settles a match window
+(120 s + grace) after the first report. A roll at the settlement would need
+the server to write the item into a stored record the game holds and saves
+itself (lost at its next save, or a second, invisible path). So the server
+rolls when the game needs the answer and decides at the settlement whether
+the drop counts. The server cannot see the mission end itself (no report
+exists yet); a modified client can therefore ask early, but it gains at most
+knowledge of its own upcoming battle: one roll per pilot and key, no new key
+while a roll is open, no roll on a settled key or in another turn, the drop
+only with a scored win of that battle whose own report came at most 120 s
+after the roll (review W933 N1: "roll early, abort on a miss, play out only
+the hits" needs a won battle within 120 s of each roll).
+
+**Item account** (`item_account`, the shadow stock): per pilot the most he
+can hold of each item. A confirmed drop raises it by 1; a save that holds less
+lowers it (the game used or lost the item; consumption, RE W924 §5, is not
+modelled further); a new pilot (NewUserInfo) and a deleted one (DelUserInfo,
+death: items are lost like in the game) start at 0. A stored record (SetUserInfo,
+AwardClaim) above the account is audited (`item_over_account`, `audit_once`
+with reason `over_account`, values only in the first row of the turn) and in
+`enforce` corrected to the account; a new pilot with items is audited
+(`item_new_pilot`) and stored with 0 in `enforce`. Like the supply points, a
+save while a battle of the pilot is not settled yet waits for the settlement
+(the game saves before it reports).
+
+**Trade** (I6, `item_trade`): the game hands items over in its trade (ITEM
+TRADE, trade object kind 2: `FUN_00109610` takes n from the giver's counter,
+`FUN_00109680` adds n to the receiver's); both records arrive together in
+TradeUserInfo. The server moves on the item accounts only what one side lost
+and the other gained (`handed_over`), only between two pilots of the **same
+side** (PO decision 17.12.2026), and only as far as the giver's account
+covers it. An item the giver holds from a drop of a battle not settled yet
+(the debriefing trade right after the battle) waits (`pending`) and moves
+when the drop is confirmed; a refused drop refuses it (`drop_refused`), and
+the receiver's item is taken back at his next save. While it waits, exactly
+that amount of that item counts as held (the receiver's record may show it on
+top of his account, the giver's account keeps it although his record no
+longer shows it); the rest of both records is checked as usual, so a waiting
+trade never holds a whole record. A drop that can no
+longer be confirmed (older than `ROLL_OPEN_SECS`) resolves a waiting trade
+at the next save of either pilot or in the sweep. In `enforce` a
+trade across sides (`item_other_side`) or beyond the giver's account
+(`item_not_owned`) is **refused as a whole** (nothing stored; the audit row
+`item_trade_refused` is written in its own transaction); in `observe` it is
+audited and goes through without moving the accounts. Afterwards both stored
+records are checked like a save. A repeated command cannot double a trade:
+the token admits one TradeUserInfo, and the same records again hand nothing
+over. The receiver's audit row `item_trade` names item and amount.
+
+**Side change** (security review W932 S1, PO decision 18.12.2026): items
+stay with the pilot over a side change (like the game), but a trade that
+moves items to or from a pilot who changed between two real sides in the
+running or the last turn is refused as a whole in `enforce`
+(`item_side_change`, audit `item_trade_refused` reason `side_change`;
+`observe`: audited only). `item_side` keeps the last real side, so choosing a
+side again after the round start (every side cleared) counts as a change only
+when it differs. A trade without items is not affected; a new pilot starts
+without a lock.
+
+**Lock order** (security review W932 S2): every change of a pilot's items
+runs under his pilot lock (`hangar::lock_pilot`), several sorted. The
+settlement locks its reporters and only **tries** a receiver's lock for a
+waiting hand-over (`try_lock_pilot`); a busy receiver leaves it open for the
+next save or the sweep. DelUserInfo takes the pilot lock first and clears
+his items, open rolls, drops and waiting hand-overs in its own transaction
+(`items::pilot_deleted_in`); NewUserInfo refuses what the old pilot left open
+(K1). One battle's error no longer stops the settlement of the battles after
+it (logged, next tick). The item account row is created before it is locked
+(K3).
+
+**Sweep** (settlement loop, every 15 s, `items::sweep_on`): closes expired
+rolls and rolls whose key's battle settled before them (drops `expired` /
+`late`), resolves waiting hand-overs left open, and checks stored records
+that waited for a settlement once nothing holds them (K4: no further save of
+the pilot needed). At most 200 rows per step and tick.
+
+**Known limit** (K2, pre-existing): pilot death is enforced by the client
+(DelUserInfo); a client that skips it keeps the pilot and his items, as it
+keeps his VTs and supply points.
+
+**View** (`GetPilotCampaign`, W924): `items` lists the held items of the
+stored pilot record (`PilotItem { item, count }`), for the launcher's
+campaign tab.
+
+Configuration (without the section: no rolls, no item check, `item_roll`
+answers unavailable):
+
+```toml
+[item_drops]
+mode = "enforce"   # "off" | "observe" | "enforce" (default "observe")
+chance = 9         # hits per 256 battles (game: 9); 256 only in test campaigns
+# Item index -> [drop weight, first turn 1..9]. Game data (table 0x2860A8 of
+# the game, Steelbound docs/loc/LOC_ITEMS.tsv): server configuration only.
+items = { "0" = [200, 1], "1" = [100, 4] }
+```
+
+**Deploy checklist** (campaign restart 0.10.0, K5): the default mode is
+`observe`; the restart configuration sets `[item_drops] mode = "enforce"`
+(with the season wipe, ENH_ITEM_DROPS §8) and `chance = 9`, and the `items`
+line from the game data (Steelbound `docs/loc/LOC_ITEMS.tsv`: index ->
+[weight, first turn]); the migration `k22_item_drops.sql` is in the list;
+the client of the release asks at the mission end (older clients get no
+items: the minimum client version keeps them out). After the start, check
+the gateway log for `item roll refused` reasons and the audit rows
+`item_over_account` / `item_trade_refused` of the first days.
+
+A season reset empties `item_roll`, `item_drop`, `item_account`,
+`item_trade` and `item_side` (all tables of schema public; test `db_core_survives_season_reset`).
+The round end of the server (carry-over, K12) does not touch them or the
+pilot record: items stay with the pilot (PO decision 17.12.2026; test in
+`db_carry_over_choice_and_automatic`). The game itself does not reset them
+either (I7, RE): the only writers of `Pilot+0x21C` are the drop credit
+(`FUN_000FEDC0`), a new pilot (`FUN_00126E30`, 99 each only outside the
+campaign), the consumption after a battle (`FUN_00127460`) and the trade
+(`FUN_00109610`/`FUN_00109680`); the round of the campaign status
+(`FUN_000DEC20`/`FUN_0010D590`) only sets the clock.
 
 ## Shop catalog
 

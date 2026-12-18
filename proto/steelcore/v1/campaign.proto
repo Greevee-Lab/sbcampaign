@@ -142,6 +142,14 @@ message PilotPurchase {
   int32 left = 5;
 }
 
+// W924 (K22): an item the pilot holds (original item drops of the campaign).
+message PilotItem {
+  // Item index of the game (0..29, Pilot+0x21C + index).
+  uint32 item = 1;
+  // How many (1..99).
+  uint32 count = 2;
+}
+
 message GetPilotCampaignResponse {
   PilotCampaignState state = 1;
   int32 round = 2;
@@ -156,6 +164,8 @@ message GetPilotCampaignResponse {
   // Absent: nothing to carry over into the running round.
   PilotCarryover carryover = 9;
   repeated PilotPurchase purchases = 10;
+  // Items of the stored pilot record, only those held (W924).
+  repeated PilotItem items = 11;
 }
 
 message CarryoverPick {

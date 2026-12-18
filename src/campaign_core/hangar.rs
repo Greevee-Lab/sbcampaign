@@ -111,6 +111,13 @@ pub async fn lock_pilot(c: &mut PgConnection, player: Uuid) -> Result<(), sqlx::
     Ok(())
 }
 
+/// [`lock_pilot`] only if it is free now (W932 S2: a lock out of the sorted
+/// order is never waited for). `true`: held (also when this transaction
+/// held it already).
+pub async fn try_lock_pilot(c: &mut PgConnection, player: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(830, hashtext($1::text))").bind(player).fetch_one(c).await
+}
+
 /// Place taken in a pilot's hangar on a side.
 pub async fn used(c: &mut PgConnection, player: Uuid, faction: Faction) -> Result<u32, sqlx::Error> {
     let types: Vec<i16> = sqlx::query_scalar("SELECT \"type\" FROM garage WHERE xuid = $1 AND faction = $2")

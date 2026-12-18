@@ -717,5 +717,6 @@ pub fn pilot_pb(v: PilotCampaign) -> pb::GetPilotCampaignResponse {
             .into_iter()
             .map(|p| pb::PilotPurchase { side: p.side, class: p.class, state: p.state, from_turn: p.from_turn, left: p.left })
             .collect(),
+        items: v.items.into_iter().map(|(item, count)| pb::PilotItem { item, count }).collect(),
     }
 }

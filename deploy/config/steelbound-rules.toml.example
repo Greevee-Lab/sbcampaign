@@ -57,6 +57,17 @@ pay_margin_abs = 0
 # W862: 12 000 with a win).
 #vt = { "0" = [10, 1], "1" = [10, 1] }
 
+# Original item drops of the campaign (W924, K22; FORK.md "Item drops").
+# Without the section the server rolls nothing and checks no items.
+# Campaign restart 0.10.0: enforce (with the season wipe). The items line is
+# game data (index -> [drop weight, first turn 1..9]), not in the repository:
+# build it on the admin machine from Steelbound docs/loc/LOC_ITEMS.tsv and
+# paste it here; without it the start stops.
+#[item_drops]
+#mode = "enforce"
+#chance = 9
+#items = { "0" = [200, 1], "1" = [100, 4] }
+
 [bots]
 # Bot strength table (K18). Without the key the copy built into the release
 # (data/bot_strength_table.toml of the source tree) is used; a broken file

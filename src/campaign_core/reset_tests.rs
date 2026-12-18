@@ -93,6 +93,20 @@ async fn db_core_survives_season_reset() {
         .await
         .unwrap();
     assert_eq!(count(&pool, "SELECT count(*) FROM accounts WHERE xuid = $1", ia.player_id).await, 1);
+    // W924 I7: items go with the season (ENH §7.6).
+    sqlx::query("INSERT INTO item_account (player_id, items) VALUES ($1, array_fill(1::smallint, ARRAY[30]))")
+        .bind(ia.player_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO item_trade (giver_id, receiver_id, item, amount, state, traded_at) VALUES ($1, $2, 3, 1, 'applied', now())",
+    )
+    .bind(ia.player_id)
+    .bind(ib.player_id)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // W923 (Nachtrag 1): the operator switched bot fill off for this campaign.
     super::admin_view::set_bot_fill(&pool, false, "reset test").await.unwrap();
@@ -128,7 +142,7 @@ async fn db_core_survives_season_reset() {
         .unwrap();
 
     // The campaign is empty and starts at round 1, turn 1.
-    for table in ["accounts", "garage", "leaderboard", "wartide", "awards", "graveyard", "gateway_result"] {
+    for table in ["accounts", "garage", "leaderboard", "wartide", "awards", "graveyard", "gateway_result", "item_account", "item_trade", "item_drop", "item_roll", "item_side"] {
         // Table names from the fixed list above.
         let sql = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
         let n: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
