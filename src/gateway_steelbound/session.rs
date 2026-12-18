@@ -239,6 +239,12 @@ async fn command<C: CampaignCore + GatewayCore>(
         other => other,
     };
 
+    // W935 Nachtrag 3 (N1): a party of a deferred trade waits for its
+    // decision (TradeVT decides it), as in the upstream client loop.
+    if !matches!(rx, RxCommand::TradeVT { .. }) {
+        crate::command::trade_deferred_wait(client.xuid).await;
+    }
+
     // W820 K01: war points are applied when their battle is settled.
     let result = match rx {
         RxCommand::AddMissionPoint { .. } if paired => Ok(TxCommand::AddMissionPoint { status: 0 }),
