@@ -178,7 +178,6 @@ async fn gateway_over_tls() {
     assert_eq!(prelude_status(&mut s).await, Some(0));
     assert_eq!(handshake(&mut s, 0x0009_FFFF_0000_0077).await, 0x3014);
 
-    assert_eq!(gw.counters.refused.load(std::sync::atomic::Ordering::Relaxed), 4);
     cancel.cancel();
     server.await.unwrap();
 }

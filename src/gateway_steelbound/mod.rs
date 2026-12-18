@@ -49,7 +49,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
 };
 use tokio::{
@@ -136,15 +136,6 @@ impl GatewayConfig {
     }
 }
 
-/// Counters for logs and tests.
-#[derive(Default, Debug)]
-pub struct Counters {
-    pub accepted: AtomicU64,
-    pub refused: AtomicU64,
-    pub busy: AtomicU64,
-    pub dropped: AtomicU64,
-}
-
 /// Unix time in seconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -176,7 +167,6 @@ pub struct Gateway<C> {
     source_slots: Arc<SourceSlots>,
     connections: Arc<Semaphore>,
     session_ids: AtomicU32,
-    pub counters: Counters,
 }
 
 /// A connection that passed the checks before TLS. Frees its slots on drop.
@@ -201,7 +191,6 @@ impl<C> Gateway<C> {
             source_slots: Arc::new(SourceSlots::default()),
             connections: Arc::new(Semaphore::new(l.max_connections)),
             session_ids: AtomicU32::new(0),
-            counters: Counters::default(),
             core,
             tickets,
             limits,
@@ -214,19 +203,13 @@ impl<C> Gateway<C> {
     /// source. None = drop the connection.
     pub fn admit(&self, peer: IpAddr) -> Option<Admission> {
         let source = SourceKey::of(peer);
-        let refuse = || {
-            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            None
-        };
-        let Ok(permit) = self.connections.clone().try_acquire_owned() else { return refuse() };
+        let permit = self.connections.clone().try_acquire_owned().ok()?;
         if !self.source_failures.has_tokens(&source) {
-            return refuse();
+            return None;
         }
-        let Some(slot) = self.source_slots.try_take(source, self.limits.max_connections_per_source) else {
-            return refuse();
-        };
+        let slot = self.source_slots.try_take(source, self.limits.max_connections_per_source)?;
         if !self.source_connects.allow(&source) {
-            return refuse();
+            return None;
         }
         Some(Admission { _permit: permit, _slot: slot, source })
     }
@@ -238,7 +221,6 @@ impl<C> Gateway<C> {
     }
 
     fn refused(&self, source: SourceKey, session_id: u32, reason: &str) {
-        self.counters.refused.fetch_add(1, Ordering::Relaxed);
         let _ = self.source_failures.allow(&source);
         let _ = systemd_log!(5, "gateway {:08x}: ticket refused ({})", session_id, reason);
     }
@@ -272,7 +254,6 @@ impl<C: CampaignCore + GatewayCore + ExtCore> Gateway<C> {
             },
         };
         if !self.identity_connects.allow(&ticket.account) {
-            self.counters.busy.fetch_add(1, Ordering::Relaxed);
             let _ = systemd_log!(5, "gateway {:08x} account {}: busy (identity connection rate)", session_id, ticket.account);
             self.finish(&mut stream, Status::Busy).await;
             return;
@@ -280,7 +261,6 @@ impl<C: CampaignCore + GatewayCore + ExtCore> Gateway<C> {
         if stream.write_all(&prelude::reply(Status::Ok)).await.is_err() {
             return;
         }
-        self.counters.accepted.fetch_add(1, Ordering::Relaxed);
         let lifetime = self.limits.connection_lifetime;
         let served = if ext {
             tokio::time::timeout(lifetime, ext_session::run(self, stream, session_id, &ticket)).await
