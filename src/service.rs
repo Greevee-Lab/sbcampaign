@@ -11,19 +11,6 @@ struct RoundTurnTime {
     period: DateTime<Utc>,
 }
 
-/// Fork (W820 K03): the second argument of `shop_drop` is the number of
-/// drops per turn, as in the original C server (`CALL shop_drop(turn,
-/// DROP_COUNT)`): a missing VT comes back with chance missing / drops. The
-/// Rust port passed `1 / drops`, which made every drop a sure +1.
-///
-/// W829: the fix belongs to the Steelbound campaign rules (`[campaign]
-/// steelbound_rules`): it changes how fast limited VTs come back, i.e. the
-/// economy a season was started with. Without the rules (the running season)
-/// the upstream argument stays.
-pub(crate) fn shop_drop_interval_arg(drop_count: u32, rules: crate::campaign_core::economy::SteelboundRules) -> f32 {
-    if rules.enabled { drop_count as f32 } else { 1.0 / drop_count as f32 }
-}
-
 async fn main_inner() -> Result<Duration, sqlx::Error> {
     let _ = systemd_log!(7, "Service Task: Executing");
 
@@ -59,7 +46,7 @@ async fn main_inner() -> Result<Duration, sqlx::Error> {
     if remaining > shop_drop_interval {
         sqlx::query("CALL shop_drop($1, $2)")
             .bind(round_turn_time.turn)
-            .bind(shop_drop_interval_arg(cfg.shop_drop_count, cfg.steelbound_rules))
+            .bind(1.0 / cfg.shop_drop_count as f32)
             .execute(pg)
             .await?;
 
@@ -163,9 +150,15 @@ async fn steelbound_takt(pg: &sqlx::PgPool, cfg: &crate::CampaignConfig) -> Resu
             let change_at = ends + chrono::Duration::seconds(takt::CHANGE_DELAY_SECS);
             let remaining = (change_at - Utc::now()).to_std().unwrap_or(Duration::ZERO);
             if remaining > shop_drop_interval {
+                // W829 fix of the shop drop under the campaign rules: the
+                // procedure takes the drops per turn, as in the original C
+                // server (`CALL shop_drop(turn, DROP_COUNT)`): a missing VT
+                // comes back with chance missing / drops. Upstream passes
+                // `1 / drops` (every drop a sure +1); without the rules that
+                // stays (main_inner).
                 sqlx::query("CALL shop_drop($1, $2)")
                     .bind(turn)
-                    .bind(shop_drop_interval_arg(cfg.shop_drop_count, cfg.steelbound_rules))
+                    .bind(cfg.shop_drop_count as f32)
                     .execute(pg)
                     .await?;
                 let _ = systemd_log!(7, "Service Task: Randomly adding VT drops to the shop");

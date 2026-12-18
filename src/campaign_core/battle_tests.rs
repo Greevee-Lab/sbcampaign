@@ -355,12 +355,8 @@ async fn db_battle_applied_rows_stay() {
 /// session), so shop tests running at the same time are not disturbed.
 #[tokio::test]
 async fn db_shop_drop_argument() {
-    // W829: the fix comes with the campaign rules; without them (the running
-    // season) the upstream argument stays.
-    use crate::campaign_core::economy::SteelboundRules;
-    let on = SteelboundRules { enabled: true };
-    assert_eq!(crate::service::shop_drop_interval_arg(28, on), 28.0);
-    assert_eq!(crate::service::shop_drop_interval_arg(28, SteelboundRules::default()), 1.0 / 28.0);
+    // W829: under the campaign rules the service passes the drops per turn
+    // (28), without them the upstream argument 1 / 28 stays (service.rs).
     let Some(pool) = test_pool().await else { return };
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("CREATE TEMP TABLE shop (LIKE public.shop INCLUDING ALL) ON COMMIT DROP").execute(&mut *tx).await.unwrap();
@@ -378,7 +374,7 @@ async fn db_shop_drop_argument() {
     // Before: every drop refills.
     assert_eq!(drops(&mut tx, ty, 1.0 / 28.0).await, 280);
     // After: about 1 in 28 (expected 10 of 280).
-    let fixed = drops(&mut tx, ty, crate::service::shop_drop_interval_arg(28, on)).await;
+    let fixed = drops(&mut tx, ty, 28.0).await;
     assert!((1..=30).contains(&fixed), "restocked {fixed} of 280");
     tx.rollback().await.unwrap();
 }
