@@ -3,8 +3,11 @@
 #
 # Campaign reset into a NEW database, keeping the accounts (W919). For a
 # release whose base schema changed, so that migrate.sh stops on the old
-# database (W911: the lobby key columns are part of fork/w820_fundament.sql)
-# and the season reset (campaign_reset(), maint.sh) cannot be used.
+# database (0.10.0: the base schema fork/base_0100.sql replaces the
+# migrations before it, W937) and the season reset (campaign_reset(),
+# maint.sh) cannot be used. The old database may come from the old
+# migrations: the account tables have the same columns in both
+# (tools/test_reset_campaign.sh with OLD_RELEASE).
 #
 #   reset_campaign.sh [--accept-seed-diff] <old-db> <new-db>
 #   reset_campaign.sh --no-accounts <new-db>
@@ -80,9 +83,9 @@ done
 
 release=$(cd "$(dirname "$0")/../.." && pwd -P)
 
-# The accounts (schema core, fork/core_split.sql), in load order.
+# The accounts (schema core, fork/base_0100.sql), in load order.
 ACCOUNT_TABLES=(core.player core.identity core.display_name core.display_name_reservation core.audit_log)
-# Filled by the migrations (identity.sql, core_api.sql): compared, not copied.
+# Filled by the migrations (fork/base_0100_data.sql): compared, not copied.
 # Columns without the creation time.
 declare -A SEED_COLS=(
   [core.provider]="provider_id, display_name, player_id_rule, pseudo_xuid_prefix, trust_level, enabled"
@@ -91,7 +94,7 @@ declare -A SEED_COLS=(
 # Core tables that are campaign data or rebuilt at start: must stay empty.
 CORE_EMPTY=(core.rating core.rating_event core.vt_rating core.vt_rating_event core.api_access core.api_idempotency)
 # Public tables the migrations fill (settings by the pre-season seed, the
-# shop catalog, the campaign options of w923_admin.sql), and the marker of
+# shop catalog and the campaign options of fork/base_0100_data.sql), and the marker of
 # this script.
 PUBLIC_SEEDED="'fork_migrations', 'settings', 'shop', 'campaign_option', 'reset_state'"
 # ACCOUNT_TABLES as an SQL list: 'core.player', 'core.identity', ...

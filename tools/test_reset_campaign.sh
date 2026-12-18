@@ -25,6 +25,9 @@
 #   tools/test_reset_campaign.sh <empty database>
 #
 # Environment: the usual PG* variables (the role may create databases).
+# OLD_RELEASE=<dir>: build the old database with the migrations of another
+# release (a checkout or unpacked release with sql/ and deploy/server/), e.g.
+# one from before the base schema of 0.10.0 (W937): the reset of the deploy.
 # Creates <db>_new, <db>_blank, <db>_mod, <db>_mod_new, <db>_fk, <db>_fk_new
 # and <db>_k4 and drops them at the end. Synthetic data only.
 set -euo pipefail
@@ -64,7 +67,8 @@ SQL
 }
 
 # 1. old database
-bash "$src/deploy/server/migrate.sh" "$db" sql/fork/test_seed.sql | tail -1
+old_release=$(cd "${OLD_RELEASE:-$src}" && pwd -P)
+bash "$old_release/deploy/server/migrate.sh" "$db" sql/fork/test_seed.sql | tail -1
 q "$db" <<'SQL'
 -- Five synthetic Steelbound players with identities and campaign pilots.
 INSERT INTO core.player (player_id)

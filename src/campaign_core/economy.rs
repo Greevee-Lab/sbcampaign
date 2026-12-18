@@ -10,7 +10,7 @@
 //! until the operator turns the switch on with a new season.
 //!
 //! - **Catalog (K06):** class and Capcom price per VT type (`shop.class`,
-//!   `shop.capcom_cost`, migration `fork/k06_economy.sql`). A VT is for sale
+//!   `shop.capcom_cost`, `sql/fork/base_0100_data.sql`). A VT is for sale
 //!   from the catalog turn of its model (`shop.turn`, the Capcom release:
 //!   Gen 1 turn 1–3, weak Gen 2 4–5, strong Gen 2 5–6, Gen 3 7, JAR 5–7), never
 //!   before the floor of its class (Gen 1 1, weak Gen 2 4, strong Gen 2 5,

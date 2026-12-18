@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! PostgreSQL implementation of [`ProfileCore`] (tables from `sql/fork/core_api.sql`,
-//! since `sql/fork/core_split.sql` in schema `core`, reached through the core pool).
+//! PostgreSQL implementation of [`ProfileCore`] (tables in schema `core`,
+//! `sql/fork/base_0100.sql`, reached through the core pool).
 
 use super::{SbCampaignCore, identity};
 use crate::core_api::{

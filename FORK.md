@@ -40,6 +40,12 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 
 ## Changes compared to upstream
 
+File names in the rows below are those of their time. The `once` schema
+files of `sql/fork/` named there (`base_schema.sql`, `identity.sql`,
+`core_api.sql`, `gateway.sql`, `shop_catalog.sql`, `core_split.sql`, ...,
+`k22_item_drops.sql`) are one base schema since W937, see the W937 row and
+"Base schema (W937)".
+
 | Change | Files | Upstream PR candidate |
 |---|---|---|
 | Optional systemd: Cargo feature `journal` (default on). `--no-default-features` logs to stderr, skips sd_notify, stops on Ctrl+C where Unix signals are missing | `Cargo.toml`, `src/main.rs`, `src/client.rs` | yes, branch `optional-systemd` |
@@ -110,6 +116,36 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W920 addendum 1 (16.12.2026, review of W920): (1) only a repeat of the pilot's **newest** claim is silent (`record_lobby_key` reads the newest claim under a per-pilot advisory lock); a switch back to an older key (A, B, A) changes the battle of his next result, so it is recorded with an audit row and its row becomes the newest again (fresh `claim_id`). (2) A plan or lobby key frame that the general extension limit refuses gives its token of the own limit back (`KeyedLimiter::refund`), so a refusal costs no token. (3) Every `*_burst` of `[gateway_steelbound.limits]` must be at least 1 (`Limits::check_bursts`, config error at start; a smaller burst never lets a request through) | `src/campaign_core/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `limits.rs`, `tests.rs`, `src/campaign_core/ext_tests.rs`, `w911_tests.rs` | no (Steelbound rules) |
 | W919 (16.12.2026, campaign restart with 0.10.0, #207): **mode per server check**. `[server_checks] mode` is the default, `modes = { start_sp, save, purchase, capture }` sets single checks (`checks::Modes`, `checks::Check`); an unknown key in `[server_checks]` or `modes`, an unknown check or value stops the start (before, unknown keys were ignored). Each check refuses, corrects and audits by its own mode (audit `outcome` = that mode, no row in `off`); the supply point account is kept while `start_sp`, `save` or `purchase` is not `off` (`Modes::account`), a purchase is taken off it then also with `purchase = "off"`. Example configuration of the restart: `start_sp` and `purchase` `enforce`, `save` (mission pay, awards, trades) and `capture` `observe`. No migration (beta, wiped). **Reset with the accounts:** `deploy/server/reset_campaign.sh` fills a new database (full schema, pre-season seed) and copies only the core account tables from the old one (`pg_dump --data-only`, sequences, checks), the old database is only read. See "Modes per check (W919)" and deploy/README.md "Campaign restart with a new database" | `src/campaign_core/checks.rs`, `src/campaign_core/w919_tests.rs`, `src/campaign_core/checks_tests.rs` (W916 test `db_capture_once_through_the_hangar`), tests adjusted (`battle_tests`, `integration_tests`, `w845_swap_tests`, `w865_tests`), `deploy/config/steelbound-rules.toml.example`, `deploy/server/reset_campaign.sh`, `deploy/README.md`, `tools/timelapse.py` (`--checks-mode restart`, `--pgdata`) | no (Steelbound rules) |
 | W935 (18.12.2026, finding of the W934 test): **a refused trade keeps the session.** The game ends the campaign connection on any status other than 0 (and the delay status 4) of TradeUserInfo and TradeVT (`FUN_0011FAA0`); only a failed TradeToken ends cleanly. A trade refused for its **content** (items across the sides, after a side change, over the account; VTs not owned, VT for nothing, values apart, hangar full, unknown value; a partner that left or never answered within 10 s) is now answered in-band with status 1 (`command::TRADE_REFUSED`) on both sides instead of `Reject`; nothing is stored (as before), the item audit stays, the gateway audit says `refused`. The Steelbound client (W935, `loc_trade.c`) turns status 1 into the game's own failure path ("Trade failed.", both stay in the chat room / debriefing); older clients end the session as before. Protocol violations an honest client cannot cause (unknown or spent token, a party that is not the issuer or the named partner, the same identity twice, sides that name others, different swaps, a VT twice, more than 16 VTs, no pilot, a database error) still reject and end the session. W941 (review): both sides always get the same result (timeout vs. booking decided under the pending lock, booking in its own task), a protocol violation rejects only its author (the other side gets status 1), and a trade is booked whole or not at all (the VT part is seen in the traded pilot records at TradeUserInfo: refused whole at once, or the pilot part is held and booked with TradeVT); audit `refused:<reason>`. See "Trades" → "Refused trades (W935)" | `src/command.rs` (`TRADE_REFUSED`, `trade_refusal_in_band`, `trade_run`, `trade_status`, `trade_user_info`, `trade_vt`), `src/gateway_steelbound/session.rs` (audit `refused`), `src/campaign_core/trade_tests.rs` (`db_w935_partner_timeout_is_answered_in_band`, theft in-band), `command::trade_tests::w935_refusals_in_band_or_reject` | no (needs the Steelbound client) |
+| W937 (18.12.2026, cleanup before the 0.10.0 restart): compatibility with old campaign states and old clients removed (region model of the wars before W880, way back before the core split, bot plan frame version 1, transition tests), one audit writer (`campaign_core/audit.rs`) and one pilot lock helper (`hangar::lock_pilots`), dead code; `restore.sh` takes only a dump with the database's schema files, `limits.ext_channel = false` stops the start. Block 2: **one base schema** instead of the 28 `once` migrations (the restart builds a new database), schema-identical to the old line (`pg_dump --schema-only`), seeded rows in their own file; `migrate.sh` refuses a database built by the old files; advisory lock keys as named constants; test-only functions behind `cfg(test)`; unread gateway counters and `public_demo` removed. See "Base schema (W937)" | `sql/fork/base_0100.sql`, `sql/fork/base_0100_data.sql`, `sql/fork/migrations.list`, `deploy/server/migrate.sh`, `deploy/server/reset_campaign.sh`, `tools/test_reset_campaign.sh` (`OLD_RELEASE`), `tools/test_maint.sh`, tests (`bot_plan_tests::shop_rows`, `w852_tests`, `w923_tests`) | no |
+
+## Base schema (W937)
+
+The campaign restart with 0.10.0 builds a new database
+(`deploy/server/reset_campaign.sh`), so the `once` migrations of the time
+before are one file, `sql/fork/base_0100.sql`: every table, index, view and
+constraint as the 28 old files left them (same names, same column order),
+with the data migrations dropped (nothing to convert in a new database).
+The seeded rows (identity providers, display name blocklist, shop catalog,
+default campaign options) are `sql/fork/base_0100_data.sql`. The repeatable
+procedure files (`set_award_rank.sql`, ..., `fork/gateway_annul.sql`,
+`fork/season_reset.sql`) follow unchanged in kind.
+
+- **Same schema.** A database from the base and one from all old migrations
+  give the same `pg_dump --schema-only` (with the pre-season and the test
+  seed; W937 report). The leftovers of the old models stay so the schema is
+  the same: `meta.war.model`, the `meta.turn.change_*` columns,
+  `meta.war_pilot_legacy`, `core.split_report` (always empty or at their
+  defaults; dropping them is a new migration).
+- **Further changes** are new `once` files at the end of
+  `sql/fork/migrations.list`; the base files are never edited (`migrate.sh`
+  refuses a changed `once` file).
+- **Old databases.** `migrate.sh` stops before applying anything when the
+  database records a `once` file the list no longer has (a database of the
+  old line); it goes over with `reset_campaign.sh`, which copies the account
+  tables (same columns in both lines). `tools/test_reset_campaign.sh` with
+  `OLD_RELEASE=<old release>` checks exactly that.
+- **Accounts.** The account database of steelnet is a different system and
+  not touched; the core tables of the campaign database keep their columns.
 
 ## Players, identities and the core boundary
 
@@ -211,7 +247,7 @@ shortcut.
 ## Core and campaign
 
 A season ends; players and their display names stay. The data of one
-instance is therefore split into two parts (`sql/fork/core_split.sql`):
+instance is therefore split into parts (schemas of `sql/fork/base_0100.sql`):
 
 | Part | Schema | Tables | Emptied by a season reset |
 |---|---|---|---|
@@ -239,14 +275,10 @@ instance is therefore split into two parts (`sql/fork/core_split.sql`):
   season reset no longer needs a database restore.
 - **One core per instance.** The test instance has its own core in its own
   database: test players and names can never change production names.
-- **Takeover** (`once`, idempotent): creates the core tables, copies each
-  table, compares row count and an md5 over all rows with the source (the
-  fingerprint formula of `collect-status.sh`, so the values can be checked
-  against the fingerprint file taken before the deploy), records them in
-  `core.split_report`, and only then
-  drops the foreign keys of campaign tables to the old tables, deletes the
-  moved audit rows and drops the old tables. Any difference rolls the whole
-  transaction back.
+- **Takeover** (2026, `core_split.sql`, part of the base schema since
+  W937): copied the core tables of a running instance into schema `core`
+  with a row count and md5 comparison; its report table `core.split_report`
+  stays empty on a new database.
 - **Way back:** removed with the campaign restart with 0.10.0 (W937: no
   release before the split runs on the new database).
 - **Season reset:** `campaign_reset(apply, turn1_end, source)` in
@@ -254,7 +286,7 @@ instance is therefore split into two parts (`sql/fork/core_split.sql`):
   `fork_migrations`, refills the shop (stock = limit, serials from 1), starts
   round 1 / turn 1 and writes one `campaign_reset` audit row; it fingerprints
   every core table before and after and aborts on any difference, and it
-  refuses to run on a database that is not split. A campaign ban
+  refuses to run on a database without schema `core`. A campaign ban
   (`accounts.banned`) goes with the reset; a ban that must outlast a season
   is an identity suspension (core). Operation: `deploy/README.md`, "Season
   reset".
@@ -1183,8 +1215,9 @@ With an empty garage *and* an empty shop the game also loops forever when
 the player moves the cursor in the Reinforcements screen (it searches the
 next set bit of an empty selection mask).
 
-`sql/fork/shop_catalog.sql` inserts the same 31 rows (`ON CONFLICT DO
-NOTHING`) with `vtstock = vtlimit` and serial numbers from 1. A new pilot
+`sql/fork/base_0100_data.sql` inserts the same 31 rows (`ON CONFLICT DO
+NOTHING`) with `vtstock = vtlimit` and serial numbers from 1 (with the
+campaign rules' class, Capcom price and claim tier per type). A new pilot
 starts with VT points from the pilot data and buys the first VTs in the
 shop; in turn 1 HSD gets Vitzh and Vortex, PRF Decider (unlimited) and
 Falchion (limited). Guerrilla (RB) and Jaralaccs VTs are released from turn 3

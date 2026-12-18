@@ -826,7 +826,7 @@ pub async fn bot_plan(
 }
 
 /// W923: whether the campaign fills free places with bots
-/// (`campaign_option.bot_fill`, `sql/fork/w923_admin.sql`, set on the admin
+/// (`campaign_option.bot_fill`, `sql/fork/base_0100.sql`, set on the admin
 /// page). A missing row is the default: on.
 pub async fn bot_fill_enabled(campaign: &PgPool) -> Result<bool, sqlx::Error> {
     let v: Option<bool> = sqlx::query_scalar("SELECT bot_fill FROM campaign_option WHERE one").fetch_optional(campaign).await?;

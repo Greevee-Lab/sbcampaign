@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Reinforcement shop of a new pilot (sql/fork/shop_catalog.sql).
+//! Reinforcement shop of a new pilot (sql/fork/base_0100_data.sql).
 //!
 //! The game decodes the ShopList answer as `u8 status, u16 count` and then
 //! `count` entries of 9 bytes (`u16 type, u32 limit, u16 cost, u8 pad`). It

@@ -133,6 +133,17 @@ cp backup-pubkey.asc /etc/steelcore/backup-pubkey.asc
 - `repeatable`: applied again when the content changes (the upstream
   `CREATE OR REPLACE PROCEDURE` files).
 
+Since the campaign restart with 0.10.0 (W937) the list starts with one base
+schema, `sql/fork/base_0100.sql` (every table, index and view of the 28
+`once` files before it; schema-identical, compared with `pg_dump
+--schema-only`), and its seeded rows, `sql/fork/base_0100_data.sql`
+(providers, name blocklist, shop catalog, campaign options). A schema change
+is a new `once` file at the end of the list, never an edit of the base. A
+database built by the old files is refused before anything is applied (a
+recorded `once` file that is no longer listed; message "a database from
+before the base schema"): it goes over with `reset_campaign.sh` (see
+"Campaign restart with a new database").
+
 Each file runs in one transaction together with its record in the table
 `fork_migrations` (name, kind, sha256, time). A second run prints
 `0 applied, N unchanged`. The seed runs once per database:
@@ -436,9 +447,9 @@ recorded, audit outcome `no_lobby_key`), and a battle only takes reports of
 one key, so two lobbies on the same map stay two battles (W910 limit).
 
 There is no migration (beta, user decision 15.12.2026): the key columns and
-`lobby_key_claim` are part of the base schema (`fork/w820_fundament.sql`).
-`migrate.sh` therefore stops on a database created before W911 ("was changed
-after it was applied"). Order:
+`lobby_key_claim` are part of the base schema (`fork/base_0100.sql`).
+`migrate.sh` therefore stops on a database created before it ("a database
+from before the base schema"). Order:
 
 1. Back up the old database (`backup.sh`), stop the service.
 2. Create a new, empty database and run `migrate.sh` on it (all campaign
@@ -573,17 +584,17 @@ log and starts the instance again. `deploy/server/maint.sh`
 4. prints the emptied tables with their row counts, the new period and the
    core counts.
 
-The function refuses on a database that is not split. A campaign ban
+The function refuses on a database without schema `core`. A campaign ban
 (`accounts.banned`) goes with the reset; use an identity suspension for bans
 that outlast a season. Undo: restore the backup of step 2 (campaign only).
 
-## Core split
+## Core and campaign
 
-`sql/fork/core_split.sql` (a `once` migration) moves the core tables into
-schema `core` (FORK.md, "Core and campaign"). It runs with the normal
-migrations, in one transaction, and only drops the old tables after every
-copied table matched its source in row count and md5. The checked values
-stay in `core.split_report`. The report of a database:
+The core tables (players, identities, names, Core API, ratings) live in
+schema `core`, the campaign in `public` (FORK.md, "Core and campaign"). The
+core split of 2026 that moved them there is part of the base schema since
+0.10.0 (W937); its report table `core.split_report` stays empty. The report
+of a database:
 
 ```sh
 deploy/deploy.sh --report steelcore      # read only: row counts of every campaign and core table, period
@@ -594,20 +605,19 @@ per database, and the fingerprint files list core tables as `core.<table>`.
 Core API audit rows are in `core.audit_log`, game audit rows stay in
 `audit_log` (schema `public`).
 
-The way back to a release from before the split (`core_unsplit.sql`,
-`deploy.sh --unsplit`) is gone since the campaign restart with 0.10.0
-(W937): no release before it runs on the new database.
+There is no way back to a release from before the split or the restart
+with 0.10.0 (W937): no release before it runs on the new database.
 
 ## War on fields (W880)
 
-The war is fought on fields (`sql/fork/w880_war_fields.sql`,
-`w880_leaderboards.sql`, `w880_public_files.sql`; schema `meta` only, plus
-one partial index on `public.gateway_result`). Since the campaign restart
-with 0.10.0 (new database, W919) every war is a war of the field model; the
-region model of the wars before W880, the legacy base of the war sums
-(`meta.war_pilot_legacy`, empty) and the read-only check before the W880
-deploy are gone from the code (W937). The columns and the empty table stay
-in the schema (the `once` migrations are not changed).
+The war is fought on fields (schema `meta` of `sql/fork/base_0100.sql`,
+plus one partial index on `public.gateway_result`). Since the campaign
+restart with 0.10.0 (new database, W919) every war is a war of the field
+model; the region model of the wars before W880, the legacy base of the war
+sums (`meta.war_pilot_legacy`, empty) and the read-only check before the
+W880 deploy are gone from the code (W937). The columns and the empty table
+stay in the base schema, which equals the schema of the old migrations
+(dropping them would be a new migration).
 
 - **Leaderboards (addendum 6):** `meta.turn_pilot`, `meta.turn_pilot_vt`,
   one row per pilot and decided turn, written at every turn change. The
@@ -858,7 +868,7 @@ Pilot profiles, turn reports, awards (W527):
   a match that began within 120 s of the oldest one read is left out, as it
   may miss reports. `matches[]` gives way first (oldest matches) if the file
   would grow past 95 % of its limit; nothing else is shortened.
-- **VTs** (W531, table `battle_vt`, migration `fork/battle_vt.sql`): the
+- **VTs** (W531, table `battle_vt`, `fork/base_0100.sql`): the
   game names the VTs of a sortie in VtSortie (0x1047) at the start of a
   mission; every VT of a sortie has the same type (the others are reserve VTs
   for a respawn). The result (AddUserPoint 0x5026) carries no VT. The gateway

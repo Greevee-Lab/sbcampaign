@@ -13,39 +13,21 @@
 # MySQL database and are not listed here.
 #
 # The order is the order of application; a file is found by its name, so a
-# line may move. fork/gateway_annul.sql moved behind fork/core_split.sql
-# because its function refers to schema core.
-once        fork/base_schema.sql
+# line may move.
+#
+# Base (W937): the campaign restart with 0.10.0 builds a new database, so
+# the 28 `once` files of the time before are one base schema
+# (fork/base_0100.sql) with its seeded rows (fork/base_0100_data.sql). A
+# database migrated with the old files is refused by migrate.sh (a recorded
+# `once` file that is not listed here); it goes over to a new database with
+# deploy/server/reset_campaign.sh. Later changes are new `once` files at the
+# end of the list, never edits of the base files. The repeatable procedure
+# files follow the base because they refer to its tables.
+once        fork/base_0100.sql
+once        fork/base_0100_data.sql
 repeatable  set_award_rank.sql
 repeatable  give_turn_award.sql
 repeatable  give_round_award.sql
 repeatable  shop_drop.sql
-once        fork/identity.sql
-once        fork/core_api.sql
-once        fork/gateway.sql
-once        fork/shop_catalog.sql
-once        fork/core_split.sql
 repeatable  fork/gateway_annul.sql
 repeatable  fork/season_reset.sql
-once        fork/battle_vt.sql
-once        fork/w820_fundament.sql
-once        fork/k05_takt.sql
-once        fork/k06_economy.sql
-once        fork/k15_rating.sql
-once        fork/k16_battle_plan.sql
-once        fork/w829_battle_elo.sql
-once        fork/k08_supply.sql
-once        fork/k10_hangar.sql
-once        fork/w832_awards.sql
-once        fork/w822_meta_map.sql
-once        fork/k17_bot_result.sql
-once        fork/w850_trade_market.sql
-once        fork/w862_sp_pending_peak.sql
-once        fork/w862_battle_plan_link.sql
-once        fork/w852_vt_rating.sql
-once        fork/w880_war_fields.sql
-once        fork/w880_leaderboards.sql
-once        fork/w880_public_files.sql
-once        fork/w919_sortie_seen.sql
-once        fork/w923_admin.sql
-once        fork/k22_item_drops.sql

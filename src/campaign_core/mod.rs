@@ -130,7 +130,7 @@ use crate::{
 use sqlx::PgPool;
 
 /// Schema of the core tables (players, identities, display names, provider
-/// accesses, Core API audit), see `sql/fork/core_split.sql`. The campaign
+/// accesses, Core API audit), see `sql/fork/base_0100.sql`. The campaign
 /// tables stay in `public`.
 pub const CORE_SCHEMA: &str = "core";
 

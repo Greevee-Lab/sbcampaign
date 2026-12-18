@@ -30,13 +30,14 @@ fn pilot_name_is_read_from_the_record() {
     assert!(pilot_name_of(&rec).unwrap().starts_with('\u{FFFD}'));
 }
 
-/// The migration runs twice without error and keeps one row and its value.
+/// The base data (W937: with the default campaign options) runs twice
+/// without error and keeps one option row and its value.
 #[tokio::test]
-async fn db_w923_migration_is_idempotent() {
+async fn db_w923_base_data_is_idempotent() {
     let Some(pool) = test_pool().await else { return };
     let before = admin_view::bot_fill(&pool).await.unwrap().0;
     for _ in 0..2 {
-        sqlx::raw_sql(include_str!("../../sql/fork/w923_admin.sql")).execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("../../sql/fork/base_0100_data.sql")).execute(&pool).await.unwrap();
     }
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM campaign_option").fetch_one(&pool).await.unwrap();
     assert_eq!(rows, 1);

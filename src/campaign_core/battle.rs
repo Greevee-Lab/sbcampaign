@@ -5,7 +5,7 @@
 //! A battle is every report of the same round, turn and map within
 //! [`MATCH_WINDOW_SECS`] of its first report, each pilot at most once per
 //! kind (the grouping of W529, [`super::public::group_matches`], here kept in
-//! the database as `battle`, `sql/fork/w820_fundament.sql`). The gateway
+//! the database as `battle`, `sql/fork/base_0100.sql`). The gateway
 //! assigns every ledger row when it arrives ([`assign`]); a battle is
 //! settled once its window is over ([`settle_due`]):
 //!
@@ -491,7 +491,7 @@ pub fn rated_battle(
     Ok(RatedBattle { battle_id, fought_at, plan_id: bots.map(|b| b.plan_id), sides, outcome, human_paired })
 }
 
-/// Apply the Elo of every battle marked 'due' (see `w829_battle_elo.sql`), in
+/// Apply the Elo of every battle marked 'due' (see `battle.elo` in `sql/fork/base_0100.sql`), in
 /// time order, each once. A battle that cannot be rated is marked 'skipped'
 /// with an audit row; a database error stops the run (retried next time, the
 /// order of the updates matters). Returns the number of battles rated.

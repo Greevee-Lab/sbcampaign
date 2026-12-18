@@ -36,6 +36,19 @@ CREATE TABLE IF NOT EXISTS fork_migrations (
 );
 SQL
 
+# A `once` file recorded here but no longer listed: the database was built by
+# an older line of migrations (W937: before the base schema of 0.10.0). Its
+# schema is not the one of this release, and the base would not apply to it;
+# stop before anything is applied.
+listed=$(awk '$1 == "once" { print $2 }' "$manifest")
+unlisted=$(psql_db -At -c "SELECT name FROM fork_migrations WHERE kind = 'once' ORDER BY name" | tr -d '\r' |
+  while read -r n; do grep -qxF "$n" <<<"$listed" || echo "$n"; done)
+if [ -n "$unlisted" ]; then
+  echo "$db: built by migrations this release no longer lists ($(echo "$unlisted" | wc -l) files, e.g. $(echo "$unlisted" | head -n 1)):" >&2
+  echo "$db: a database from before the base schema; move to a new database with reset_campaign.sh (deploy/README.md)" >&2
+  exit 1
+fi
+
 applied=0
 unchanged=0
 

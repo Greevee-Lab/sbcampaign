@@ -838,7 +838,7 @@ pub fn remove_pages(dir: &Path, stem: &str, from: usize) -> std::io::Result<usiz
 }
 
 /// W880 addendum 7 (review of addenda 5/6): the bookkeeping of the written
-/// files (`meta.public_file`, `sql/fork/w880_public_files.sql`). The
+/// files (`meta.public_file`, `sql/fork/base_0100.sql`). The
 /// leaderboard and archive files are immutable with two bounded exceptions
 /// (docs/SCHEMA2.md "Rewritten files"): a file is written again when one of
 /// its players is hidden now, or when one of its turns was computed again

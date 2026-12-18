@@ -26,7 +26,7 @@ here as separate modules on top of the upstream logic.
   are offered back to QuantX. See **[FORK.md](FORK.md)** for the rules, the
   list of changes and the license status.
 - A fresh database is playable from the start: the reinforcement shop
-  catalog is a migration (`sql/fork/shop_catalog.sql`), so new pilots can
+  catalog is part of the base data (`sql/fork/base_0100_data.sql`), so new pilots can
   buy their first VTs. A test campaign can use short turns with
   `[campaign] turn_minutes` (at least 120 recommended: the game does not apply
   results to the force map in the last hour of a turn).
@@ -71,19 +71,16 @@ with `sql/` as an artifact.
 
 1. Start a PostgreSQL server (16 or newer) and create a database and role,
    for example `loc_campaign` owned by `sbcampaign`.
-2. Load the schema, the stored procedures and the synthetic seed:
+2. Load the schema, the stored procedures and the synthetic seed with the
+   migration list (`sql/fork/migrations.list`: the base schema
+   `sql/fork/base_0100.sql` with its rows, then the procedures):
 
    ```sh
-   for f in sql/fork/base_schema.sql sql/set_award_rank.sql sql/give_turn_award.sql \
-            sql/give_round_award.sql sql/shop_drop.sql sql/fork/test_seed.sql; do
-     psql -v ON_ERROR_STOP=1 -U sbcampaign -d loc_campaign -f "$f"
-   done
+   PGHOST=127.0.0.1 PGUSER=sbcampaign bash deploy/server/migrate.sh loc_campaign sql/fork/test_seed.sql
    ```
 
-   `sql/fork/base_schema.sql` is reconstructed from the queries in the code;
-   upstream has not published its schema yet. For the identity, Core API and gateway
-   features apply the full migration list instead (core in schema `core`):
-   `PGHOST=127.0.0.1 PGUSER=sbcampaign bash deploy/server/migrate.sh loc_campaign sql/fork/test_seed.sql`.
+   The upstream tables of the base schema are reconstructed from the queries
+   in the code; upstream has not published its schema yet.
 3. Copy `loc.toml` and point it at your database. Without `host` the server
    uses the Unix socket (`socket`, default `/var/run/postgresql`). With
    `host` it connects over TCP:

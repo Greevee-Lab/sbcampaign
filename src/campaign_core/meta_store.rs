@@ -2,7 +2,7 @@
 //! Meta campaign in the database (W822, K20; fields and rule b W880): wars,
 //! the board, decided turns.
 //!
-//! Tables: `sql/fork/w822_meta_map.sql` and `sql/fork/w880_war_fields.sql`
+//! Tables: schema `meta` of `sql/fork/base_0100.sql`
 //! (schema `meta`, untouched by the season reset). Rules: `meta_map.rs`
 //! (open war on a board of fields, rule b).
 //!

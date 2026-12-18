@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! PostgreSQL implementation of [`GatewayCore`] (schema `sql/fork/gateway.sql`,
+//! PostgreSQL implementation of [`GatewayCore`] (schema `sql/fork/base_0100.sql`,
 //! annulment in `sql/fork/gateway_annul.sql`).
 //!
 //! Game audit and results ledger are campaign data (campaign pool, schema

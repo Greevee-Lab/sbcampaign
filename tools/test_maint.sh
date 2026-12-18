@@ -193,12 +193,12 @@ grep -q "campaign only, the core stays" "$work/restore.txt" || fail "restore: ca
 fingerprint | cmp -s - "$work/core.txt" || fail "restore changed the core"
 # A dump with other schema files (here one fork_migrations row less, as a
 # dump of an older release) is refused unless the core is replaced too.
-k22=$(q "SELECT name || ' ' || kind || ' ' || sha256 FROM fork_migrations WHERE name = 'fork/k22_item_drops.sql'")
-[ -n "$k22" ] || fail "fork/k22_item_drops.sql not recorded"
-q "DELETE FROM fork_migrations WHERE name = 'fork/k22_item_drops.sql'" >/dev/null
+rec=$(q "SELECT name || ' ' || kind || ' ' || sha256 FROM fork_migrations WHERE name = 'fork/base_0100_data.sql'")
+[ -n "$rec" ] || fail "fork/base_0100_data.sql not recorded"
+q "DELETE FROM fork_migrations WHERE name = 'fork/base_0100_data.sql'" >/dev/null
 pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$work/other.dump"
-read -r k22_name k22_kind k22_sum <<<"$k22"
-q "INSERT INTO fork_migrations (name, kind, sha256) VALUES ('$k22_name', '$k22_kind', '$k22_sum')" >/dev/null
+read -r rec_name rec_kind rec_sum <<<"$rec"
+q "INSERT INTO fork_migrations (name, kind, sha256) VALUES ('$rec_name', '$rec_kind', '$rec_sum')" >/dev/null
 cp "$work/other.dump" "$RESTORE_DIR/$db.dump"
 if bash "$src/deploy/server/restore.sh" >"$work/refused.txt" 2>&1; then fail "restore: dump with other schema files accepted without RESTORE_CORE"; fi
 grep -q "other schema files" "$work/refused.txt" || { cat "$work/refused.txt" >&2; fail "restore: refusal message"; }

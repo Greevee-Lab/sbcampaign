@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Core API against PostgreSQL (`sql/fork/core_api.sql`): display names,
+//! Core API against PostgreSQL (schema `core`, `sql/fork/base_0100.sql`): display names,
 //! idempotency, audit, suspension, access mirror. Synthetic data only; skipped
 //! without `SBCAMPAIGN_TEST_DATABASE_URL` (see `tests.rs`).
 

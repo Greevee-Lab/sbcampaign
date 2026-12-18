@@ -3,7 +3,7 @@
 //!
 //! Database tests run against the database in `SBCAMPAIGN_TEST_DATABASE_URL`
 //! (schema from `deploy/server/migrate.sh`, i.e. including
-//! `sql/fork/identity.sql` and the core split `sql/fork/core_split.sql`). Without it they are skipped, unless
+//! `sql/fork/base_0100.sql`). Without it they are skipped, unless
 //! `SBCAMPAIGN_REQUIRE_DB_TESTS=1` (set in CI) turns that into a failure.
 
 use super::{SbCampaignCore, identity::*};
@@ -209,7 +209,7 @@ async fn db_identity_is_unique_per_provider_and_external_id() {
 async fn db_sql_derivation_equals_rust() {
     let Some(campaign) = test_pool().await else { return };
     let pool = core_pool(&campaign).await;
-    // The formula of sql/account_migration.sql and sql/fork/identity.sql.
+    // The formula of sql/account_migration.sql (provider steelbound in sql/fork/base_0100_data.sql).
     for xuid in [1u64, 0x0009_FFFF_0000_0001, 0x5342_4C01_0000_0001, 0x5342_4C01_FFFF_FFFF, 0xE000_0000_0000_0001] {
         let sql: Uuid = sqlx::query_scalar("SELECT lpad(to_hex($1::bigint), 32, '0')::uuid")
             .bind(xuid as i64)

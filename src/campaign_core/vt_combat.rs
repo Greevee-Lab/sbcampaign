@@ -67,7 +67,7 @@ pub const MAX_DRIFT_MAX: f64 = 1000.0;
 /// both ways and slowly anyway).
 pub const TURN_DRIFT_DEFAULT: f64 = 10.0;
 
-/// Class of a VT type, the same as `sql/fork/k06_economy.sql` (a test
+/// Class of a VT type, the same as `shop.class` in `sql/fork/base_0100_data.sql` (a test
 /// compares both).
 pub fn vt_class(vt_type: u16) -> Option<VtClass> {
     Some(match vt_type {

@@ -60,16 +60,12 @@ jobs:
       - name: Build without systemd
         run: cargo build --no-default-features --locked
 
-      - name: Set up database (reconstructed schema + synthetic seed)
+      - name: Set up database (base schema + synthetic seed)
         env:
           PGHOST: 127.0.0.1
           PGUSER: sbcampaign
           PGDATABASE: loc_campaign
-        run: |
-          for f in sql/fork/base_schema.sql sql/set_award_rank.sql sql/give_turn_award.sql \
-                   sql/give_round_award.sql sql/shop_drop.sql sql/fork/test_seed.sql; do
-            psql -v ON_ERROR_STOP=1 -q -f "$f"
-          done
+        run: bash deploy/server/migrate.sh loc_campaign sql/fork/test_seed.sql
 
       - name: Handshake test against the release binary
         run: |

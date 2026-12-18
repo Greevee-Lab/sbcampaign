@@ -27,14 +27,13 @@ use uuid::Uuid;
 
 // ---- Combat values: start values and configuration ---------------------------
 
-/// The classes of `vt_class` are the ones of the shop migration (K06).
+/// The classes of `vt_class` are the ones of the shop catalog (K06,
+/// `shop.class` in `sql/fork/base_0100_data.sql`).
 #[test]
 fn vt_class_is_the_class_of_the_shop() {
-    let sql = include_str!("../../sql/fork/k06_economy.sql");
     let mut seen = 0;
-    for line in sql.lines().map(str::trim).filter(|l| l.starts_with('(') && l.contains("--")) {
-        let f: Vec<&str> = line.trim_start_matches('(').split(',').map(str::trim).collect();
-        let (Ok(t), Some(class)) = (f[0].parse::<u16>(), VtClass::from_db(f[1].trim_matches('\''))) else { continue };
+    for f in super::bot_plan_tests::shop_rows() {
+        let (Ok(t), Some(class)) = (f[0].parse::<u16>(), VtClass::from_db(&f[8])) else { continue };
         assert_eq!(vt_class(t), Some(class), "type {t}");
         seen += 1;
     }

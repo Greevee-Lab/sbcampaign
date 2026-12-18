@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Players and identities (steelcore ADR-0002), schema in `sql/fork/identity.sql`.
+//! Players and identities (steelcore ADR-0002), schema `core` in `sql/fork/base_0100.sql`.
 //!
 //! The player_id is the account UUID the campaign server already uses: the
 //! XUID as UUID (`Uuid::from_u64_pair(0, xuid)`, as in the upstream handshake).

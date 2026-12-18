@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! W923: data of the admin page ([`crate::core_api::admin::AdminStore`]).
 //! Read only, except the campaign's bot fill switch (`campaign_option`,
-//! `sql/fork/w923_admin.sql`), which writes one audit row per change.
+//! `sql/fork/base_0100.sql`), which writes one audit row per change.
 //!
 //! Campaign tables are read with the campaign pool, core tables (display
 //! names, Elo, identity suspension) with the core pool, as everywhere else.

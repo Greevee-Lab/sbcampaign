@@ -17,16 +17,25 @@ use uuid::Uuid;
 
 // ---- Data ------------------------------------------------------------------
 
-/// The shop catalog of the migration (type, side, turn of release, name).
+/// The shop catalog of the base data (type, side, turn of release, name).
 pub(super) fn shop() -> Vec<(u16, String, u16, String)> {
-    let sql = include_str!("../../sql/fork/shop_catalog.sql");
-    let mut out = Vec::new();
-    for line in sql.lines().map(str::trim).filter(|l| l.starts_with('(')) {
-        let f: Vec<String> =
-            line.trim_start_matches('(').trim_end_matches([',', ')']).split(',').map(|x| x.trim().trim_matches('\'').to_owned()).collect();
-        out.push((f[0].parse().unwrap(), f[1].clone(), f[6].parse().unwrap(), f[7].clone()));
-    }
-    out
+    shop_rows().into_iter().map(|f| (f[0].parse().unwrap(), f[1].clone(), f[6].parse().unwrap(), f[7].clone())).collect()
+}
+
+/// The rows of the shop catalog in `sql/fork/base_0100_data.sql`, one per
+/// line, columns as text in the order of its INSERT.
+pub(super) fn shop_rows() -> Vec<Vec<String>> {
+    let sql = include_str!("../../sql/fork/base_0100_data.sql");
+    let catalog = sql.split_once("INSERT INTO shop").and_then(|(_, s)| s.split_once("VALUES")).expect("shop catalog").1;
+    let catalog = catalog.split_once("ON CONFLICT").expect("end of the shop catalog").0;
+    let rows: Vec<Vec<String>> = catalog
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('('))
+        .map(|l| l.trim_start_matches('(').trim_end_matches([',', ')']).split(',').map(|x| x.trim().trim_matches('\'').to_owned()).collect())
+        .collect();
+    assert!(rows.iter().all(|f| f.len() == 11), "11 columns per catalog row");
+    rows
 }
 
 pub(super) fn catalog() -> Vec<CatalogEntry> {

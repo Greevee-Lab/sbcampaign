@@ -15,10 +15,9 @@
 -- Awards already handed out at a turn or round end are not recomputed.
 -- Used by deploy/server/annul.sh and by the server's tests.
 --
--- Since the core split (fork/core_split.sql) the identity lives in schema
--- core and the ledger, leaderboard, war tide and game audit in schema public;
--- every name is therefore schema-qualified. Listed after fork/core_split.sql
--- in migrations.list. The annulment writes its audit row to the campaign
+-- The identity lives in schema core and the ledger, leaderboard, war tide
+-- and game audit in schema public (fork/base_0100.sql); every name is
+-- therefore schema-qualified. Listed after the base in migrations.list. The annulment writes its audit row to the campaign
 -- (public.audit_log); a suspension also writes one to core.audit_log.
 
 CREATE OR REPLACE FUNCTION annul_identity_results(

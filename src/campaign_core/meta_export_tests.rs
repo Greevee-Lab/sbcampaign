@@ -1039,10 +1039,6 @@ async fn db_meta_w880_sectors_island_and_operations() {
     assert_eq!((live.season, live.round, live.week), (2, low, 4));
 }
 
-/// W880 migration (`sql/fork/w880_war_fields.sql`) on a database of W822:
-/// inside a transaction (rolled back) the W880 objects are taken away again,
-/// a running and an ended war of the region model are written, then the
-/// migration runs twice.
 /// Five rounds in time lapse against the test database: the hook at every
 /// turn end, the export during every turn, a war that ends and the next one,
 /// then a season reset (the round counter starts over) in the middle of war 2.

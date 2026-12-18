@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! W924 (K22, #269): the original item drops of the campaign, rolled and
-//! checked by the server (`sql/fork/k22_item_drops.sql`).
+//! checked by the server (`sql/fork/base_0100.sql`).
 //!
 //! **The game** (RE W924, Steelbound `LOC_CAMPAIGN.md` §Item-Drops): after a
 //! campaign battle won (result code 0/1) it rolls once, `rand() & 0xFF <= 8`

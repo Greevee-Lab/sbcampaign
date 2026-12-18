@@ -9,7 +9,7 @@
 -- accounts, garage, graveyard, leaderboard, war tide, awards, results ledger,
 -- game audit, turns (settings). The shop catalog stays; its stock is refilled
 -- and serial numbers start again at 1, exactly like a new catalog
--- (fork/shop_catalog.sql). settings gets one row: round 1, turn 1, ending at
+-- (fork/base_0100_data.sql). settings gets one row: round 1, turn 1, ending at
 -- p_turn1_end (default: one week from now, like fork/preseason.sql).
 --
 -- Core = every table in schema core (players, identities, display names,
@@ -38,8 +38,8 @@ DECLARE
     fp_before  text;
     fp_after   text;
 BEGIN
-    IF to_regclass('core.player') IS NULL OR to_regclass('public.player') IS NOT NULL THEN
-        RAISE EXCEPTION 'campaign_reset: database is not split (fork/core_split.sql); a reset would delete the players';
+    IF to_regclass('core.player') IS NULL THEN
+        RAISE EXCEPTION 'campaign_reset: no schema core (fork/base_0100.sql); a reset would delete the players';
     END IF;
 
     fp_before := campaign_reset_core_fingerprint();

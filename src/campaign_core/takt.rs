@@ -15,7 +15,7 @@
 //! (07:00 CET in winter, 08:00 CEST in summer).
 //!
 //! `settings (round, turn, period)` stays the clock the game reads
-//! (CampaignPeriod). Migration `fork/k05_takt.sql` adds `season`, `round` and
+//! (CampaignPeriod). The base schema (`fork/base_0100.sql`) has `season`, `round` and
 //! the journal `takt_step`. Only active with `[campaign] steelbound_rules =
 //! true`; the short test turns of `turn_minutes` ([`super::turn`]) keep
 //! working: then a turn is `turn_minutes` long instead of "until the next

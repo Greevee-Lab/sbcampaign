@@ -246,7 +246,7 @@ impl ExtCore for SbCampaignCore {
     }
 }
 
-/// W911: store a pilot's lobby key claim (`sql/fork/w820_fundament.sql`) and
+/// W911: store a pilot's lobby key claim (`sql/fork/base_0100.sql`) and
 /// drop his claims that no result can use any more (older than the sortie
 /// window, [`super::battle::LOBBY_KEY_WINDOW_MINUTES`]).
 ///
