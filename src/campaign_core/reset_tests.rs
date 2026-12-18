@@ -138,7 +138,7 @@ async fn db_core_survives_season_reset() {
         .unwrap();
 
     // The campaign is empty and starts at round 1, turn 1.
-    for table in ["accounts", "garage", "leaderboard", "wartide", "awards", "graveyard", "gateway_result", "item_account", "item_trade", "item_drop", "item_roll"] {
+    for table in ["accounts", "garage", "leaderboard", "wartide", "awards", "graveyard", "gateway_result", "item_account", "item_trade", "item_drop", "item_roll", "item_side"] {
         // Table names from the fixed list above.
         let sql = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
         let n: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();

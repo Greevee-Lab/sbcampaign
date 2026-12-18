@@ -243,7 +243,11 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 Ok(outcome) => match ext::item_roll_answer(outcome) {
                     Ok(p) => (Answer::Frame(FrameType::ItemRollResp, p), "ok"),
                     Err(ErrorCode::Refused) => {
-                        let _ = systemd_log!(5, "gateway {:08x} account {}: ext: item roll refused (not the newest key)", sid, ticket.account);
+                        let why = match outcome {
+                            crate::core_api::ext::ItemRollOutcome::Refused(why) => why,
+                            _ => "refused",
+                        };
+                        let _ = systemd_log!(5, "gateway {:08x} account {}: ext: item roll refused ({})", sid, ticket.account, why);
                         (Answer::Error(ErrorCode::Refused), "implausible")
                     }
                     Err(code) => (Answer::Error(code), "ok"),

@@ -707,6 +707,9 @@ pub async fn del_user_info(client: &mut Client) -> CommandResult {
 
     let mut transaction = pg.begin().await?;
 
+    // Fork (W932 S2): the pilot's lock first, the order of every account change.
+    crate::campaign_core::hangar::lock_pilot(&mut transaction, client.xuid).await?;
+
     sqlx::query("INSERT INTO graveyard (xuid, pilot, tod) SELECT xuid, pilot, NOW() FROM accounts WHERE xuid = $1")
         .bind(client.xuid)
         .execute(&mut *transaction)
@@ -721,6 +724,10 @@ pub async fn del_user_info(client: &mut Client) -> CommandResult {
     if get_config().steelbound_rules.enabled {
         crate::campaign_core::trade_market::close_off_side(&mut transaction, client.xuid, chrono::Utc::now()).await?;
     }
+    // Fork (W924 K22, W932 S2): his items, open rolls, drops and hand-overs
+    // go in the same transaction.
+    let items = &crate::campaign_core::checks::config().items;
+    crate::campaign_core::items::pilot_deleted_in(&mut transaction, items, client.xuid, chrono::Utc::now()).await?;
 
     transaction.commit().await?;
 
@@ -744,6 +751,9 @@ pub async fn set_user_faction(client: &mut Client, faction: Faction) -> CommandR
     if get_config().steelbound_rules.enabled {
         crate::campaign_core::trade_market::close_off_side(&mut transaction, client.xuid, chrono::Utc::now()).await?;
     }
+    // Fork (W932 S1): a side change locks the item trade until the end of the next turn.
+    let items = &crate::campaign_core::checks::config().items;
+    crate::campaign_core::items::side_changed_in(&mut transaction, items, client.xuid, faction, chrono::Utc::now()).await?;
 
     transaction.commit().await?;
 

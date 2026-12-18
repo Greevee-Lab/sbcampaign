@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! W924 (K22, #269): item drops rolled by the server and the item account.
 //! Pure: configuration, roll, pool, pick, tier, counters. Database: the roll
-//! per lobby key (newest claim only, same answer again, one roll for every
-//! pilot of a key), the settlement (win confirmed, loss/unpaired/no report
+//! per pilot and key at the mission end (W932 M1: newest claim only, minimum
+//! claim age, one open roll per pilot, same answer again while open, no roll
+//! for a settled key or another turn), the settlement (win confirmed, loss/unpaired/no report
 //! refused, account raised once), the save check (waits for the battle,
 //! corrects above the account in `enforce`, only audits in `observe`,
 //! lowers the account), new and deleted pilots.
@@ -15,6 +16,7 @@ use crate::campaign_core::{
     items::{self, ItemDrops, RollOutcome, SaveCheck, ITEM_COUNT, ITEM_OFFSET},
     tests::test_pool,
 };
+use crate::client::Faction;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -133,6 +135,20 @@ async fn claim(pool: &PgPool, player: Uuid, key: &[u8; 16], at: DateTime<Utc>) {
         .unwrap();
 }
 
+/// The pilot claims a key again (`record_lobby_key` refreshes the time).
+async fn reclaim(pool: &PgPool, player: Uuid, key: &[u8; 16], at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO lobby_key_claim (player_id, lobby_key, at) VALUES ($1, $2, $3)
+         ON CONFLICT (player_id, lobby_key) DO UPDATE SET at = excluded.at",
+    )
+    .bind(player)
+    .bind(key.to_vec())
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// Roll with a fixed random sequence.
 async fn roll(pool: &PgPool, c: &ItemDrops, player: Uuid, key: &[u8; 16], now: DateTime<Utc>, rt: (i16, i16), seq: &[u32]) -> RollOutcome {
     let mut seq = seq.to_vec().into_iter();
@@ -212,49 +228,60 @@ async fn drop_state(pool: &PgPool, player: Uuid, key: &[u8; 16]) -> (String, Opt
         .unwrap()
 }
 
+/// W932 M1: one roll per pilot and key at the mission end. Refused: no or
+/// not the newest claim, a claim younger than the minimum, another open roll
+/// of the pilot, the pilot's own roll in another turn. The hit belongs to
+/// the pilot: a second pilot of the key rolls for himself.
 #[tokio::test]
-async fn db_w924_roll_per_key() {
+async fn db_w924_roll_per_pilot() {
     let Some(pool) = test_pool().await else { return };
     let round = own_round();
     let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
     let (a, b, x) = (pl(round, 1), pl(round, 2), pl(round, 3));
     let c = table(Mode::Enforce, 256);
+    let miss = table(Mode::Enforce, 0);
     let (k1, k2) = (key(), key());
+    use items::RollRefusal::*;
 
-    // Without a claim, with a foreign key, with an older key: refused.
-    assert_eq!(roll(&pool, &c, a, &k1, t0, (round, 3), &[0, 0]).await, RollOutcome::NotClaimed);
-    claim(&pool, a, &k1, t0 - Duration::minutes(2)).await;
-    claim(&pool, a, &k2, t0 - Duration::minutes(1)).await;
-    assert_eq!(roll(&pool, &c, a, &k1, t0, (round, 3), &[0, 0]).await, RollOutcome::NotClaimed, "only the newest key");
-    // A claim older than the sortie window does not count.
+    // Without a claim, with an older key, with a claim older than the sortie window: refused.
+    assert_eq!(roll(&pool, &c, a, &k1, t0, (round, 3), &[0, 0]).await, RollOutcome::Refused(NotClaimed));
+    claim(&pool, a, &k1, s(-300)).await;
+    claim(&pool, a, &k2, s(-200)).await;
+    assert_eq!(roll(&pool, &c, a, &k1, t0, (round, 3), &[0, 0]).await, RollOutcome::Refused(NotClaimed), "only the newest key");
     claim(&pool, x, &k2, t0 - Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES) + 1)).await;
-    assert_eq!(roll(&pool, &c, x, &k2, t0, (round, 3), &[0, 0]).await, RollOutcome::NotClaimed);
+    assert_eq!(roll(&pool, &c, x, &k2, t0, (round, 3), &[0, 0]).await, RollOutcome::Refused(NotClaimed));
+    // Right after the claim (before the mission could have ended): refused, nothing stored.
+    claim(&pool, b, &k2, s(-30)).await;
+    assert_eq!(roll(&pool, &c, b, &k2, t0, (round, 3), &[0, 0]).await, RollOutcome::Refused(TooEarly));
+    assert_eq!(roll(&pool, &c, b, &k2, s(-30 + items::ROLL_MIN_CLAIM_AGE_SECS - 1), (round, 3), &[0, 0]).await, RollOutcome::Refused(TooEarly));
 
     // A hit (chance 256): random 3 picks item 1 in tier 3 (weights 3, 1).
     let first = roll(&pool, &c, a, &k2, t0, (round, 3), &[0, 3]).await;
     assert_eq!(first, RollOutcome::Rolled { item: Some(1), tier: 3 });
-    // Asking again: the stored answer, whatever the random source says.
-    assert_eq!(roll(&pool, &c, a, &k2, t0 + Duration::seconds(5), (round, 3), &[0, 0]).await, first);
-    // A second pilot of the same key: the same roll, his own item.
-    claim(&pool, b, &k2, t0).await;
-    let no_hit_chance = table(Mode::Enforce, 0);
-    assert_eq!(
-        roll(&pool, &no_hit_chance, b, &k2, t0, (round, 3), &[255, 0]).await,
-        RollOutcome::Rolled { item: Some(0), tier: 3 },
-        "the key's roll stands, the chance of this request does not matter"
-    );
-    // A miss for a new key, also for the next pilot of that key.
+    // Asking again while it is open: the stored answer, whatever the random source says.
+    assert_eq!(roll(&pool, &miss, a, &k2, s(5), (round, 3), &[255, 0]).await, first);
+    // ... but not in another turn (a stored roll of turn 3 never counts in turn 4).
+    assert_eq!(roll(&pool, &c, a, &k2, s(6), (round, 4), &[0, 0]).await, RollOutcome::Refused(Stale));
+    // The hit belongs to the pilot: the second pilot of the key rolls his own (a miss).
+    assert_eq!(roll(&pool, &miss, b, &k2, s(40), (round, 3), &[0, 0]).await, RollOutcome::Rolled { item: None, tier: 3 });
+    assert_eq!(roll(&pool, &c, b, &k2, s(41), (round, 3), &[0, 0]).await, RollOutcome::Rolled { item: None, tier: 3 }, "his miss stands");
+
+    // One open roll per pilot: a new key does not give A a new roll ...
     let k3 = key();
-    claim(&pool, a, &k3, t0 + Duration::seconds(10)).await;
-    claim(&pool, b, &k3, t0 + Duration::seconds(10)).await;
-    assert_eq!(roll(&pool, &no_hit_chance, a, &k3, t0 + Duration::seconds(10), (round, 8), &[0]).await, RollOutcome::Rolled { item: None, tier: 9 });
-    assert_eq!(roll(&pool, &c, b, &k3, t0 + Duration::seconds(10), (round, 8), &[0, 0]).await, RollOutcome::Rolled { item: None, tier: 9 });
-    // Turn 0 (no turn yet): nothing.
+    claim(&pool, a, &k3, s(60)).await;
+    assert_eq!(roll(&pool, &c, a, &k3, s(200), (round, 3), &[0, 0]).await, RollOutcome::Refused(OpenRoll));
+    // ... until his roll expired (its battle never formed): then the old key is closed for good.
+    let late = s(items::ROLL_OPEN_SECS + 1);
+    assert_eq!(roll(&pool, &miss, a, &k3, late, (round, 8), &[0]).await, RollOutcome::Rolled { item: None, tier: 9 });
+    reclaim(&pool, a, &k2, late).await;
+    assert_eq!(roll(&pool, &c, a, &k2, late + Duration::seconds(120), (round, 8), &[0, 0]).await, RollOutcome::Refused(Settled));
+
+    // Turn 0 (no turn yet) and without [item_drops]: nothing.
     let k4 = key();
-    claim(&pool, a, &k4, t0 + Duration::seconds(20)).await;
-    assert_eq!(roll(&pool, &c, a, &k4, t0 + Duration::seconds(20), (round, 0), &[0, 0]).await, RollOutcome::Unavailable);
-    // Without [item_drops]: nothing.
-    assert_eq!(roll(&pool, &ItemDrops::default(), a, &k4, t0 + Duration::seconds(20), (round, 1), &[0, 0]).await, RollOutcome::Unavailable);
+    claim(&pool, x, &k4, s(-100)).await;
+    assert_eq!(roll(&pool, &c, x, &k4, t0, (round, 0), &[0, 0]).await, RollOutcome::Unavailable);
+    assert_eq!(roll(&pool, &ItemDrops::default(), x, &k4, t0, (round, 1), &[0, 0]).await, RollOutcome::Unavailable);
     let drops: i64 = sqlx::query_scalar("SELECT count(*) FROM item_drop WHERE player_id IN ($1, $2, $3)")
         .bind(a)
         .bind(b)
@@ -262,7 +289,7 @@ async fn db_w924_roll_per_key() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(drops, 2, "one row per pilot and key with a hit");
+    assert_eq!(drops, 1, "only A's hit");
 }
 
 /// The full path: roll, win, save before the result (waits), settlement
@@ -281,7 +308,7 @@ async fn db_w924_settlement_and_save() {
     account(&pool, l, "prf", &pilot(&[])).await;
     let mut sorties = Vec::new();
     for p in [w, l] {
-        claim(&pool, p, &k, s(0)).await;
+        claim(&pool, p, &k, s(-100)).await;
         sorties.push(sortie(&pool, p, if p == w { "hsd" } else { "prf" }, &[0], s(1)).await);
     }
     assert_eq!(roll(&pool, &c.items, w, &k, s(2), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
@@ -333,8 +360,8 @@ async fn db_w924_refusals_observe_new_pilot() {
     account(&pool, b, "hsd", &pilot(&[])).await;
     // Unpaired: a wins alone (the opponent left); b asked but never reported.
     let k = key();
-    claim(&pool, a, &k, s(0)).await;
-    claim(&pool, b, &k, s(0)).await;
+    claim(&pool, a, &k, s(-100)).await;
+    claim(&pool, b, &k, s(-100)).await;
     roll(&pool, &c.items, a, &k, s(1), (round, 1), &[0, 0]).await;
     roll(&pool, &c.items, b, &k, s(1), (round, 1), &[0, 0]).await;
     report(&pool, (round, 1, 1), a, "hsd", true, s(10), &k).await;
@@ -349,7 +376,7 @@ async fn db_w924_refusals_observe_new_pilot() {
     let k2 = key();
     account(&pool, q, "prf", &pilot(&[])).await;
     for p in [a, q] {
-        claim(&pool, p, &k2, s(600)).await;
+        claim(&pool, p, &k2, s(500)).await;
         roll(&pool, &c.items, p, &k2, s(601), (round, 1), &[0, 0]).await;
     }
     report(&pool, (round, 1, 2), a, "hsd", false, s(610), &k2).await;
@@ -361,14 +388,14 @@ async fn db_w924_refusals_observe_new_pilot() {
     // New pilot: items in the record are audited; enforce sets them to 0.
     let mut data = [0u8; crate::command::PILOT_DATA_LENGTH as usize];
     data[ITEM_OFFSET + 4] = 99;
-    let kept = items::check_new_pilot(&pool, &c.items, b, data).await.unwrap();
+    let kept = items::check_new_pilot(&pool, &c.items, b, Faction::Hsd, data).await.unwrap();
     assert_eq!(kept[ITEM_OFFSET + 4], 99, "observe keeps the record");
     assert_eq!(audits(&pool, b, "item_new_pilot").await, 1);
-    let fixed = items::check_new_pilot(&pool, &checks(Mode::Enforce).items, b, data).await.unwrap();
+    let fixed = items::check_new_pilot(&pool, &checks(Mode::Enforce).items, b, Faction::Hsd, data).await.unwrap();
     assert_eq!(fixed[ITEM_OFFSET + 4], 0, "enforce: no items for a new pilot");
     // Deleted pilot (death): account 0, open drops refused.
     let k3 = key();
-    claim(&pool, q, &k3, s(2000)).await;
+    claim(&pool, q, &k3, s(1900)).await;
     roll(&pool, &c.items, q, &k3, s(2001), (round, 1), &[0, 0]).await;
     items::pilot_deleted(&pool, &c.items, q, s(2002)).await.unwrap();
     assert_eq!(acct(&pool, q).await, [0; ITEM_COUNT]);
@@ -533,7 +560,7 @@ async fn db_w924_trade_waits_for_drop() {
     let k = key();
     let mut sorties = Vec::new();
     for (p, f) in [(w, "hsd"), (l, "prf")] {
-        claim(&pool, p, &k, s(0)).await;
+        claim(&pool, p, &k, s(-100)).await;
         sorties.push(sortie(&pool, p, f, &[0], s(1)).await);
     }
     assert_eq!(roll(&pool, &c.items, w, &k, s(2), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
@@ -564,7 +591,7 @@ async fn db_w924_trade_waits_for_drop() {
     let k2 = key();
     let mut sorties = Vec::new();
     for (p, f) in [(w, "hsd"), (l, "prf")] {
-        claim(&pool, p, &k2, s(1000)).await;
+        claim(&pool, p, &k2, s(900)).await;
         sorties.push(sortie(&pool, p, f, &[0], s(1001)).await);
     }
     assert_eq!(roll(&pool, &c.items, w, &k2, s(1002), (round, 2), &[0, 3]).await, RollOutcome::Rolled { item: Some(1), tier: 2 });
@@ -586,7 +613,7 @@ async fn db_w924_trade_waits_for_drop() {
     // A trade that waits on a drop whose battle never settles is resolved
     // once the drop can no longer be confirmed (at the next save).
     let k3 = key();
-    claim(&pool, w, &k3, s(2000)).await;
+    claim(&pool, w, &k3, s(1900)).await;
     sortie(&pool, w, "hsd", &[0], s(2001)).await;
     roll(&pool, &c.items, w, &k3, s(2001), (round, 2), &[0, 0]).await;
     assert_eq!(save(&pool, &c.items, w, &pilot(&[(0, 1)]), s(2005)).await, SaveCheck::Pending);
@@ -595,4 +622,307 @@ async fn db_w924_trade_waits_for_drop() {
     let late = s(2001) + Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES) + 10);
     assert_eq!(save(&pool, &c.items, mate, &pilot(&[(0, 2)]), late).await, SaveCheck::Over(vec![(0, 2, 1)]));
     assert_eq!(trades(&pool, w).await[2].0, "refused");
+}
+
+// ---- W932: review fixes -------------------------------------------------------
+
+/// Settle a battle of two pilots on `k` (w wins, l loses), reports at `at`.
+async fn fight(pool: &PgPool, c: &ServerChecks, rtm: (i16, i16, i16), (w, l): (Uuid, Uuid), k: &[u8; 16], at: DateTime<Utc>) {
+    let mut sorties = Vec::new();
+    for (p, f) in [(w, "hsd"), (l, "prf")] {
+        sorties.push(sortie(pool, p, f, &[0], at - Duration::seconds(30)).await);
+    }
+    for (sortie, result) in sorties.into_iter().zip([
+        report(pool, rtm, w, "hsd", true, at, k).await,
+        report(pool, rtm, l, "prf", false, at + Duration::seconds(1), k).await,
+    ]) {
+        sqlx::query("UPDATE battle_vt SET result_id = $2 WHERE battle_vt_id = $1").bind(sortie).bind(result).execute(pool).await.unwrap();
+    }
+    battle::settle_due_in(pool, c, at + Duration::seconds(300), Some(rtm.0)).await.unwrap();
+}
+
+/// M1: a settled key never rolls again (also not for a second account that
+/// claims it afterwards, nor for the pilot himself); a key with a battle of
+/// another turn does not roll; a drop rolled in another turn than its battle
+/// or too long before the settlement is refused.
+#[tokio::test]
+async fn db_w932_key_settled_stale() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (w, l, alt) = (pl(round, 51), pl(round, 52), pl(round, 53));
+    let c = checks(Mode::Enforce);
+    use items::RollRefusal::*;
+    for (p, f) in [(w, "hsd"), (l, "prf"), (alt, "hsd")] {
+        account(&pool, p, f, &pilot(&[])).await;
+    }
+    // Battle 1 in turn 2: W wins with a hit.
+    let k = key();
+    for p in [w, l] {
+        claim(&pool, p, &k, s(-100)).await;
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k, s(0), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    fight(&pool, &c, (round, 2, 1), (w, l), &k, s(5)).await;
+    assert_eq!(drop_state(&pool, w, &k).await.0, "confirmed");
+    // The key is settled: the second account, and W again, get nothing.
+    claim(&pool, alt, &k, s(400)).await;
+    assert_eq!(roll(&pool, &c.items, alt, &k, s(500), (round, 2), &[0, 0]).await, RollOutcome::Refused(Settled));
+    reclaim(&pool, w, &k, s(400)).await;
+    assert_eq!(roll(&pool, &c.items, w, &k, s(500), (round, 2), &[0, 0]).await, RollOutcome::Refused(Settled));
+    // A new battle on the old key (a modified host) brings no drop either.
+    assert_eq!(roll(&pool, &c.items, l, &k, s(500), (round, 2), &[0, 0]).await, RollOutcome::Refused(Settled));
+
+    // A key whose battle is of turn 2, asked in turn 3: refused.
+    let k2 = key();
+    claim(&pool, l, &k2, s(600)).await;
+    report(&pool, (round, 2, 2), l, "prf", false, s(610), &k2).await;
+    claim(&pool, alt, &k2, s(600)).await;
+    assert_eq!(roll(&pool, &c.items, alt, &k2, s(700), (round, 3), &[0, 0]).await, RollOutcome::Refused(Stale));
+
+    // A drop of turn 2 whose battle is of turn 3: refused at the settlement.
+    let k3 = key();
+    for p in [w, l] {
+        claim(&pool, p, &k3, s(900)).await;
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k3, s(1000), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    fight(&pool, &c, (round, 3, 1), (w, l), &k3, s(1010)).await;
+    assert_eq!(drop_state(&pool, w, &k3).await.1.as_deref(), Some("stale_roll"));
+    // A drop rolled long before its battle (rolled, then played): expired.
+    let k4 = key();
+    for p in [w, l] {
+        claim(&pool, p, &k4, s(1500)).await;
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k4, s(1600), (round, 3), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 3 });
+    fight(&pool, &c, (round, 3, 2), (w, l), &k4, s(1600 + items::ROLL_OPEN_SECS)).await;
+    assert_eq!(drop_state(&pool, w, &k4).await.1.as_deref(), Some("expired"));
+    assert_eq!(acct(&pool, w).await[0], 1, "only the first drop counted");
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM item_roll WHERE player_id = $1 AND closed_at IS NULL")
+        .bind(w)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 0, "every roll of a settled key is closed");
+}
+
+/// S1: after a side change (also back after a round start), no items to or
+/// from the pilot until the end of the next turn; a trade without items is
+/// not touched; observe only audits.
+#[tokio::test]
+async fn db_w932_side_change_locks_item_trade() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (a, b) = (pl(round, 61), pl(round, 62));
+    let c = checks(Mode::Enforce).items;
+    account(&pool, a, "hsd", &pilot(&[(0, 2)])).await;
+    account(&pool, b, "hsd", &pilot(&[])).await;
+    set_acct(&pool, a, &[(0, 2)]).await;
+    let side = |p: Uuid, f: Faction| {
+        let pool = pool.clone();
+        let c = c.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            items::side_changed_in(&mut tx, &c, p, f, t0).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let changed = |p: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let r: Option<(i16, Option<DateTime<Utc>>)> =
+                sqlx::query_as("SELECT faction, changed_at FROM item_side WHERE player_id = $1").bind(p).fetch_optional(&pool).await.unwrap();
+            r
+        }
+    };
+    // The first side is no change; choosing no side (round start) changes nothing.
+    side(a, Faction::Hsd).await;
+    side(a, Faction::None).await;
+    side(a, Faction::Hsd).await;
+    assert_eq!(changed(a).await, Some((1, None)));
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[(0, 1)])), (b, &pilot(&[(0, 1)])), s(0)).await, Ok(()));
+    // A goes to PRF and back (to carry items over): locked for the giver ...
+    side(a, Faction::Prf).await;
+    side(a, Faction::Hsd).await;
+    assert_eq!(changed(a).await.map(|r| (r.0, r.1.is_some())), Some((1, true)));
+    // (the lock window, independent of the shared test clock: far in the future)
+    sqlx::query("UPDATE item_side SET changed_round = 32000, changed_turn = 1 WHERE player_id = $1").bind(a).execute(&pool).await.unwrap();
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[])), (b, &pilot(&[(0, 2)])), s(10)).await, Err("item_side_change"));
+    assert_eq!((stored(&pool, a).await[0], stored(&pool, b).await[0]), (1, 1), "nothing stored");
+    assert_eq!(audits(&pool, a, "item_trade_refused").await, 1);
+    // ... and for the receiver.
+    assert_eq!(trade(&pool, &c, true, (b, &pilot(&[])), (a, &pilot(&[(0, 2)])), s(20)).await, Err("item_side_change"));
+    // A trade that moves no item (supply points, an unchanged record) goes through.
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[(0, 1)])), (b, &pilot(&[(0, 1)])), s(30)).await, Ok(()));
+    // Observe: audited, the trade goes through (nothing moves on the accounts).
+    let o = checks(Mode::Observe).items;
+    assert_eq!(trade(&pool, &o, true, (a, &pilot(&[])), (b, &pilot(&[(0, 2)])), s(40)).await, Ok(()));
+    assert_eq!(acct(&pool, b).await[0], 1);
+    // Two turns later (far in the past): free again.
+    sqlx::query("UPDATE item_side SET changed_round = 1, changed_turn = 1 WHERE player_id = $1").bind(a).execute(&pool).await.unwrap();
+    account(&pool, a, "hsd", &pilot(&[(0, 1)])).await;
+    account(&pool, b, "hsd", &pilot(&[(0, 1)])).await;
+    assert_eq!(trade(&pool, &c, true, (a, &pilot(&[])), (b, &pilot(&[(0, 2)])), s(50)).await, Ok(()));
+    assert_eq!((acct(&pool, a).await[0], acct(&pool, b).await[0]), (0, 2));
+    // A new pilot starts without a lock (and without items).
+    side(a, Faction::Prf).await;
+    let data = [0u8; crate::command::PILOT_DATA_LENGTH as usize];
+    items::check_new_pilot(&pool, &c, a, Faction::Rb, data).await.unwrap();
+    assert_eq!(changed(a).await, Some((3, None)));
+}
+
+/// Battle of `w` on a new key with a hit of item 0 and a hand-over of it to
+/// `mate` that waits for the drop; the battle is due at `at + 300`.
+async fn waiting_hand_over(pool: &PgPool, c: &ServerChecks, round: i16, (w, mate, l): (Uuid, Uuid, Uuid), map: i16, at: DateTime<Utc>) -> [u8; 16] {
+    let k = key();
+    for p in [w, l] {
+        claim(pool, p, &k, at - Duration::seconds(100)).await;
+    }
+    assert_eq!(roll(pool, &c.items, w, &k, at, (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    assert_eq!(trade(pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 1)])), at + Duration::seconds(5)).await, Ok(()));
+    let mut sorties = Vec::new();
+    for (p, f) in [(w, "hsd"), (l, "prf")] {
+        sorties.push(sortie(pool, p, f, &[0], at).await);
+    }
+    for (sortie, result) in sorties.into_iter().zip([
+        report(pool, (round, 2, map), w, "hsd", true, at + Duration::seconds(10), &k).await,
+        report(pool, (round, 2, map), l, "prf", false, at + Duration::seconds(11), &k).await,
+    ]) {
+        sqlx::query("UPDATE battle_vt SET result_id = $2 WHERE battle_vt_id = $1").bind(sortie).bind(result).execute(pool).await.unwrap();
+    }
+    k
+}
+
+/// S2: the settlement never waits for a receiver's lock (the hand-over stays
+/// open and the sweep moves it later); a deletion of the receiver during the
+/// settlement does not deadlock and cleans up in its own transaction; one
+/// battle's error does not stop the settlement of the next.
+#[tokio::test]
+async fn db_w932_lock_order() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (w, mate, l) = (pl(round, 71), pl(round, 72), pl(round, 73));
+    let c = checks(Mode::Enforce);
+    for (p, f) in [(w, "hsd"), (mate, "hsd"), (l, "prf")] {
+        account(&pool, p, f, &pilot(&[])).await;
+    }
+    let limit = std::time::Duration::from_secs(20);
+
+    // 1. The mate's lock is held elsewhere (his own trade, a deletion): the
+    //    settlement finishes and leaves the hand-over open.
+    let k = waiting_hand_over(&pool, &c, round, (w, mate, l), 1, s(0)).await;
+    let mut hold = pool.begin().await.unwrap();
+    crate::campaign_core::hangar::lock_pilot(&mut hold, mate).await.unwrap();
+    tokio::time::timeout(limit, battle::settle_due_in(&pool, &c, s(400), Some(round))).await.expect("no wait for the receiver").unwrap();
+    assert_eq!(drop_state(&pool, w, &k).await.0, "confirmed");
+    assert_eq!(trades(&pool, w).await[0].0, "pending", "receiver busy: left open");
+    drop(hold);
+    let sw = items::sweep_on(&mut pool.acquire().await.unwrap(), &c.items, s(420)).await.unwrap();
+    assert_eq!(sw.trades, 1);
+    assert_eq!(trades(&pool, w).await[0].0, "applied");
+    assert_eq!((acct(&pool, w).await[0], acct(&pool, mate).await[0]), (0, 1));
+
+    // 2. The mate is deleted while the settlement runs: no deadlock, the
+    //    hand-over is refused with the deletion, the giver keeps his item.
+    let k2 = waiting_hand_over(&pool, &c, round, (w, mate, l), 2, s(1000)).await;
+    let mut del = pool.begin().await.unwrap();
+    items::pilot_deleted_in(&mut del, &c.items, mate, s(1350)).await.unwrap();
+    let settle = {
+        let pool = pool.clone();
+        let c = c.clone();
+        tokio::spawn(async move { battle::settle_due_in(&pool, &c, s(1400), Some(round)).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    del.commit().await.unwrap();
+    tokio::time::timeout(limit, settle).await.expect("no deadlock").unwrap().unwrap();
+    assert_eq!(drop_state(&pool, w, &k2).await.0, "confirmed");
+    assert_eq!(trades(&pool, w).await[1], ("refused".into(), Some("pilot_deleted".into()), 0, 1));
+    assert_eq!((acct(&pool, w).await[0], acct(&pool, mate).await[0]), (1, 0));
+
+    // 3. One battle fails (here: its rows are locked past the lock timeout),
+    //    the next one is still settled in the same run.
+    let (k3, k4) = (key(), key());
+    for (kk, map, at) in [(&k3, 1i16, s(2000)), (&k4, 2, s(2010))] {
+        for p in [w, l] {
+            claim(&pool, p, kk, at - Duration::seconds(100)).await;
+        }
+        report(&pool, (round, 3, map), w, "hsd", true, at, kk).await;
+        report(&pool, (round, 3, map), l, "prf", false, at, kk).await;
+    }
+    let mut block = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM gateway_result WHERE lobby_key = $1 FOR UPDATE").bind(k3.to_vec()).execute(&mut *block).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET lock_timeout = '300ms'").execute(&mut *conn).await.unwrap();
+    let n = battle::settle_due_on(&mut conn, &c, s(2400), Some(round)).await.unwrap();
+    sqlx::query("RESET lock_timeout").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    drop(block);
+    let settled = |kk: [u8; 16]| {
+        let pool = pool.clone();
+        async move {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM battle WHERE lobby_key = $1 AND settled_at IS NOT NULL")
+                .bind(kk.to_vec())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            n
+        }
+    };
+    assert_eq!(settled(k4).await, 1, "the battle after the failing one is settled");
+    assert!(n >= 1);
+    battle::settle_due_in(&pool, &c, s(2500), Some(round)).await.unwrap();
+    assert_eq!(settled(k3).await, 1, "and the failing one at the next run");
+}
+
+/// K1 + K4: a new pilot refuses the old pilot's open roll, drop and
+/// hand-over; the sweep closes expired rolls (the pilot may roll again) and
+/// checks a stored record that waited, without a further save.
+#[tokio::test]
+async fn db_w932_new_pilot_and_sweep() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (a, b) = (pl(round, 81), pl(round, 82));
+    let c = checks(Mode::Enforce);
+    account(&pool, a, "hsd", &pilot(&[])).await;
+    account(&pool, b, "hsd", &pilot(&[])).await;
+    use items::RollRefusal::*;
+
+    // K1: A rolls a hit and hands it over, then starts a new pilot.
+    let k = key();
+    claim(&pool, a, &k, s(-100)).await;
+    assert_eq!(roll(&pool, &c.items, a, &k, s(0), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    assert_eq!(trade(&pool, &c.items, true, (a, &pilot(&[])), (b, &pilot(&[(0, 1)])), s(5)).await, Ok(()));
+    let data = [0u8; crate::command::PILOT_DATA_LENGTH as usize];
+    items::check_new_pilot(&pool, &c.items, a, Faction::Hsd, data).await.unwrap();
+    assert_eq!(drop_state(&pool, a, &k).await.1.as_deref(), Some("new_pilot"));
+    assert_eq!(trades(&pool, a).await, vec![("refused".into(), Some("new_pilot".into()), 0, 1)]);
+    assert_eq!(roll(&pool, &c.items, a, &k, s(10), (round, 2), &[0, 0]).await, RollOutcome::Refused(Settled), "the old roll is closed");
+
+    // Expiry: B's roll never gets a battle; the sweep closes it and refuses the drop.
+    let k2 = key();
+    claim(&pool, b, &k2, s(-100)).await;
+    assert_eq!(roll(&pool, &c.items, b, &k2, s(0), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    let k3 = key();
+    claim(&pool, b, &k3, s(200)).await;
+    assert_eq!(roll(&pool, &c.items, b, &k3, s(300), (round, 2), &[0, 0]).await, RollOutcome::Refused(OpenRoll));
+    let late = s(items::ROLL_OPEN_SECS + 1);
+    let sw = items::sweep_on(&mut pool.acquire().await.unwrap(), &c.items, late).await.unwrap();
+    assert!(sw.rolls_closed >= 1 && sw.drops_refused >= 1);
+    assert_eq!(drop_state(&pool, b, &k2).await.1.as_deref(), Some("expired"));
+    assert_eq!(roll(&pool, &c.items, b, &k3, late, (round, 2), &[255, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+
+    // K4: a save that waited is checked by the sweep (no further save).
+    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(b).bind(pilot(&[(0, 1), (3, 2)])).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE item_account SET pending = true WHERE player_id = $1").bind(b).execute(&pool).await.unwrap();
+    // B's drop of k3 is open: as long as he has no battle pending the check runs.
+    let sw = items::sweep_on(&mut pool.acquire().await.unwrap(), &c.items, late + Duration::seconds(10)).await.unwrap();
+    assert!(sw.rechecked >= 1);
+    assert_eq!(stored(&pool, b).await[3], 0, "corrected without a further save");
+    let pending: bool = sqlx::query_scalar("SELECT pending FROM item_account WHERE player_id = $1").bind(b).fetch_one(&pool).await.unwrap();
+    assert!(!pending);
 }

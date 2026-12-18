@@ -55,6 +55,7 @@
 
 use super::checks::{self, Mode};
 use super::public::TURNS_PER_ROUND;
+use crate::client::Faction;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -200,13 +201,51 @@ fn values_text(over: &[(usize, i16, i16)]) -> String {
 
 // ---- Roll (extension channel) ----------------------------------------------
 
+/// A roll is open this long: the game reports within seconds of the mission
+/// end and the battle settles a match window after its first report. A roll
+/// whose battle never formed expires then (its drop is refused, the pilot
+/// can roll again).
+pub const ROLL_OPEN_SECS: i64 = 15 * 60;
+/// The earliest roll after the key claim. The game claims the key at the
+/// mission start and asks for the roll at its end (security review W932 M1).
+pub const ROLL_MIN_CLAIM_AGE_SECS: i64 = 60;
+
+/// Why a roll is refused (security review W932 M1). Every refusal is final
+/// for the mission: the game gets no item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollRefusal {
+    /// The key is not the pilot's newest claim within the sortie window.
+    NotClaimed,
+    /// The claim is younger than [`ROLL_MIN_CLAIM_AGE_SECS`].
+    TooEarly,
+    /// A battle with the key is settled already, or the pilot's roll of it
+    /// is closed or expired: a key never carries a drop again.
+    Settled,
+    /// The pilot's roll or a battle of the key belongs to another turn.
+    Stale,
+    /// The pilot has another open roll.
+    OpenRoll,
+}
+
+impl RollRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RollRefusal::NotClaimed => "not_claimed",
+            RollRefusal::TooEarly => "too_early",
+            RollRefusal::Settled => "settled",
+            RollRefusal::Stale => "stale",
+            RollRefusal::OpenRoll => "open_roll",
+        }
+    }
+}
+
 /// The answer to a roll request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollOutcome {
     /// No `[item_drops]`, or no campaign clock.
     Unavailable,
-    /// The key is not the pilot's newest claim within the sortie window.
-    NotClaimed,
+    /// Refused, see [`RollRefusal`].
+    Refused(RollRefusal),
     /// Rolled: the pilot's item on a hit (`None`: no hit, or no item in the
     /// pool of the tier).
     Rolled { item: Option<u16>, tier: i16 },
@@ -218,8 +257,19 @@ fn random_u32() -> Result<u32, sqlx::Error> {
     Ok(u32::from_le_bytes(b))
 }
 
-/// A pilot asks for the roll of the battle with `key` (see the module
-/// documentation). The same key always returns the same answer.
+/// The time before which a roll or a drop is no longer open.
+fn open_since(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::seconds(ROLL_OPEN_SECS)
+}
+
+/// The campaign clock `(round, turn)`, None without one.
+async fn clock(conn: &mut PgConnection) -> Result<Option<(i16, i16)>, sqlx::Error> {
+    sqlx::query_as("SELECT round, turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_optional(&mut *conn).await
+}
+
+/// A pilot asks, at the end of his mission, for the roll of the battle with
+/// `key` (see the module documentation). While the roll is open the same key
+/// gets the same answer.
 pub async fn roll(pool: &PgPool, c: &ItemDrops, player: Uuid, key: &[u8], now: DateTime<Utc>) -> Result<RollOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let r = roll_in(&mut tx, c, player, key, now, &mut || random_u32()).await?;
@@ -239,15 +289,18 @@ pub async fn roll_in(
     if !c.enabled {
         return Ok(RollOutcome::Unavailable);
     }
-    let Some((round, turn)): Option<(i16, i16)> =
-        sqlx::query_as("SELECT round, turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_optional(&mut *conn).await?
-    else {
-        return Ok(RollOutcome::Unavailable);
-    };
-    roll_at(conn, c, player, key, now, (round, turn), random).await
+    let Some(at) = clock(conn).await? else { return Ok(RollOutcome::Unavailable) };
+    roll_at(conn, c, player, key, now, at, random).await
 }
 
 /// [`roll_in`] in a given round and turn (the campaign clock; tests).
+///
+/// Security review W932 M1: the hit belongs to the pilot and his battle. One
+/// roll per pilot and key, asked at the end of the mission: the key must be
+/// his newest claim and at least [`ROLL_MIN_CLAIM_AGE_SECS`] old, no battle
+/// with the key may be settled or belong to another turn, and the pilot may
+/// have no other open roll (a refused or lost roll is not replaced by a new
+/// key). Asking again while the roll is open returns the stored answer.
 pub async fn roll_at(
     conn: &mut PgConnection,
     c: &ItemDrops,
@@ -257,13 +310,14 @@ pub async fn roll_at(
     (round, turn): (i16, i16),
     random: &mut (dyn FnMut() -> Result<u32, sqlx::Error> + Send),
 ) -> Result<RollOutcome, sqlx::Error> {
+    use RollOutcome::Refused;
     if !c.enabled {
         return Ok(RollOutcome::Unavailable);
     }
     super::hangar::lock_pilot(conn, player).await?;
     // The newest claim of the pilot (the key his result will carry).
-    let newest: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT lobby_key FROM lobby_key_claim WHERE player_id = $1 AND at > $2 - make_interval(mins => $3) AND at <= $2
+    let newest: Option<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT lobby_key, at FROM lobby_key_claim WHERE player_id = $1 AND at > $2 - make_interval(mins => $3) AND at <= $2
          ORDER BY at DESC, claim_id DESC LIMIT 1",
     )
     .bind(player)
@@ -271,55 +325,101 @@ pub async fn roll_at(
     .bind(crate::core_api::gateway::SORTIE_WINDOW_MINUTES)
     .fetch_optional(&mut *conn)
     .await?;
-    if newest.as_deref() != Some(key) {
-        return Ok(RollOutcome::NotClaimed);
-    }
+    let Some((_, claimed_at)) = newest.filter(|(k, _)| k.as_slice() == key) else {
+        return Ok(Refused(RollRefusal::NotClaimed));
+    };
     if turn < 1 {
         return Ok(RollOutcome::Unavailable);
     }
-    // One roll per key; the first asker's roll stands (all pilots of the key
-    // see the same, also under concurrency: ON CONFLICT DO NOTHING).
-    let byte = (random()? & 0xFF) as u8;
-    sqlx::query(
-        "INSERT INTO item_roll (lobby_key, round, turn, tier, hit, rolled_at) VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (lobby_key) DO NOTHING",
+    // The pilot's roll of this key: the stored answer while it is open.
+    let own: Option<(i16, i16, i16, bool, bool)> = sqlx::query_as(
+        "SELECT round, turn, tier, hit, closed_at IS NOT NULL OR rolled_at <= $3 FROM item_roll WHERE player_id = $1 AND lobby_key = $2",
+    )
+    .bind(player)
+    .bind(key)
+    .bind(open_since(now))
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((r_round, r_turn, tier, hit, closed)) = own {
+        if closed {
+            return Ok(Refused(RollRefusal::Settled));
+        }
+        if (r_round, r_turn) != (round, turn) {
+            return Ok(Refused(RollRefusal::Stale));
+        }
+        let item: Option<i16> = if hit {
+            sqlx::query_scalar("SELECT item FROM item_drop WHERE player_id = $1 AND lobby_key = $2")
+                .bind(player)
+                .bind(key)
+                .fetch_optional(&mut *conn)
+                .await?
+        } else {
+            None
+        };
+        return Ok(RollOutcome::Rolled { item: item.map(|i| i as u16), tier });
+    }
+    if now - claimed_at < chrono::Duration::seconds(ROLL_MIN_CLAIM_AGE_SECS) {
+        return Ok(Refused(RollRefusal::TooEarly));
+    }
+    // The battles of the key: none settled, none of another turn; and no
+    // roll of the key was closed by a settlement.
+    let (settled, other_turn): (bool, bool) = sqlx::query_as(
+        "SELECT coalesce(bool_or(settled_at IS NOT NULL), false)
+                OR EXISTS (SELECT 1 FROM item_roll WHERE lobby_key = $1 AND battle_id IS NOT NULL),
+                coalesce(bool_or(round <> $2 OR turn <> $3), false)
+         FROM battle WHERE lobby_key = $1",
     )
     .bind(key)
     .bind(round)
     .bind(turn)
-    .bind(tier_of(turn))
-    .bind(c.hits(byte))
-    .bind(now)
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
-    let (r_round, r_turn, tier, hit): (i16, i16, i16, bool) =
-        sqlx::query_as("SELECT round, turn, tier, hit FROM item_roll WHERE lobby_key = $1").bind(key).fetch_one(&mut *conn).await?;
-    if !hit {
-        return Ok(RollOutcome::Rolled { item: None, tier });
+    if settled {
+        return Ok(Refused(RollRefusal::Settled));
     }
-    let existing: Option<i16> = sqlx::query_scalar("SELECT item FROM item_drop WHERE player_id = $1 AND lobby_key = $2")
+    if other_turn {
+        return Ok(Refused(RollRefusal::Stale));
+    }
+    // At most one open roll per pilot.
+    let open: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_roll WHERE player_id = $1 AND closed_at IS NULL AND rolled_at > $2)")
         .bind(player)
-        .bind(key)
-        .fetch_optional(&mut *conn)
+        .bind(open_since(now))
+        .fetch_one(&mut *conn)
         .await?;
-    if let Some(item) = existing {
-        return Ok(RollOutcome::Rolled { item: Some(item as u16), tier });
+    if open {
+        return Ok(Refused(RollRefusal::OpenRoll));
     }
-    let Some(item) = c.pick(tier, random()?) else { return Ok(RollOutcome::Rolled { item: None, tier }) };
+    let tier = tier_of(turn);
+    let hit = c.hits((random()? & 0xFF) as u8);
+    let item = if hit { c.pick(tier, random()?) } else { None };
     sqlx::query(
-        "INSERT INTO item_drop (season_id, round, turn, tier, lobby_key, player_id, item, rolled_at)
-         VALUES ((SELECT season_id FROM \"round\" WHERE round = $1), $1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO item_roll (player_id, lobby_key, round, turn, tier, hit, rolled_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
-    .bind(r_round)
-    .bind(r_turn)
-    .bind(tier)
-    .bind(key)
     .bind(player)
-    .bind(item as i16)
+    .bind(key)
+    .bind(round)
+    .bind(turn)
+    .bind(tier)
+    .bind(item.is_some())
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    Ok(RollOutcome::Rolled { item: Some(item), tier })
+    if let Some(item) = item {
+        sqlx::query(
+            "INSERT INTO item_drop (season_id, round, turn, tier, lobby_key, player_id, item, rolled_at)
+             VALUES ((SELECT season_id FROM \"round\" WHERE round = $1), $1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(round)
+        .bind(turn)
+        .bind(tier)
+        .bind(key)
+        .bind(player)
+        .bind(item as i16)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(RollOutcome::Rolled { item, tier })
 }
 
 // ---- Settlement --------------------------------------------------------------
@@ -335,6 +435,10 @@ pub struct SettledReport {
 /// Settle the drops of a battle (called from the battle settlement, in its
 /// transaction, after the pilots' locks are taken by the pay booking).
 /// `scored`: the battle outcome is `scored`; `reports`: every user report.
+///
+/// Every roll of the battle's key is closed: the key never rolls or drops
+/// again (W932 M1). A drop counts only in the turn it was rolled in and
+/// while it is open.
 pub async fn settle_battle(
     conn: &mut PgConnection,
     c: &ItemDrops,
@@ -346,6 +450,11 @@ pub async fn settle_battle(
     if !c.enabled {
         return Ok(());
     }
+    let Some((b_round, b_turn, key)): Option<(i16, i16, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT round, turn, lobby_key FROM battle WHERE battle_id = $1").bind(battle_id).fetch_optional(&mut *conn).await?
+    else {
+        return Ok(());
+    };
     // Every reporter's lock, sorted (no cycle with a trade; the pay booking
     // took them already when the supply point account is kept).
     let mut ids: Vec<Uuid> = reports.iter().map(|r| r.player_id).collect();
@@ -354,16 +463,18 @@ pub async fn settle_battle(
     for id in &ids {
         super::hangar::lock_pilot(conn, *id).await?;
     }
-    let drops: Vec<(i64, Uuid, i16)> = sqlx::query_as(
-        "SELECT d.drop_id, d.player_id, d.item FROM item_drop d JOIN battle b ON b.lobby_key = d.lobby_key
-         WHERE b.battle_id = $1 AND d.state = 'rolled' ORDER BY d.player_id FOR UPDATE OF d",
+    let drops: Vec<(i64, Uuid, i16, i16, i16, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT drop_id, player_id, item, round, turn, rolled_at FROM item_drop
+         WHERE lobby_key = $1 AND state = 'rolled' ORDER BY player_id FOR UPDATE",
     )
-    .bind(battle_id)
+    .bind(&key)
     .fetch_all(&mut *conn)
     .await?;
-    for (drop_id, player, item) in drops {
+    for (drop_id, player, item, d_round, d_turn, rolled_at) in drops {
         let report = reports.iter().find(|r| r.player_id == player);
         let reason = match report {
+            _ if (d_round, d_turn) != (b_round, b_turn) => Some("stale_roll"),
+            _ if rolled_at <= open_since(now) => Some("expired"),
             None => Some("no_report"),
             Some(_) if !scored => Some("not_scored"),
             Some(r) if !r.won => Some("not_won"),
@@ -379,6 +490,7 @@ pub async fn settle_battle(
         .bind(now)
         .execute(&mut *conn)
         .await?;
+        // Only a reporter (locked above) is ever credited.
         if reason.is_none() {
             let mut a = account_of(conn, player).await?;
             let i = item as usize;
@@ -386,10 +498,16 @@ pub async fn settle_battle(
             store(conn, player, &a).await?;
         }
     }
+    sqlx::query("UPDATE item_roll SET closed_at = $2, battle_id = $3 WHERE lobby_key = $1 AND closed_at IS NULL")
+        .bind(&key)
+        .bind(now)
+        .bind(battle_id)
+        .execute(&mut *conn)
+        .await?;
     // Items the reporters handed over in a trade before this settlement
-    // (I6): they move now, or are refused with a refused drop. Only the
-    // receivers' accounts are touched (no pilot lock out of order); their
-    // stored records are checked at their next save.
+    // (I6): they move now, or are refused with a refused drop, as far as
+    // the receiver's lock is free (W932 S2: try-lock, never a wait out of
+    // order); a trade whose receiver is busy stays open for the sweep.
     for &player in &ids {
         resolve_trades_of_giver(conn, c, player, now).await?;
     }
@@ -403,10 +521,10 @@ pub async fn settle_battle(
 /// A save of `player` waited (`pending`) and nothing holds it any more: check
 /// the stored record now (`force`: also without a waiting save, after a trade
 /// of his was resolved). Under the player's lock.
-async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: DateTime<Utc>, force: bool) -> Result<(), sqlx::Error> {
+async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: DateTime<Utc>, force: bool) -> Result<bool, sqlx::Error> {
     let a = account_of(conn, player).await?;
     if !(a.pending || force) || waits(conn, player, now).await? {
-        return Ok(());
+        return Ok(false);
     }
     let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 AND pilot IS NOT NULL")
         .bind(player)
@@ -417,7 +535,8 @@ async fn recheck(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: Date
     if let Some(reported) = stored.as_deref().and_then(items_of) {
         compare(conn, c, player, &mut a, &reported).await?;
     }
-    store(conn, player, &a).await
+    store(conn, player, &a).await?;
+    Ok(true)
 }
 
 /// Whether a check of the pilot's stored record has to wait: a battle of his
@@ -464,6 +583,13 @@ struct Account {
 /// The pilot's account (all 0 when missing: a pilot starts without items in
 /// the campaign, `FUN_00126E30` gives 99 only outside it). Under his lock.
 async fn account_of(conn: &mut PgConnection, player: Uuid) -> Result<Account, sqlx::Error> {
+    // W932 K3: the row exists before it is locked, so two writers of a
+    // pilot without one cannot overwrite each other.
+    sqlx::query("INSERT INTO item_account (player_id, items) VALUES ($1, $2) ON CONFLICT (player_id) DO NOTHING")
+        .bind(player)
+        .bind(vec![0i16; ITEM_COUNT])
+        .execute(&mut *conn)
+        .await?;
     let row: Option<(Vec<i16>, bool)> = sqlx::query_as("SELECT items, pending FROM item_account WHERE player_id = $1 FOR UPDATE")
         .bind(player)
         .fetch_optional(&mut *conn)
@@ -574,19 +700,31 @@ pub async fn check_save(pool: &PgPool, c: &ItemDrops, player: Uuid, pilot: &[u8]
 
 /// A new pilot (NewUserInfo): no items (the game creates a campaign pilot
 /// without, decision §7.4: a dead pilot's items are gone). Sets the account
-/// to 0 and returns the record to store (counters 0 in `enforce`).
+/// to 0, refuses what the old pilot still had open (rolls, drops, hand-overs;
+/// W932 K1), records the side of the new pilot (S1, no lock) and returns the
+/// record to store (counters 0 in `enforce`).
 pub async fn check_new_pilot(
     pool: &PgPool,
     c: &ItemDrops,
     player: Uuid,
+    faction: Faction,
     mut pilot: crate::core_api::PilotData,
 ) -> Result<crate::core_api::PilotData, sqlx::Error> {
     if !c.enabled {
         return Ok(pilot);
     }
+    let now = Utc::now();
     let mut tx = pool.begin().await?;
     super::hangar::lock_pilot(&mut tx, player).await?;
-    reset_in(&mut tx, player).await?;
+    forget_in(&mut tx, player, now, "new_pilot").await?;
+    sqlx::query(
+        "INSERT INTO item_side (player_id, faction) VALUES ($1, $2)
+         ON CONFLICT (player_id) DO UPDATE SET faction = excluded.faction, changed_round = NULL, changed_turn = NULL, changed_at = NULL",
+    )
+    .bind(player)
+    .bind(faction as u8 as i16)
+    .execute(&mut *tx)
+    .await?;
     if c.mode != Mode::Off
         && let Some(reported) = items_of(&pilot)
     {
@@ -603,40 +741,55 @@ pub async fn check_new_pilot(
 }
 
 /// The pilot was deleted (DelUserInfo: death or a new start): his items are
-/// gone (decision §7.4), and so are his drops of battles not settled yet.
-pub async fn pilot_deleted(pool: &PgPool, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+/// gone (decision §7.4), and so are his open rolls, his drops of battles not
+/// settled yet and his hand-overs that wait. In the deletion's transaction,
+/// which took the pilot's lock first (W932 S2: one transaction, the lock
+/// order of every account change).
+pub async fn pilot_deleted_in(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     if !c.enabled {
         return Ok(());
     }
+    super::hangar::lock_pilot(conn, player).await?;
+    forget_in(conn, player, now, "pilot_deleted").await
+}
+
+/// [`pilot_deleted_in`] in its own transaction (tests).
+pub async fn pilot_deleted(pool: &PgPool, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    super::hangar::lock_pilot(&mut tx, player).await?;
-    reset_in(&mut tx, player).await?;
-    sqlx::query("UPDATE item_drop SET state = 'refused', reason = 'pilot_deleted', settled_at = $2 WHERE player_id = $1 AND state = 'rolled'")
+    pilot_deleted_in(&mut tx, c, player, now).await?;
+    tx.commit().await
+}
+
+/// Account to 0; open rolls closed, drops not settled and waiting
+/// hand-overs refused with `reason`. Under the pilot's lock. A waiting
+/// hand-over of another giver is only marked: nothing moves, the giver keeps
+/// his account (it never left it).
+async fn forget_in(conn: &mut PgConnection, player: Uuid, now: DateTime<Utc>, reason: &str) -> Result<(), sqlx::Error> {
+    reset_in(conn, player).await?;
+    sqlx::query("UPDATE item_roll SET closed_at = $2 WHERE player_id = $1 AND closed_at IS NULL")
         .bind(player)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    // His trades that wait: nothing moves to or from a deleted pilot.
+    sqlx::query("UPDATE item_drop SET state = 'refused', reason = $3, settled_at = $2 WHERE player_id = $1 AND state = 'rolled'")
+        .bind(player)
+        .bind(now)
+        .bind(reason)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query(
-        "UPDATE item_trade SET state = 'refused', reason = 'pilot_deleted', settled_at = $2
+        "UPDATE item_trade SET state = 'refused', reason = $3, settled_at = $2
          WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1)",
     )
     .bind(player)
     .bind(now)
-    .execute(&mut *tx)
+    .bind(reason)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 // ---- Trade (I6) ----------------------------------------------------------------
-
-/// How long a drop not settled yet can still be confirmed: a result comes
-/// within the sortie window, the battle settles a match window later.
-fn rolled_open_since(now: DateTime<Utc>) -> DateTime<Utc> {
-    now - chrono::Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES))
-        - chrono::Duration::seconds(super::public::MATCH_WINDOW_SECS + super::battle::SETTLE_GRACE_SECS)
-}
 
 /// A trade refused in `enforce`: the caller drops its transaction (nothing
 /// is stored) and writes the audit row afterwards ([`TradeRefused::audit`]).
@@ -652,6 +805,7 @@ impl TradeRefused {
     pub fn wire(&self) -> &'static str {
         match self.reason {
             "other_side" => "item_other_side",
+            "side_change" => "item_side_change",
             _ => "item_not_owned",
         }
     }
@@ -734,8 +888,24 @@ pub async fn credit_trade(
     acc[first] = account_of(conn, ids[first]).await?;
     acc[1 - first] = account_of(conn, ids[1 - first]).await?;
 
+    // W932 S1: no items to or from a pilot who changed sides in this or the
+    // last turn (his items stay with him, like in the game).
+    let mut side_locked = None;
+    if !moves.is_empty() {
+        for k in [first, 1 - first] {
+            if side_locked.is_none() && side_change_locked(conn, ids[k]).await? {
+                side_locked = Some(ids[k]);
+            }
+        }
+    }
     if !moves.is_empty() && !same_side {
         let refused = TradeRefused { reason: "other_side", player: ids[moves[0].0], values: values_text(&[]) };
+        if enforce {
+            return Ok(Err(refused));
+        }
+        refused.audit_in(conn, c).await?;
+    } else if let Some(player) = side_locked {
+        let refused = TradeRefused { reason: "side_change", player, values: values_text(&[]) };
         if enforce {
             return Ok(Err(refused));
         }
@@ -752,7 +922,7 @@ pub async fn credit_trade(
             )
             .bind(ids[g])
             .bind(i as i16)
-            .bind(rolled_open_since(now))
+            .bind(open_since(now))
             .fetch_one(&mut *conn)
             .await?;
             let wait = short.min(open.clamp(0, i64::from(ITEM_MAX)) as i16);
@@ -812,9 +982,12 @@ async fn trade_row(conn: &mut PgConnection, giver: Uuid, receiver: Uuid, item: u
 
 /// Move the waiting trades of `giver` whose drops are settled (or can no
 /// longer be): what his account covers now moves to the receiver, the rest
-/// is refused. Touches the receivers' accounts only (their records are
-/// checked at their next save). Under the giver's lock.
-async fn resolve_trades_of_giver(conn: &mut PgConnection, c: &ItemDrops, giver: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+/// is refused. Under the giver's lock. A receiver's lock is only tried (W932
+/// S2: never a wait out of the sorted order, e.g. against a deletion or a
+/// trade of the receiver); a trade whose receiver is busy stays open for the
+/// next save or [`sweep_on`]. A receiver whose account changed gets his
+/// stored record checked again (`pending`, [`sweep_on`]).
+async fn resolve_trades_of_giver(conn: &mut PgConnection, c: &ItemDrops, giver: Uuid, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
     let waiting: Vec<(i64, Uuid, i16, i16)> = sqlx::query_as(
         "SELECT t.trade_id, t.receiver_id, t.item, t.amount FROM item_trade t
          WHERE t.giver_id = $1 AND t.state = 'pending'
@@ -823,23 +996,29 @@ async fn resolve_trades_of_giver(conn: &mut PgConnection, c: &ItemDrops, giver: 
          ORDER BY t.trade_id FOR UPDATE",
     )
     .bind(giver)
-    .bind(rolled_open_since(now))
+    .bind(open_since(now))
     .fetch_all(&mut *conn)
     .await?;
+    let mut done = 0;
     for (trade_id, receiver, item, amount) in waiting {
+        if !super::hangar::try_lock_pilot(conn, receiver).await? {
+            continue;
+        }
         let i = item as usize;
         let mut g = account_of(conn, giver).await?;
+        let mut r = account_of(conn, receiver).await?;
         let moved = amount.min(g.items[i]);
         if moved > 0 {
-            let mut r = account_of(conn, receiver).await?;
             g.items[i] -= moved;
             r.items[i] = (r.items[i] + moved).min(ITEM_MAX);
             store(conn, giver, &g).await?;
-            store(conn, receiver, &r).await?;
             checks::audit(conn, c.mode, "item_trade", receiver, format!("item {i} received {moved}")).await?;
         } else {
             checks::audit_once(conn, c.mode, "item_trade_refused", giver, "drop_refused", values_text(&[(i, amount, 0)])).await?;
         }
+        // The receiver's record showed the waiting amount: check it again.
+        r.pending = true;
+        store(conn, receiver, &r).await?;
         sqlx::query(
             "UPDATE item_trade SET state = CASE WHEN $2 > 0 THEN 'applied' ELSE 'refused' END, amount = CASE WHEN $2 > 0 THEN $2 ELSE amount END,
                  reason = CASE WHEN $2 = 0 THEN 'drop_refused' WHEN $2 < amount THEN 'short' END, settled_at = $3
@@ -850,35 +1029,203 @@ async fn resolve_trades_of_giver(conn: &mut PgConnection, c: &ItemDrops, giver: 
         .bind(now)
         .execute(&mut *conn)
         .await?;
+        done += 1;
     }
-    Ok(())
+    Ok(done)
 }
 
-/// Before a save of `player`: resolve the waiting trades he is part of, each
-/// in its own transaction under both pilots' locks (sorted, like a trade),
-/// and check both stored records that waited for it.
+/// Resolve the waiting trades of `giver` (to anyone; `receiver` is the
+/// partner whose lock is taken too) in its own transaction, both locks
+/// sorted like a trade, and check both stored records.
+async fn resolve_pair(conn: &mut PgConnection, c: &ItemDrops, giver: Uuid, receiver: Uuid, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let mut both = [giver, receiver];
+    both.sort();
+    super::hangar::lock_pilot(&mut tx, both[0]).await?;
+    super::hangar::lock_pilot(&mut tx, both[1]).await?;
+    let n = resolve_trades_of_giver(&mut tx, c, giver, now).await?;
+    if c.mode != Mode::Off {
+        for p in both {
+            recheck(&mut tx, c, p, now, true).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(n)
+}
+
+/// Before a save of `player`: resolve the waiting trades he is part of.
 async fn resolve_trades_of(pool: &PgPool, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
     let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT DISTINCT giver_id, receiver_id FROM item_trade WHERE state = 'pending' AND (giver_id = $1 OR receiver_id = $1)",
     )
     .bind(player)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for (giver, receiver) in pairs {
-        let mut tx = pool.begin().await?;
-        let mut both = [giver, receiver];
-        both.sort();
-        super::hangar::lock_pilot(&mut tx, both[0]).await?;
-        super::hangar::lock_pilot(&mut tx, both[1]).await?;
-        resolve_trades_of_giver(&mut tx, c, giver, now).await?;
-        if c.mode != Mode::Off {
-            for p in both {
-                recheck(&mut tx, c, p, now, true).await?;
-            }
-        }
-        tx.commit().await?;
+        resolve_pair(&mut conn, c, giver, receiver, now).await?;
     }
     Ok(())
+}
+
+// ---- Side change (W932 S1) -------------------------------------------------------
+
+/// Turn index of `(round, turn)`, increasing over rounds.
+fn turn_index(round: i16, turn: i16) -> i32 {
+    i32::from(round) * i32::from(TURNS_PER_ROUND) + i32::from(turn)
+}
+
+/// The pilot chose a side (SetUserFaction; a new pilot: [`check_new_pilot`]).
+/// A change between two real sides (also back after a round start, which
+/// clears every side) is recorded with the campaign clock: until the end of
+/// the next turn the pilot can neither give nor receive items in a trade
+/// ([`credit_trade`]). His items stay with him (like in the game). In the
+/// caller's transaction.
+pub async fn side_changed_in(conn: &mut PgConnection, c: &ItemDrops, player: Uuid, faction: Faction, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    if !c.enabled || matches!(faction, Faction::None) {
+        return Ok(());
+    }
+    let f = faction as u8 as i16;
+    let at = clock(conn).await?;
+    sqlx::query(
+        "INSERT INTO item_side AS s (player_id, faction) VALUES ($1, $2)
+         ON CONFLICT (player_id) DO UPDATE SET faction = excluded.faction,
+             changed_round = CASE WHEN s.faction <> excluded.faction THEN $3 ELSE s.changed_round END,
+             changed_turn = CASE WHEN s.faction <> excluded.faction THEN $4 ELSE s.changed_turn END,
+             changed_at = CASE WHEN s.faction <> excluded.faction THEN $5 ELSE s.changed_at END",
+    )
+    .bind(player)
+    .bind(f)
+    .bind(at.map(|a| a.0))
+    .bind(at.map(|a| a.1))
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The pilot changed sides in the running or the last turn (item trade
+/// locked, W932 S1). A change without a clock locks until there is one.
+async fn side_change_locked(conn: &mut PgConnection, player: Uuid) -> Result<bool, sqlx::Error> {
+    let row: Option<(Option<i16>, Option<i16>, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT changed_round, changed_turn, changed_at FROM item_side WHERE player_id = $1")
+            .bind(player)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((round, turn, at)) = row else { return Ok(false) };
+    if at.is_none() {
+        return Ok(false);
+    }
+    let (Some(round), Some(turn)) = (round, turn) else { return Ok(true) };
+    let Some(now) = clock(conn).await? else { return Ok(true) };
+    Ok(turn_index(now.0, now.1) <= turn_index(round, turn) + 1)
+}
+
+// ---- Sweep (settlement loop) ----------------------------------------------------
+
+/// What one [`sweep_on`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sweep {
+    /// Rolls closed (expired, or their key's battle settled before them).
+    pub rolls_closed: usize,
+    /// Drops refused with them.
+    pub drops_refused: usize,
+    /// Waiting hand-overs resolved.
+    pub trades: usize,
+    /// Stored records checked again.
+    pub rechecked: usize,
+}
+
+/// Rows handled per step and sweep.
+const SWEEP_BATCH: i64 = 200;
+
+/// The item part of the settlement loop (W932 S2/K4), every tick:
+/// 1. rolls that expired, or whose key's battle settled before they came,
+///    are closed and their drops refused (`expired` / `late`);
+/// 2. waiting hand-overs whose drops are decided are resolved (a receiver
+///    that was busy at the settlement);
+/// 3. stored records that waited (`pending`) are checked once nothing holds
+///    them any more, also without a further save of the pilot (K4).
+///
+/// Each pilot in its own transaction (a savepoint when the connection is in
+/// one); an error of one pilot does not stop the others.
+pub async fn sweep_on(conn: &mut PgConnection, c: &ItemDrops, now: DateTime<Utc>) -> Result<Sweep, sqlx::Error> {
+    let mut out = Sweep::default();
+    if !c.enabled {
+        return Ok(out);
+    }
+    {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        // Expired, or the key's battle settled before the roll came (late).
+        out.drops_refused = sqlx::query(
+            "UPDATE item_drop SET state = 'refused', reason = CASE WHEN rolled_at <= $2 THEN 'expired' ELSE 'late' END, settled_at = $1
+             WHERE drop_id IN (SELECT x.drop_id FROM item_drop x WHERE x.state = 'rolled'
+                 AND (x.rolled_at <= $2 OR EXISTS (SELECT 1 FROM battle b WHERE b.lobby_key = x.lobby_key AND b.settled_at IS NOT NULL))
+                 LIMIT $3 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(now)
+        .bind(open_since(now))
+        .bind(SWEEP_BATCH)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as usize;
+        out.rolls_closed = sqlx::query(
+            "UPDATE item_roll SET closed_at = $1
+             WHERE roll_id IN (SELECT x.roll_id FROM item_roll x WHERE x.closed_at IS NULL
+                 AND (x.rolled_at <= $2 OR EXISTS (SELECT 1 FROM battle b WHERE b.lobby_key = x.lobby_key AND b.settled_at IS NOT NULL))
+                 LIMIT $3 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(now)
+        .bind(open_since(now))
+        .bind(SWEEP_BATCH)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as usize;
+        tx.commit().await?;
+    }
+    let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT t.giver_id, t.receiver_id FROM item_trade t
+         WHERE t.state = 'pending'
+           AND NOT EXISTS (SELECT 1 FROM item_drop d WHERE d.player_id = t.giver_id AND d.item = t.item
+                           AND d.state = 'rolled' AND d.rolled_at > $1)
+         LIMIT $2",
+    )
+    .bind(open_since(now))
+    .bind(SWEEP_BATCH)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (giver, receiver) in pairs {
+        match resolve_pair(conn, c, giver, receiver, now).await {
+            Ok(n) => out.trades += n,
+            Err(e) => {
+                let _ = systemd_log!(3, "item sweep: hand-over: {}", e);
+            }
+        }
+    }
+    if c.mode != Mode::Off {
+        let waiting: Vec<Uuid> = sqlx::query_scalar("SELECT player_id FROM item_account WHERE pending ORDER BY updated_at LIMIT $1")
+            .bind(SWEEP_BATCH)
+            .fetch_all(&mut *conn)
+            .await?;
+        for player in waiting {
+            let r: Result<bool, sqlx::Error> = async {
+                let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+                super::hangar::lock_pilot(&mut tx, player).await?;
+                let done = recheck(&mut tx, c, player, now, false).await?;
+                tx.commit().await?;
+                Ok(done)
+            }
+            .await;
+            match r {
+                Ok(true) => out.rechecked += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = systemd_log!(3, "item sweep: recheck: {}", e);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn reset_in(conn: &mut PgConnection, player: Uuid) -> Result<(), sqlx::Error> {

@@ -226,7 +226,7 @@ impl ExtCore for SbCampaignCore {
         let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()").fetch_one(self.pool()).await?;
         Ok(match super::items::roll(self.pool(), c, pilot.player_id, &claim.key, now).await? {
             super::items::RollOutcome::Unavailable => ItemRollOutcome::Unavailable,
-            super::items::RollOutcome::NotClaimed => ItemRollOutcome::NotClaimed,
+            super::items::RollOutcome::Refused(why) => ItemRollOutcome::Refused(why.as_str()),
             super::items::RollOutcome::Rolled { item, tier } => ItemRollOutcome::Rolled { item, tier: tier.clamp(0, 255) as u8 },
         })
     }

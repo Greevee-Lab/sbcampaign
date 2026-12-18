@@ -408,7 +408,8 @@ fn w924_item_roll_frames() {
     use crate::core_api::ext::ItemRollOutcome as O;
     assert_eq!(item_roll_answer(O::Rolled { item: Some(4), tier: 2 }), Ok(vec![1, 0, 4, 2]));
     assert_eq!(item_roll_answer(O::Unavailable), Err(ErrorCode::Unavailable));
-    assert_eq!(item_roll_answer(O::NotClaimed), Err(ErrorCode::Refused));
+    assert_eq!(item_roll_answer(O::Refused("not_claimed")), Err(ErrorCode::Refused));
+    assert_eq!(item_roll_answer(O::Refused("open_roll")), Err(ErrorCode::Refused));
     // A whole frame round trip.
     let b = encode(FrameType::ItemRoll, 42, &[9u8; 16]);
     let (f, _) = decode(&b).unwrap().unwrap();

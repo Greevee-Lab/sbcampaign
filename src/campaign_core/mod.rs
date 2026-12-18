@@ -328,7 +328,7 @@ impl CampaignCore for SbCampaignCore {
         // W820 K02: a new pilot starts with the start value.
         let pilot_data = checks::check_new_pilot(&self.pool, checks::config(), client.xuid, pilot_data).await?;
         // W924 (K22): a new pilot has no items.
-        let pilot_data = items::check_new_pilot(&self.pool, &checks::config().items, client.xuid, pilot_data).await?;
+        let pilot_data = items::check_new_pilot(&self.pool, &checks::config().items, client.xuid, faction, pilot_data).await?;
         command::new_user_info(client, pilot_name, xlive_name, faction, pilot_data).await
     }
     async fn update_pilot(&self, client: &mut Client, pilot_data: PilotData) -> CommandResult {
@@ -340,10 +340,9 @@ impl CampaignCore for SbCampaignCore {
         Ok(tx)
     }
     async fn delete_pilot(&self, client: &mut Client) -> CommandResult {
-        let tx = command::del_user_info(client).await?;
-        // W924 (K22): a deleted pilot's items are gone (death, decision §7.4).
-        items::pilot_deleted(&self.pool, &checks::config().items, client.xuid, chrono::Utc::now()).await?;
-        Ok(tx)
+        // W924 (K22): a deleted pilot's items are gone (death, decision
+        // §7.4), in the deletion's transaction (command::del_user_info).
+        command::del_user_info(client).await
     }
     async fn set_faction(&self, client: &mut Client, faction: Faction) -> CommandResult {
         command::set_user_faction(client, faction).await

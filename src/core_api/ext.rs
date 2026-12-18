@@ -206,8 +206,9 @@ pub enum LobbyKeyOutcome {
 pub enum ItemRollOutcome {
     /// The campaign has no item drops (or no clock).
     Unavailable,
-    /// The key is not the pilot's newest claim.
-    NotClaimed,
+    /// Refused for this mission (W932 M1): `not_claimed` (not the newest
+    /// key), `too_early`, `settled`, `stale`, `open_roll`.
+    Refused(&'static str),
     /// Rolled: the pilot's item on a hit (`None`: no hit), the item tier.
     Rolled { item: Option<u16>, tier: u8 },
 }

@@ -553,6 +553,6 @@ pub fn item_roll_answer(o: ItemRollOutcome) -> Result<Vec<u8>, ErrorCode> {
     match o {
         ItemRollOutcome::Rolled { item, tier } => Ok(encode_item_roll_resp(item, tier)),
         ItemRollOutcome::Unavailable => Err(ErrorCode::Unavailable),
-        ItemRollOutcome::NotClaimed => Err(ErrorCode::Refused),
+        ItemRollOutcome::Refused(_) => Err(ErrorCode::Refused),
     }
 }

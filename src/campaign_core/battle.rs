@@ -355,8 +355,14 @@ pub async fn settle_due_on(conn: &mut PgConnection, c: &ServerChecks, now: DateT
     .await?;
     let mut settled = 0;
     for id in due {
-        if settle_one(conn, c, id, now).await? {
-            settled += 1;
+        // W932 S2: one battle's error (e.g. a deadlock abort) does not hold
+        // every battle after it until the next tick.
+        match settle_one(conn, c, id, now).await {
+            Ok(true) => settled += 1,
+            Ok(false) => {}
+            Err(e) => {
+                let _ = systemd_log!(3, "battle settlement: battle {}: {}", id, e);
+            }
         }
     }
     // W835 (K17): bot results without a battle, old unused plans.
@@ -379,6 +385,18 @@ pub async fn settle_loop(pool: PgPool, core: PgPool, cancel: tokio_util::sync::C
             _ = tick.tick() => {
                 if let Err(e) = settle_due(&pool, checks::config(), Utc::now()).await {
                     let _ = systemd_log!(3, "battle settlement: {}", e);
+                }
+                // W924 (K22), W932 S2/K4: expired rolls, hand-overs left
+                // open, stored records that waited for a settlement.
+                match pool.acquire().await {
+                    Ok(mut conn) => {
+                        if let Err(e) = super::items::sweep_on(&mut conn, &checks::config().items, Utc::now()).await {
+                            let _ = systemd_log!(3, "item sweep: {}", e);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = systemd_log!(3, "item sweep: {}", e);
+                    }
                 }
                 if let Err(e) = rate_due(&pool, &core, super::bot_strength::table()).await {
                     let _ = systemd_log!(3, "battle Elo: {}", e);
