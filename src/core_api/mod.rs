@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The core boundary (steelcore ADR-0001).
 //!
-//! Protocol code (the upstream listener today, gateways such as the Steelbound
-//! gateway next) talks to the campaign only through [`CampaignCore`]. The
+//! Protocol code (the upstream listener, the Steelbound gateway) talks to the
+//! campaign only through [`CampaignCore`]. The
 //! campaign logic and all database access live behind it, in
 //! [`crate::campaign_core`].
 //!
@@ -10,9 +10,9 @@
 //! touches the database: no `sqlx`, no `get_pool()`, no SQL text. A unit test
 //! (`rules::new_code_has_no_sql`) enforces this for every new source file.
 //!
-//! In this version the boundary is an in-process Rust trait. Its methods follow
-//! the command groups of the original protocol one to one, so a later network
-//! API (`steelcore.v1`) can expose the same calls without changing either side.
+//! The boundary is an in-process Rust trait. Its methods follow the command
+//! groups of the original protocol one to one; the network API (`steelcore.v1`,
+//! [`net`]) exposes the core calls without changing either side.
 //!
 //! Session state: the methods take the connected client (`&mut Client`) as the
 //! session handle. The core reads `xuid` (the player_id), `faction` and

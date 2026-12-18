@@ -47,8 +47,8 @@ pub struct Limits {
     pub prelude_timeout: Duration,
     pub connection_lifetime: Duration,
     pub plausibility: Plausibility,
-    /// W824: extension requests (bot plan, bot result, side counts) per
-    /// identity: sustained per second, burst.
+    /// W824: extension requests (bot plan, bot result, side counts, lobby
+    /// key, item roll) per identity: sustained per second, burst.
     pub identity_ext_rate: f64,
     pub identity_ext_burst: f64,
     /// W824: extension frames per connection (W835, review M3: 4; the host

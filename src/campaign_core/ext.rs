@@ -122,8 +122,8 @@ pub fn plan_request(host: &ResolvedIdentity, req: &BotPlanRequest) -> Option<bot
 /// (`bot_result`, reason `map`), so a plan reused across a map change in the
 /// lobby could never be counted. Another map is another battle like another
 /// VT or slot count: a new plan that supersedes the open one, and asking for
-/// the old map again reopens the old plan. The gateway bounds the map to
-/// `max_map` (0..=3), plans stay limited per identity (1/30 s) with one open
+/// the old map again reopens the old plan. The gateway bounds the map to the
+/// maps of the turn (`[public] map_base ..= +2`, W862), plans stay limited per identity (1/30 s) with one open
 /// plan per host and turn, and every plan needs the minimum mission time.
 pub fn request_key(host: Uuid, map: u8, req: &bot_plan::BotPlanRequest) -> String {
     let mut h = Sha256::new();

@@ -55,9 +55,6 @@ pub struct ResultRecord {
     pub lobby_key: [u8; crate::core_api::ext::LOBBY_KEY_LEN],
 }
 
-/// One row of the write audit. Who (identity, player), which command, when
-/// (set by the store), how it ended. Never contents: no names, no pilot data,
-/// no points.
 /// W531: a result is linked to a sortie of at most this age. A campaign
 /// mission lasts at most 60 minutes after the sortie (mission clock 60:00);
 /// the rest is headroom for the debriefing and slow reports. An older open
@@ -76,6 +73,9 @@ pub struct SortieRecord {
     pub vts: Vec<(u16, u32)>,
 }
 
+/// One row of the write audit. Who (identity, player), which command, when
+/// (set by the store), how it ended. Never contents: no names, no pilot data,
+/// no points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameWrite {
     /// The gateway, for example "gateway-steelbound".
@@ -85,7 +85,8 @@ pub struct GameWrite {
     pub player_id: Uuid,
     /// Protocol command name, for example "SetUserInfo".
     pub command: &'static str,
-    /// "ok", "error", "implausible" or "rate_limited".
+    /// "ok", "error", "implausible", "rate_limited", "refused",
+    /// "no_lobby_key" or "no_bots".
     pub outcome: &'static str,
 }
 

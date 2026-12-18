@@ -169,8 +169,7 @@ async fn command<C: CampaignCore + GatewayCore>(
     // W911: a result names its lobby by the key the pilot claimed over his
     // own extension connection (`lobby_key`). Without one the report is
     // refused before anything is applied: it cannot tell its lobby, and two
-    // lobbies on the same map would become one battle (W910). Clients
-    // before 0.10.0 send no key (the minimum version keeps them out anyway).
+    // lobbies on the same map would become one battle (W910).
     let lobby_key = if is_result {
         match core.lobby_key_of(identity.player_id).await {
             Ok(Some(key)) => Some(key),

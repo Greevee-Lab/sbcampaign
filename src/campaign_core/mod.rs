@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The campaign core: the upstream campaign logic behind [`CampaignCore`].
 //!
-//! [`SbCampaignCore`] is an adapter. Every campaign command delegates to the
-//! unchanged upstream implementation in [`crate::command`]; only the identity
-//! operations are new ([`identity`]). This is the one fork module that may
-//! access the database.
+//! [`SbCampaignCore`] puts the upstream commands ([`crate::command`]) behind
+//! the core boundary and adds the fork's campaign logic: identities
+//! ([`identity`]), the Steelbound campaign rules, server checks, battles,
+//! bot plans and results, the war on fields and the public export. This is the
+//! one fork module that may access the database.
 
 
 pub mod admin_view;
