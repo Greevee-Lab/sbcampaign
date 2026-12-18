@@ -280,6 +280,19 @@ fn limits_refuse_a_burst_below_one() {
     assert!(l.check_bursts().unwrap_err().contains("identity_key_burst"));
 }
 
+/// W937: the extension channel cannot be switched off (every result needs
+/// the lobby key it brings); `true` is still accepted.
+#[test]
+fn limits_refuse_ext_channel_off() {
+    let t: toml::Table = "ext_channel = true".parse().unwrap();
+    assert!(Limits::from_toml(Some(&t)).is_ok());
+    for v in ["false", "1", "\"on\""] {
+        let t: toml::Table = format!("ext_channel = {v}").parse().unwrap();
+        let e = Limits::from_toml(Some(&t)).expect_err(v);
+        assert!(e.contains("ext_channel") && e.contains("required"), "{v}: {e}");
+    }
+}
+
 // ---- Plausibility --------------------------------------------------------
 
 fn user_point(round: u16, turn: u16, map: u8, stat: u32) -> RxCommand {

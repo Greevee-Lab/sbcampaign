@@ -262,10 +262,6 @@ impl<C: CampaignCore + GatewayCore + ExtCore> Gateway<C> {
                 self.finish(&mut stream, Status::Refused).await;
                 return;
             }
-            Ok(Ok(p)) if p.is_ext() && !self.limits.ext_channel => {
-                self.finish(&mut stream, Status::Unsupported).await;
-                return;
-            }
             Ok(Ok(p)) => match self.check_ticket(&p.ticket) {
                 Ok(t) => (t, p.is_ext()),
                 Err(e) => {

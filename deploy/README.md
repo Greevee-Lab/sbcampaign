@@ -412,7 +412,7 @@ cases (no key needed).
 | `max_map` | (removed) | W862: the maps of a turn are `[public] map_base ..= map_base + 2`; the key is accepted only with that last map |
 | `turn_grace` | 1 | results may name the current turn or this many before it (same round); more than a round (8) is valid, the server warns at start (W902) |
 | `max_vt_list` | 64 | entries of a VT list |
-| `ext_channel` | true | W824 extension channel (bot plan, bot result, side counts); `false` answers it like an older server |
+| `ext_channel` | true | W824 extension channel (bot plan, bot result, side counts, lobby key, item roll); always on since W937, `false` stops the start (every result needs the lobby key, W911) |
 | `identity_ext_rate`, `identity_ext_burst` | 0.2/s, 12 | extension requests per identity (answer: error `rate_limited`) |
 | `max_ext_frames_per_connection` | 16 | extension frames per connection |
 

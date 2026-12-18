@@ -68,18 +68,10 @@ fn lobby(host: u32, turn: u16) -> BotPlanRequest {
 
 // ---- Without a database ----------------------------------------------------
 
-/// An older server (or `ext_channel = false`) answers the extension prelude
-/// with "unsupported": the host falls back. Unknown flag bits likewise.
+/// Unknown flag bits of the prelude are answered with "unsupported".
 #[tokio::test]
-async fn ext_prelude_old_server_and_unknown_flags() {
+async fn ext_prelude_unknown_flags() {
     let ticket = TicketSpec::valid(4801).sign();
-    let off = new_gateway(core_without_database(), Limits { ext_channel: false, ..generous_limits() });
-    let (mut c, task) = connect(&off);
-    c.write_all(&ext::prelude(&ticket)).await.unwrap();
-    assert_eq!(prelude_status(&mut c).await, Some(3), "channel off: unsupported");
-    drop(c);
-    task.await.unwrap();
-
     let gw = new_gateway(core_without_database(), generous_limits());
     let mut p = prelude::encode(&ticket);
     p[5] = 0x02;

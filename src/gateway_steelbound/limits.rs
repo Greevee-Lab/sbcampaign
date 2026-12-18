@@ -47,9 +47,6 @@ pub struct Limits {
     pub prelude_timeout: Duration,
     pub connection_lifetime: Duration,
     pub plausibility: Plausibility,
-    /// W824: extension channel on (`ext_channel = false` answers every
-    /// extension prelude with "unsupported", like an older server).
-    pub ext_channel: bool,
     /// W824: extension requests (bot plan, bot result, side counts) per
     /// identity: sustained per second, burst.
     pub identity_ext_rate: f64,
@@ -88,7 +85,6 @@ impl Default for Limits {
             prelude_timeout: Duration::from_secs(5),
             connection_lifetime: Duration::from_secs(60),
             plausibility: Plausibility::default(),
-            ext_channel: true,
             identity_ext_rate: 0.2,
             identity_ext_burst: 12.0,
             max_ext_frames_per_connection: 4,
@@ -233,8 +229,13 @@ impl Limits {
         if let Some(v) = int("max_vt_list")? {
             p.max_vt_list = v as usize;
         }
+        // W937: the extension channel is always on. Since W911 every result
+        // needs the lobby key it brings, so `false` would refuse every
+        // result; `true` is still accepted.
         if let Some(v) = t.get("ext_channel") {
-            l.ext_channel = v.as_bool().ok_or("limits.ext_channel must be true or false")?;
+            if v.as_bool() != Some(true) {
+                return Err("limits.ext_channel: the extension channel is required (lobby keys, W911); remove the key".into());
+            }
         }
         float("identity_ext_rate", &mut l.identity_ext_rate)?;
         float("identity_ext_burst", &mut l.identity_ext_burst)?;
@@ -363,11 +364,6 @@ impl SourceSlots {
         }
         *n += 1;
         Some(SourceSlot { slots: self.clone(), key })
-    }
-
-    #[cfg(test)]
-    pub fn open(&self, key: SourceKey) -> usize {
-        self.open.lock().unwrap().get(&key).copied().unwrap_or(0)
     }
 }
 
