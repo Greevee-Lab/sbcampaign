@@ -306,16 +306,13 @@ pub enum Applied {
     AlreadyRated,
 }
 
-/// Lock that serialises all rating writes of the instance (few battles a
-/// minute; the order of updates matters for Elo).
-const RATING_LOCK: i64 = 0x5342_454C_4F00_0001; // "SBELO" + 1
 
 /// Apply one rated battle to `core.rating` / `core.rating_event` (on the
 /// core pool), once: a second call for the same battle changes nothing.
 pub async fn apply_rated_battle(core: &PgPool, table: &StrengthTable, battle: &RatedBattle) -> Result<Applied, RatingError> {
     check_battle(battle)?;
     let mut tx = core.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(RATING_LOCK).execute(&mut *tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(super::locks::RATING).execute(&mut *tx).await?;
     let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rating_event WHERE battle_id = $1 AND fought_at = $2)")
         .bind(battle.battle_id)
         .bind(battle.fought_at)

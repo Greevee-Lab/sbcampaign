@@ -956,7 +956,7 @@ pub async fn bot_plan_linked(
 /// plans of the turn (no result yet) are superseded, `plan_id` is open again.
 async fn only_open_plan(campaign: &PgPool, host: Uuid, round: i16, turn: i16, plan_id: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = campaign.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(835, hashtext($1::text))").bind(host).execute(&mut *tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))").bind(super::locks::HOST_PLANS).bind(host).execute(&mut *tx).await?;
     sqlx::query(
         "UPDATE battle_plan p SET superseded_at = CASE WHEN p.plan_id = $4 THEN NULL ELSE now() END
          WHERE p.host_player_id = $1 AND p.round = $2 AND p.turn = $3 AND p.wire_id IS NOT NULL

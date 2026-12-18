@@ -41,7 +41,9 @@
 //! | `round_awards` (round end) | [`TaktHooks::round_awards`] | none under the rules (round prizes are the carry-over, W832) |
 
 use super::economy;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Utc};
+#[cfg(test)]
+use chrono::{Timelike, Weekday};
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 
@@ -54,6 +56,7 @@ pub const CHANGE_HOUR_UTC: u32 = 6;
 // Times
 
 /// Is `t` a turn change time (Monday 06:00:00 UTC)?
+#[cfg(test)]
 pub fn is_change_time(t: DateTime<Utc>) -> bool {
     t.weekday() == Weekday::Mon && t.hour() == CHANGE_HOUR_UTC && t.minute() == 0 && t.second() == 0 && t.nanosecond() == 0
 }
@@ -352,6 +355,7 @@ pub async fn ensure_season(c: &mut PgConnection, starts_at: DateTime<Utc>) -> Re
 
 /// Id of the running season and number of the running round in it. `None`
 /// before the first round row exists.
+#[cfg(test)]
 pub async fn current_season_round(c: &mut PgConnection) -> Result<Option<(i32, i16, i16)>, sqlx::Error> {
     sqlx::query_as("SELECT season_id, round, season_round FROM \"round\" WHERE status = 'running'")
         .fetch_optional(c)

@@ -243,7 +243,8 @@ pub async fn assign(conn: &mut PgConnection, result_id: i64) -> Result<i64, sqlx
     .fetch_one(&mut *conn)
     .await?;
     // One battle per sector at a time: serialize the assignment per sector.
-    sqlx::query("SELECT pg_advisory_xact_lock(820, $1)")
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(super::locks::BATTLE_SECTOR)
         .bind(i32::from(round) * 1000 + i32::from(turn) * 10 + i32::from(map))
         .execute(&mut *conn)
         .await?;
@@ -627,7 +628,7 @@ fn turn_lock_key(round: i16, turn: i16) -> i32 {
 /// W862: the war step of the turn change takes this before it reads the war
 /// tide of (round, turn); runs in the step's transaction.
 pub async fn lock_turn_for_war(conn: &mut PgConnection, round: i16, turn: i16) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(862, $1)").bind(turn_lock_key(round, turn)).execute(&mut *conn).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)").bind(super::locks::TURN_WAR).bind(turn_lock_key(round, turn)).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -642,7 +643,7 @@ pub async fn war_tide_closed(conn: &mut PgConnection, round: i16, turn: i16, map
     if !map_of_turn(map, base) || super::public::sector_of(turn, map, base).is_none() {
         return Ok(Some("bad_map"));
     }
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(862, $1)").bind(turn_lock_key(round, turn)).execute(&mut *conn).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1, $2)").bind(super::locks::TURN_WAR).bind(turn_lock_key(round, turn)).execute(&mut *conn).await?;
     let decided: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM takt_step WHERE round = $1 AND turn = $2 AND step = $3)")
         .bind(round)
         .bind(turn)
@@ -738,7 +739,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                         sqlx::query("UPDATE battle SET bot_only = true WHERE battle_id = $1").bind(battle_id).execute(&mut *tx).await?;
                         // One settlement per host at a time: two parallel
                         // settlements must not both see the same count.
-                        sqlx::query("SELECT pg_advisory_xact_lock(8351, hashtext($1::text))").bind(b.host).execute(&mut *tx).await?;
+                        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))").bind(super::locks::HOST_SETTLEMENT).bind(b.host).execute(&mut *tx).await?;
                         let before = super::bot_result::bot_only_count(&mut tx, b.host, round, turn).await?;
                         ranked = before < c.bots.bot_only_per_turn;
                     }

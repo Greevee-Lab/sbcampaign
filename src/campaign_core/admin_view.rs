@@ -28,11 +28,13 @@ const SCAN_MAX: i64 = 20_000;
 
 /// Offset of the pilot name in the pilot record (16 bytes, NUL-terminated;
 /// `command::PILOT_DATA_NAME_OFFSET`).
+#[cfg(test)]
 const PILOT_NAME_OFFSET: usize = 40;
 const PILOT_NAME_LEN: usize = 16;
 
 /// The pilot name in a pilot record, if there is one (lossy: the page shows
 /// what is there, escaped).
+#[cfg(test)]
 pub fn pilot_name_of(pilot: &[u8]) -> Option<String> {
     name_of_field(pilot.get(PILOT_NAME_OFFSET..PILOT_NAME_OFFSET + PILOT_NAME_LEN)?)
 }

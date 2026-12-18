@@ -55,6 +55,7 @@ pub fn code_word(n: i32) -> Option<String> {
 }
 
 /// "Operation <code word>" of operation `n`; None below 1.
+#[cfg(test)]
 pub fn operation_name(n: i32) -> Option<String> {
     code_word(n).map(|w| format!("Operation {w}"))
 }

@@ -258,6 +258,7 @@ async fn latest_war(c: &mut PgConnection, lock: bool) -> Result<Option<WarRow>, 
 }
 
 /// War `war`.
+#[cfg(test)]
 pub async fn war_row(c: &mut PgConnection, war: i32) -> Result<Option<WarRow>, MetaError> {
     let r: Option<WarDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {WAR_COLS} FROM meta.war WHERE war = $1")))
         .bind(war)
@@ -919,6 +920,7 @@ pub async fn wars(pool: &PgPool) -> Result<Vec<WarRow>, MetaError> {
 }
 
 /// The decided turns of a war, in order.
+#[cfg(test)]
 pub async fn decided_turns(pool: &PgPool, war: i32) -> Result<Vec<DecidedTurn>, MetaError> {
     let mut c = pool.acquire().await?;
     turns_of(&mut c, war).await

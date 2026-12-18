@@ -170,6 +170,7 @@ pub async fn credit_jar_bonus(
 
 /// Open supply point credits of a pilot (ledger `sp_credit`, not delivered):
 /// `(reason, round, turn, amount)`. For the launcher and the audit.
+#[cfg(test)]
 pub async fn open_credits(c: &mut PgConnection, player: Uuid) -> Result<Vec<(String, i16, i16, i32)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT reason, round, turn, amount FROM sp_credit WHERE player_id = $1 AND delivered_at IS NULL

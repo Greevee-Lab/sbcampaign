@@ -20,8 +20,6 @@ impl From<sqlx::Error> for StoreError {
     }
 }
 
-/// Serializes display name changes (one change at a time is plenty).
-const NAME_LOCK: i64 = 0x5374_6c43_6f72_654e; // "StlCoreN"
 
 async fn player_state(conn: &mut PgConnection, player_id: Uuid) -> Result<PlayerNameState, sqlx::Error> {
     let row: Option<(String, i64)> = sqlx::query_as(
@@ -157,7 +155,7 @@ impl ProfileCore for SbCampaignCore {
         policy: &NamePolicy,
     ) -> Result<Option<SetNameOutcome>, StoreError> {
         let mut tx = pool(self).begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(NAME_LOCK).execute(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(super::locks::NAME).execute(&mut *tx).await?;
         let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM player WHERE player_id = $1")
             .bind(player_id)
             .fetch_optional(&mut *tx)

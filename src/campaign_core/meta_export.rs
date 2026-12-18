@@ -994,6 +994,7 @@ pub fn war_dir(cfg: &PublicConfig) -> PathBuf {
 
 /// Write an archive file once: an existing file is never touched (immutable).
 /// Returns true when it was written now.
+#[cfg(test)]
 pub fn write_once(path: &Path, data: &[u8]) -> std::io::Result<bool> {
     if path.try_exists()? {
         return Ok(false);

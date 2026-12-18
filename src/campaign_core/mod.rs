@@ -20,6 +20,7 @@ pub mod economy;
 pub mod ext;
 pub mod faction_swap;
 pub mod gateway;
+pub mod locks;
 pub mod hangar;
 pub mod identity;
 pub mod items;
@@ -166,6 +167,7 @@ impl SbCampaignCore {
     }
 
     /// W835: the same core with its own server checks / campaign rules.
+    #[cfg(test)]
     pub fn with_checks(mut self, c: &'static checks::ServerChecks) -> Self {
         self.checks = Some(c);
         self

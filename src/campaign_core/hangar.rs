@@ -73,6 +73,7 @@ pub fn init(root: &toml::Table) -> Result<(), String> {
 }
 
 /// Set the values when nothing set them yet (tests).
+#[cfg(test)]
 pub fn init_with(values: HashMap<i16, u32>) {
     let _ = SPACE.set(values);
 }
@@ -116,7 +117,8 @@ pub fn values_close(a: u32, b: u32) -> bool {
 /// Serialise hangar changes of one pilot (purchase, capture, trade) until the
 /// end of the transaction.
 pub async fn lock_pilot(c: &mut PgConnection, player: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(830, hashtext($1::text))")
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+        .bind(super::locks::PILOT)
         .bind(player)
         .execute(c)
         .await?;
@@ -141,7 +143,7 @@ pub async fn lock_pilots(c: &mut PgConnection, players: &[Uuid]) -> Result<(), s
 /// order is never waited for). `true`: held (also when this transaction
 /// held it already).
 pub async fn try_lock_pilot(c: &mut PgConnection, player: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(830, hashtext($1::text))").bind(player).fetch_one(c).await
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext($2::text))").bind(super::locks::PILOT).bind(player).fetch_one(c).await
 }
 
 /// Place taken in a pilot's hangar on a side.
@@ -528,6 +530,7 @@ pub async fn withdraw(c: &mut PgConnection, offer_id: i64, player: Uuid, now: Da
 }
 
 /// Open offers to or from a pilot (expired ones are closed first).
+#[cfg(test)]
 pub async fn open_offers(c: &mut PgConnection, player: Uuid, now: DateTime<Utc>) -> Result<Vec<Offer>, sqlx::Error> {
     sqlx::query("UPDATE trade_offer SET state = 'expired', closed_at = $2 WHERE state = 'open' AND expires_at <= $2 AND $1 IN (from_player, to_player)")
         .bind(player)

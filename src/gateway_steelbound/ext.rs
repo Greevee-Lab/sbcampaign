@@ -41,9 +41,10 @@
 
 use crate::core_api::ext::{
     BotOutcome, BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ItemRollOutcome, LOBBY_KEY_LEN, LobbyKeyClaim, LobbyKeyOutcome,
-    MAX_BOTS, MAX_POWER, PlanHuman, PlanSide, PlanSideRequest, SIDE_CAP, SideActivity, SideCounts, SideFaction, Winner,
-    vt_playable,
+    MAX_BOTS, MAX_POWER, PlanHuman, PlanSideRequest, SIDE_CAP, SideCounts, SideFaction, Winner, vt_playable,
 };
+#[cfg(test)]
+use crate::core_api::ext::{PlanSide, SideActivity};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Prelude flag: this connection speaks the extension channel.
@@ -263,6 +264,7 @@ fn side_faction(v: u8) -> Option<SideFaction> {
     SideFaction::from_u8(v)
 }
 
+#[cfg(test)]
 fn faction_byte(f: SideFaction) -> u8 {
     f as u8
 }
@@ -317,6 +319,7 @@ pub fn parse_bot_plan_req(p: &[u8]) -> Option<BotPlanRequest> {
     Some(BotPlanRequest { turn, map, sides: [a, b] })
 }
 
+#[cfg(test)]
 pub fn encode_bot_plan_req(r: &BotPlanRequest) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&r.turn.to_be_bytes());
@@ -365,6 +368,7 @@ pub fn encode_bot_plan_resp(plan: &BotPlan) -> Vec<u8> {
 }
 
 /// Read a `bot_plan_resp` (frame version 2).
+#[cfg(test)]
 pub fn parse_bot_plan_resp(p: &[u8]) -> Option<BotPlan> {
     let mut c = Cursor { b: p };
     let plan_id = c.u64()?;
@@ -443,6 +447,7 @@ pub fn parse_bot_result(p: &[u8]) -> Option<BotResultReport> {
     Some(BotResultReport { plan_id, fallback, winner, turn, map, factions, bots })
 }
 
+#[cfg(test)]
 pub fn encode_bot_result(r: &BotResultReport) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&r.plan_id.to_be_bytes());
@@ -489,6 +494,7 @@ pub fn encode_side_counts(s: &SideCounts) -> Vec<u8> {
     p
 }
 
+#[cfg(test)]
 pub fn parse_side_counts(p: &[u8]) -> Option<SideCounts> {
     let mut c = Cursor { b: p };
     let (season, round, turn) = (c.u16()?, c.u16()?, c.u16()?);
@@ -519,6 +525,7 @@ pub fn parse_lobby_key(p: &[u8]) -> Option<LobbyKeyClaim> {
     Some(LobbyKeyClaim { key })
 }
 
+#[cfg(test)]
 pub fn encode_lobby_key(k: &LobbyKeyClaim) -> Vec<u8> {
     k.key.to_vec()
 }
@@ -539,6 +546,7 @@ pub fn encode_item_roll_resp(item: Option<u16>, tier: u8) -> Vec<u8> {
 }
 
 /// Parse an `item_roll_resp` (test clients): `(item, tier)`.
+#[cfg(test)]
 pub fn parse_item_roll_resp(p: &[u8]) -> Option<(Option<u16>, u8)> {
     let mut c = Cursor { b: p };
     let (hit, item, tier) = (c.u8()?, c.u16()?, c.u8()?);

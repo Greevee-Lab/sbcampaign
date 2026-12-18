@@ -259,6 +259,7 @@ pub async fn credit_claims(c: &mut PgConnection, round: i16, turn: i16) -> Resul
 }
 
 /// Claim of a pilot (0 without a row).
+#[cfg(test)]
 pub async fn claim_value(c: &mut PgConnection, round: i16, player: Uuid, faction: Faction, tier: Tier) -> Result<f64, sqlx::Error> {
     let v: Option<f64> = sqlx::query_scalar(
         "SELECT value FROM claim WHERE (round, player_id, faction, tier) = ($1, $2, $3, $4)",
@@ -648,6 +649,7 @@ pub async fn arrived_convoys(c: &mut PgConnection, round: i16, turn: i16) -> Res
 
 /// Seed of the convoy times of (round, turn), hex, once the turn is over
 /// (`now` at or after its end); before that `None`.
+#[cfg(test)]
 pub async fn published_turn_seed(c: &mut PgConnection, round: i16, turn: i16, now: DateTime<Utc>) -> Result<Option<String>, sqlx::Error> {
     let end: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT \"period\" FROM settings WHERE round = $1 AND turn = $2")
         .bind(round)

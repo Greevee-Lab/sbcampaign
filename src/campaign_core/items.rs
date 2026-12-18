@@ -1266,6 +1266,7 @@ async fn reset_in(conn: &mut PgConnection, player: Uuid) -> Result<(), sqlx::Err
 }
 
 /// The item account of a pilot (tests, launcher view later).
+#[cfg(test)]
 pub async fn account_items(pool: &PgPool, player: Uuid) -> Result<Option<[i16; ITEM_COUNT]>, sqlx::Error> {
     let row: Option<Vec<i16>> =
         sqlx::query_scalar("SELECT items FROM item_account WHERE player_id = $1").bind(player).fetch_optional(pool).await?;
