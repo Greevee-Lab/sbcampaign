@@ -205,6 +205,9 @@ pub enum Refusal {
     NoVoucher,
     /// No place left in the pilot's hangar on this side (K10).
     Hangar,
+    /// The pilot's VT list on this side is full ([`super::hangar::VT_SLOTS`],
+    /// W935 Nachtrag 2).
+    Slots,
 }
 
 /// Status byte of the VtAdd answer when not every VT was handed out.
@@ -334,11 +337,13 @@ async fn decide_purchase(
     // Hangar place on this side (K10), serialised per pilot.
     // The preview neither locks nor uses vouchers (W832 merge of W829 + W830).
     let mut taken = 0u32;
+    let mut count = 0u32;
     if !matches!(faction, Faction::None) {
         if book_it {
             super::hangar::lock_pilot(tx, player).await?;
         }
         taken = super::hangar::used(tx, player, faction).await?;
+        count = super::hangar::vt_count(tx, player, faction).await?;
     }
     let mut vouchers_left: std::collections::HashMap<super::supply::Tier, u32> = std::collections::HashMap::new();
     let mut booked_weak = 0u32;
@@ -365,6 +370,10 @@ async fn decide_purchase(
         let need = super::hangar::space(row.vt_type).unwrap_or(0);
         if !super::hangar::fits(taken, need) {
             check.refused.push((t, Refusal::Hangar));
+            continue;
+        }
+        if !super::hangar::slots_fit(count, 1) {
+            check.refused.push((t, Refusal::Slots));
             continue;
         }
         let left = match class {
@@ -395,6 +404,7 @@ async fn decide_purchase(
             }
         }
         taken += need;
+        count += 1;
         check.granted.push(t);
     }
 
@@ -460,6 +470,7 @@ pub async fn shop_offer(c: &mut PgConnection, player: Uuid, faction: Faction) ->
     .await?;
     let mut left: std::collections::HashMap<&'static str, Option<u32>> = std::collections::HashMap::new();
     let free = super::hangar::CAPACITY.saturating_sub(super::hangar::used(c, player, faction).await?);
+    let free_slots = super::hangar::VT_SLOTS.saturating_sub(super::hangar::vt_count(c, player, faction).await?);
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let Some(class) = VtClass::from_db(&row.class) else { continue };
@@ -486,6 +497,7 @@ pub async fn shop_offer(c: &mut PgConnection, player: Uuid, faction: Faction) ->
             Some(need) if super::hangar::configured() => limit.min(free / need),
             _ => limit,
         };
+        let limit = limit.min(free_slots);
         if limit > 0 {
             out.push((row.vt_type as u16, limit, shop_cost(row.capcom_cost)));
         }

@@ -39,6 +39,9 @@ use uuid::Uuid;
 pub const MAX_GEN1: usize = 3;
 /// Gen 2 a pilot with a rank may carry over.
 pub const MAX_GEN2: usize = 1;
+// W935 Nachtrag 2: the new round starts with empty garages; a pilot gets at
+// most one round prize and the carried VTs, far within the game's VT list.
+const _: () = assert!(1 + MAX_GEN1 + MAX_GEN2 <= hangar::VT_SLOTS as usize);
 /// Share of the supply points carried over, in percent, and its cap.
 pub const SP_SHARE_PCT: i64 = 10;
 pub const SP_SHARE_MAX: i64 = 20_000;

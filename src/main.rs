@@ -225,6 +225,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fork: bot strength table of the campaign (K18), loaded once; a broken table stops the start.
     let strength = campaign_core::bot_strength::init(&root_config)?;
     let _ = systemd_log!(6, "Bot strength table {}", strength.version);
+    #[cfg(feature = "test-hooks")]
+    let _ = systemd_log!(4, "TEST BUILD (feature test-hooks): test switches from the environment are read - never for production");
 
     // Fork: one-shot export of the public campaign data (steelcore-public.service), no listeners.
     if args.get(2).is_some_and(|a| a == "--public-export") {

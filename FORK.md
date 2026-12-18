@@ -1478,8 +1478,13 @@ for them; the campaign server only admits the current client).
   pilot matches the server's stored one again.
 - *Test timing.* `SBCAMPAIGN_TEST_TRADE_WAIT_MS` (wait of the first side) and
   `SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS` (delay before the booking) force the
-  race on a test instance; the server logs a warning when they are set.
-  Never set them in production.
+  race on a test instance. W935 Nachtrag 2: they exist only in a **test
+  build** (Cargo feature `test-hooks`, `cargo build --release
+  --no-default-features --features test-hooks`); a release build neither
+  reads them nor contains their names. A test build logs "TEST BUILD" at
+  start and a warning when they are set. There are no other test switches
+  in the server (`SBCAMPAIGN_TEST_*_DATABASE_URL` are read by `cargo test`
+  only).
 
 Tests: `command::trade_tests` (token, names, pairing, swap check, rendezvous;
 W941: `w941_violation_rejects_only_its_author`, `w941_pilot_vt_list`,
@@ -1492,6 +1497,33 @@ with oneself; W941: `db_w941_timeout_race_reports_the_booking`,
 against a local instance: a Vitzh traded for a Decider ("Trade successful."),
 both VTs moved with their faction, two audit rows each for TradeUserInfo and
 TradeVT.
+
+## VT list bound: 60 per pilot and side (W935 Nachtrag 2)
+
+The game keeps a pilot's VTs in 60 slots of its pilot record (`+0x3C`, 8 bytes
+each, the item counters follow at `+0x21C`) and writes the server's VT list
+into them without a bound (`FUN_000E5840`); the answer parsers unpack every
+VT list into buffers for 60 entries. A 61st VT from the server would overwrite
+game memory. So the server never lets a garage side grow over
+`hangar::VT_SLOTS` (60), with or without the campaign rules, and counts
+sortied VTs too (they come back):
+
+| Way into a garage | Over 60 |
+|---|---|
+| VtAdd (rules: `economy::authorize_purchase`, refusal `Slots`, audit `garage_full`; upstream: whole purchase) | status 2 (`VT_ADD_REFUSED`), the game restores its pilot; ShopList offers only what fits |
+| VtCapture (rules: `hangar::capture`; upstream too) | the VT without a slot is not captured (rules: lost like one without hangar place) |
+| AwardClaim with a VT | status 1 like an invalid claim, the award stays open for a claim after a slot is free |
+| TradeUserInfo/TradeVT (`hangar::swap_slots`, rules via `swap_check`) | in-band refusal `garage_full` (status 1, nothing stored); a side over 60 from before may still trade as long as its list does not grow |
+| Trade market, hangar offers | one against one on one side: the count does not change |
+| Carry-over | empty garages, at most 1 prize + `MAX_GEN1` + `MAX_GEN2` (compile-time check) |
+
+`VtOwned` lists 60 at most (ordered by type and serial) and logs a garage over
+the bound. Every check runs under the pilot's lock (`hangar::lock_pilot`);
+the server checks' purchase holds it already and calls the upstream purchase
+as `vt_add_lock_held`. Tests: `campaign_core::vt_slots_tests` (rules: purchase,
+shop offer, capture, trade; upstream: VtOwned, VtAdd also under a held lock,
+VtCapture, AwardClaim). The Steelbound client cuts any longer list to the
+game's slots as well (`harness/src/loc_trade.c`).
 
 ## Internal Elo and bot plans
 

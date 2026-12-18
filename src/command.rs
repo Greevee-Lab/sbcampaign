@@ -772,17 +772,41 @@ struct GarageTypeSerial {
     serial: i64,
 }
 
+use crate::campaign_core::hangar::VT_SLOTS;
+
+/// W935 Nachtrag 2: do `add` more VTs fit into a pilot's VT list on a
+/// side ([`VT_SLOTS`])? Takes the pilot's lock, so the answer holds until the
+/// end of the caller's transaction.
+async fn vt_slots_left(transaction: &mut sqlx::PgConnection, xuid: Uuid, faction: Faction, add: usize) -> Result<bool, sqlx::Error> {
+    crate::campaign_core::hangar::lock_pilot(&mut *transaction, xuid).await?;
+    vt_slots_free(transaction, xuid, faction, add).await
+}
+
+/// [`vt_slots_left`] without taking the lock (the caller holds it).
+async fn vt_slots_free(transaction: &mut sqlx::PgConnection, xuid: Uuid, faction: Faction, add: usize) -> Result<bool, sqlx::Error> {
+    let count = crate::campaign_core::hangar::vt_count(&mut *transaction, xuid, faction).await?;
+    Ok(crate::campaign_core::hangar::slots_fit(count, u32::try_from(add).unwrap_or(u32::MAX)))
+}
+
 // Garage Management
 pub async fn vt_owned(client: &mut Client) -> CommandResult {
     let pg = get_pool();
 
-    let garage_list: Vec<GarageTypeSerial> = sqlx::query_as(
-        "SELECT type, serial FROM garage WHERE sortied = false AND faction = $2 AND xuid = $1",
+    // W935 Nachtrag 2: the game writes this list into the pilot record's
+    // 60 VT slots without a bound; never send more (one more row is fetched
+    // to notice and log a garage over the bound, data from before it).
+    let mut garage_list: Vec<GarageTypeSerial> = sqlx::query_as(
+        "SELECT type, serial FROM garage WHERE sortied = false AND faction = $2 AND xuid = $1 ORDER BY type, serial LIMIT $3",
     )
     .bind(client.xuid)
     .bind(client.faction)
+    .bind(i64::from(VT_SLOTS) + 1)
     .fetch_all(pg)
     .await?;
+    if garage_list.len() > VT_SLOTS as usize {
+        garage_list.truncate(VT_SLOTS as usize);
+        client.log(file!(), module_path!(), line!(), 4, format_args!("VtOwned: garage over {VT_SLOTS} VTs, list cut to {VT_SLOTS}"));
+    }
 
     let vt_list: VTEntryList = garage_list
         .iter()
@@ -796,6 +820,18 @@ pub async fn vt_owned(client: &mut Client) -> CommandResult {
 }
 
 pub async fn vt_add(client: &mut Client, vt_list_in: VTIDList) -> CommandResult {
+    vt_add_in(client, vt_list_in, false).await
+}
+
+/// [`vt_add`] for a caller that holds the pilot's lock
+/// ([`crate::campaign_core::hangar::lock_pilot`]) in a transaction of its own
+/// connection (`checks::add_vts`): the purchase runs on the server's pool, so
+/// taking the lock again here would wait for that caller forever.
+pub async fn vt_add_lock_held(client: &mut Client, vt_list_in: VTIDList) -> CommandResult {
+    vt_add_in(client, vt_list_in, true).await
+}
+
+async fn vt_add_in(client: &mut Client, vt_list_in: VTIDList, lock_held: bool) -> CommandResult {
     if get_config().steelbound_rules.enabled {
         let mut c = get_pool().acquire().await?;
         let (status, bought) = crate::campaign_core::economy::buy(&mut c, client.xuid, client.faction, &vt_list_in).await?;
@@ -823,6 +859,21 @@ pub async fn vt_add(client: &mut Client, vt_list_in: VTIDList) -> CommandResult 
     }
 
     let mut transaction = pg.begin().await?;
+
+    // W935 Nachtrag 2: no more than VT_SLOTS VTs on the side (the pilot's
+    // lock, here or held by the caller, keeps the count until the commit).
+    // Refused whole with the purchase refusal status: the game restores its
+    // pilot, nothing is lost.
+    let fits = if lock_held {
+        vt_slots_free(&mut transaction, client.xuid, client.faction, vt_list_in.len()).await?
+    } else {
+        vt_slots_left(&mut transaction, client.xuid, client.faction, vt_list_in.len()).await?
+    };
+    if !fits {
+        transaction.rollback().await?;
+        client.log(file!(), module_path!(), line!(), 4, format_args!("VtAdd refused (garage_full), {} asked", vt_list_in.len()));
+        return Ok(TxCommand::VtAdd { status: crate::campaign_core::economy::VT_ADD_REFUSED, vt_list: Vec::new() });
+    }
 
     // Fetch all relevant VT entries from the shop and lock them to prevent duplicate VTs from being created
     let mut shop_query_builder: QueryBuilder<Postgres> =
@@ -924,34 +975,41 @@ pub async fn vt_capture(
         return Ok(TxCommand::VtCapture { status: 0, pilot_name, vt_list });
     }
 
-    // Execute all queries in parallel. We want all of them to execute even if one fails
-    let mut query_futures = Vec::with_capacity(vt_list_in.len());
-    for vt in vt_list_in.iter() {
-        query_futures.push(
-            sqlx::query(
-                "
-                INSERT INTO garage (\"type\", \"serial\", xuid, faction)
-                VALUES ($3, $4, $1, $2)
-                ON CONFLICT (\"type\", \"serial\")
-                DO UPDATE SET sortied = false, faction = excluded.faction, xuid = excluded.xuid
-                ",
-            )
-            .bind(client.xuid)
-            .bind(client.faction)
-            .bind(vt.id as i16)
-            .bind(vt.serial as i64)
-            .execute(pg),
-        );
+    // W935 Nachtrag 2: only as many as the VT list has slots left (one
+    // transaction under the pilot's lock); the others stay with their owner
+    // and are not in the answer (the game takes the answer's list, as with
+    // the campaign rules' hangar).
+    let mut transaction = pg.begin().await?;
+    crate::campaign_core::hangar::lock_pilot(&mut transaction, client.xuid).await?;
+    let count = crate::campaign_core::hangar::vt_count(&mut transaction, client.xuid, client.faction).await?;
+    let free = VT_SLOTS.saturating_sub(count) as usize;
+    let mut vt_list = vt_list_in;
+    if vt_list.len() > free {
+        client.log(file!(), module_path!(), line!(), 4, format_args!("VtCapture: garage_full, {} of {} captured", free, vt_list.len()));
+        vt_list.truncate(free);
     }
-
-    for query_result in join_all(query_futures).await {
-        query_result?;
+    for vt in vt_list.iter() {
+        sqlx::query(
+            "
+            INSERT INTO garage (\"type\", \"serial\", xuid, faction)
+            VALUES ($3, $4, $1, $2)
+            ON CONFLICT (\"type\", \"serial\")
+            DO UPDATE SET sortied = false, faction = excluded.faction, xuid = excluded.xuid
+            ",
+        )
+        .bind(client.xuid)
+        .bind(client.faction)
+        .bind(vt.id as i16)
+        .bind(vt.serial as i64)
+        .execute(&mut *transaction)
+        .await?;
     }
+    transaction.commit().await?;
 
     Ok(TxCommand::VtCapture {
         status: 0,
         pilot_name,
-        vt_list: vt_list_in,
+        vt_list,
     })
 }
 
@@ -1296,7 +1354,7 @@ const AWARD_NO_VT: VTID = 35;
 
 /// VT of an award for its best place: turn awards from turn 6 on and round
 /// awards (turn 0) per side from the configuration, otherwise none.
-fn award_vt(cfg: &CampaignConfig, faction: Faction, turn: i16, rank: i32) -> VTID {
+pub(crate) fn award_vt(cfg: &CampaignConfig, faction: Faction, turn: i16, rank: i32) -> VTID {
     let vt_ids: &[VTID] = if turn >= 6 {
         // End of Turn Award
         match faction {
@@ -1439,6 +1497,9 @@ pub async fn award_claim(
     let pg = get_pool();
 
     let mut transaction = pg.begin().await?;
+    // W935 Nachtrag 2: the pilot's lock first (W932 S2 order), it holds the
+    // VT count of the slot check below.
+    crate::campaign_core::hangar::lock_pilot(&mut transaction, client.xuid).await?;
 
     // Claim the award. Nothing is handed out (status 1, like the original C
     // server's refusal) without an open award row (claimed already, or never
@@ -1464,6 +1525,17 @@ pub async fn award_claim(
     };
     if !valid {
         transaction.rollback().await?;
+        return Ok(TxCommand::AwardClaim {
+            status: 1,
+            vt_list: Vec::new(),
+        });
+    }
+    // W935 Nachtrag 2: the award's VT needs a free slot of the VT list
+    // ([`VT_SLOTS`]); otherwise the claim is refused like an invalid one and
+    // the award stays open (rollback) for a claim after a slot is free.
+    if !vt_list_in.is_empty() && !vt_slots_left(&mut transaction, client.xuid, client.faction, vt_list_in.len()).await? {
+        transaction.rollback().await?;
+        client.log(file!(), module_path!(), line!(), 4, format_args!("AwardClaim refused (garage_full), award stays open"));
         return Ok(TxCommand::AwardClaim {
             status: 1,
             vt_list: Vec::new(),
@@ -1607,6 +1679,7 @@ fn trade_refusal_in_band(why: &str) -> bool {
             | "value_unknown"
             | "values_apart"
             | "hangar_full"
+            | "garage_full"
             | "partner_gone"
             | "partner_timeout"
             | "vt_list_full"
@@ -1627,6 +1700,7 @@ pub fn trade_refused_outcome(why: Option<&str>) -> &'static str {
         Some("value_unknown") => "refused:value_unknown",
         Some("values_apart") => "refused:values_apart",
         Some("hangar_full") => "refused:hangar_full",
+        Some("garage_full") => "refused:garage_full",
         Some("partner_gone") => "refused:partner_gone",
         Some("partner_timeout") => "refused:partner_timeout",
         Some("partner_refused") => "refused:partner_refused",
@@ -1954,23 +2028,31 @@ pub(crate) static TRADE_TEST_TIMING: LazyLock<std::sync::Mutex<HashMap<TradeToke
 
 /// Timing of the rendezvous: how long the first side waits for the partner,
 /// and a delay before the booking (0). Both can be set for tests of the
-/// race at the end of the wait (`SBCAMPAIGN_TEST_TRADE_WAIT_MS`,
-/// `SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS`; never in production).
+/// race at the end of the wait: unit tests per token
+/// ([`TRADE_TEST_TIMING`]), end-to-end tests by `SBCAMPAIGN_TEST_TRADE_WAIT_MS`
+/// and `SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS`, read only by a test build
+/// (Cargo feature `test-hooks`; W935 Nachtrag 2: the release build has
+/// neither the switches nor their names).
 fn trade_timing(token: TradeToken) -> (Duration, Duration) {
-    static ENV: LazyLock<(Duration, Duration)> = LazyLock::new(|| {
-        let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
-        let (wait, delay) = (ms("SBCAMPAIGN_TEST_TRADE_WAIT_MS"), ms("SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS"));
-        if wait.is_some() || delay.is_some() {
-            let _ = systemd_log!(4, "trade test timing set (wait {:?}, booking delay {:?}) - test instances only", wait, delay);
-        }
-        (wait.unwrap_or(TRADE_PARTNER_WAIT), delay.unwrap_or(Duration::ZERO))
-    });
     #[cfg(test)]
     if let Some(t) = TRADE_TEST_TIMING.lock().unwrap().get(&token) {
         return *t;
     }
     let _ = token;
-    *ENV
+    #[cfg(feature = "test-hooks")]
+    {
+        static ENV: LazyLock<(Duration, Duration)> = LazyLock::new(|| {
+            let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
+            let (wait, delay) = (ms("SBCAMPAIGN_TEST_TRADE_WAIT_MS"), ms("SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS"));
+            if wait.is_some() || delay.is_some() {
+                let _ = systemd_log!(4, "trade test timing set (wait {:?}, booking delay {:?}) - test build only", wait, delay);
+            }
+            (wait.unwrap_or(TRADE_PARTNER_WAIT), delay.unwrap_or(Duration::ZERO))
+        });
+        *ENV
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    (TRADE_PARTNER_WAIT, Duration::ZERO)
 }
 
 /// Run one trade command: meet the partner, then `apply` both sides once.
@@ -2209,7 +2291,10 @@ pub async fn trade_user_info(
             let check = if get_config().steelbound_rules.enabled {
                 crate::campaign_core::hangar::trade_allowed(&mut transaction, (a.xuid, a.faction, &gives[0]), (b.xuid, b.faction, &gives[1])).await
             } else {
-                trade_vts_owned(&mut transaction, [(a.xuid, &gives[0]), (b.xuid, &gives[1])]).await
+                match trade_vts_owned(&mut transaction, [(a.xuid, &gives[0]), (b.xuid, &gives[1])]).await {
+                    Ok(()) => trade_slots(&mut transaction, (a.xuid, a.faction, &gives[0]), (b.xuid, b.faction, &gives[1])).await,
+                    Err(why) => Err(why),
+                }
             };
             drop(transaction); // nothing stored yet
             if let Err(why) = check {
@@ -2265,6 +2350,23 @@ async fn trade_vts_owned(transaction: &mut sqlx::PgConnection, gives: [(Uuid, &V
         }
     }
     Ok(())
+}
+
+/// W935 Nachtrag 2: without the campaign rules a VT swap is checked for the
+/// VT list bound only ([`VT_SLOTS`], `garage_full`); with them
+/// [`crate::campaign_core::hangar::trade_allowed`] checks it.
+async fn trade_slots(
+    transaction: &mut sqlx::PgConnection,
+    a: (Uuid, Faction, &[(VTID, u32)]),
+    b: (Uuid, Faction, &[(VTID, u32)]),
+) -> Result<(), &'static str> {
+    let conv = |l: &[(VTID, u32)]| l.iter().map(|&(t, s)| (t as i16, i64::from(s))).collect::<Vec<_>>();
+    let (la, lb) = (conv(a.2), conv(b.2));
+    match crate::campaign_core::hangar::swap_slots(transaction, (a.0, a.1, &la), (b.0, b.1, &lb)).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("garage_full"),
+        Err(_) => Err("database"),
+    }
 }
 
 /// W935: answer status of a trade command; logs an in-band refusal.
@@ -2345,8 +2447,12 @@ pub async fn trade_vt(
             }
         }
         if get_config().steelbound_rules.enabled {
-            // Fork (W830, K10): VT for VT, values at most 30 % apart, hangars within 600.
+            // Fork (W830, K10): VT for VT, values at most 30 % apart, hangars
+            // within 600, VT lists within 60 (W935 Nachtrag 2).
             crate::campaign_core::hangar::trade_allowed(&mut transaction, (a.xuid, a.faction, &a.tx), (b.xuid, b.faction, &b.tx)).await?;
+        } else {
+            // W935 Nachtrag 2: VT lists within 60 without the rules too.
+            trade_slots(&mut transaction, (a.xuid, a.faction, &a.tx), (b.xuid, b.faction, &b.tx)).await?;
         }
         for (giver, receiver) in [(&a, &b), (&b, &a)] {
             for &(id, serial) in giver.tx.iter() {
@@ -2532,8 +2638,8 @@ mod trade_tests {
         // K1: every in-band reason has its own audit outcome.
         for why in [
             "item_other_side", "item_side_change", "item_not_owned", "vt_not_owned", "vt_for_vt_only", "value_unknown",
-            "values_apart", "hangar_full", "partner_gone", "partner_timeout", "partner_refused", "vt_list_full",
-            "vt_part_mismatch", "vt_after_pilot_part",
+            "values_apart", "hangar_full", "garage_full", "partner_gone", "partner_timeout", "partner_refused",
+            "vt_list_full", "vt_part_mismatch", "vt_after_pilot_part",
         ] {
             assert!(trade_refusal_in_band(why) || why == "partner_refused", "{why}");
             assert_eq!(trade_refused_outcome(Some(why)), format!("refused:{why}"));
