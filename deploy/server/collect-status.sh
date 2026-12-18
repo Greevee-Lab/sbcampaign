@@ -34,12 +34,8 @@ out=$(mktemp "$dir/.status.XXXXXX")
       echo "db.$db.migrations=$(q "$db" 'SELECT count(*) FROM fork_migrations' || echo 0)"
       echo "db.$db.procedures=$(q "$db" "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public'")"
       echo "db.$db.period=$(q "$db" "SELECT round || '/' || turn FROM settings ORDER BY round DESC, turn DESC LIMIT 1" || echo none)"
-      # Core (players and display names, schema core since the core split).
-      if [ "$(q "$db" "SELECT to_regclass('core.player') IS NOT NULL")" = t ]; then
-        echo "db.$db.core=$(q "$db" "SELECT (SELECT count(*) FROM core.player) || ' players, ' || (SELECT count(*) FROM core.display_name) || ' display names'")"
-      else
-        echo "db.$db.core=not split"
-      fi
+      # Core (players and display names, schema core).
+      echo "db.$db.core=$(q "$db" "SELECT (SELECT count(*) FROM core.player) || ' players, ' || (SELECT count(*) FROM core.display_name) || ' display names'")"
 
       # Fingerprint: one line per table, then one hash over all of them.
       fp=$dir/fingerprint-$db.txt

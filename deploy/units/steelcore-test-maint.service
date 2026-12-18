@@ -2,7 +2,7 @@
 # Installed by the host admin tool from /opt/steelcore/units (deploy/README.md).
 # No User=/Group=/Slice= lines: the host sets them (user steelcore, steelcore.slice).
 #
-# Oneshot, started by hand only: season reset or core unsplit of the TEST
+# Oneshot, started by hand only: season reset or report of the TEST
 # database (request /etc/steelcore/maint/steelcore_test.request), with the
 # scripts of the test release; backup first, service must be stopped. Cannot
 # touch production (MAINT_DATABASES). See deploy/README.md, "Season reset".

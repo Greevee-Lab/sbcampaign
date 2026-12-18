@@ -8,7 +8,7 @@
 #   maint.sh <database>
 #
 # The operator writes one line into MAINT_DIR/<database>.request
-# (deploy.sh --reset / --unsplit / --report does this):
+# (deploy.sh --reset / --report does this):
 #
 #   reset   [apply] [start=<YYYY-MM-DDTHH:MM[:SS]Z>]
 #           Season reset: empty the campaign (pilots, garage, results,
@@ -16,11 +16,8 @@
 #           turn 1, ending at <start> (default: one week from now). Players,
 #           identities and display names (schema core) stay, row for row
 #           (campaign_reset() in sql/fork/season_reset.sql checks it).
-#   unsplit [apply]
-#           Way back from the core split (sql/fork/core_unsplit.sql), right
-#           before switching to a release from before the split.
-#   report  Read only: the values the core split checked (core.split_report),
-#           row counts of every campaign and core table, the current period.
+#   report  Read only: row counts of every campaign and core table, the
+#           current period.
 #
 # Without "apply" nothing changes (dry run: prints what would happen).
 # With "apply":
@@ -41,7 +38,6 @@ set -euo pipefail
 db=${1:?usage: maint.sh <database>}
 dir=${MAINT_DIR:-/etc/steelcore/maint}
 here=$(cd "$(dirname "$0")" && pwd -P)
-release=$(cd "$here/../.." && pwd -P)
 req=$dir/$db.request
 
 allowed=" ${MAINT_DATABASES:-steelcore_test} "
@@ -65,8 +61,8 @@ for word in $rest; do
 done
 case "$action" in
 reset) ;;
-unsplit | report) [ -z "$start" ] || { echo "$action takes no start" >&2; exit 2; } ;;
-*) echo "unknown action: ${action:-<empty>} (reset, unsplit or report)" >&2; exit 2 ;;
+report) [ -z "$start" ] || { echo "$action takes no start" >&2; exit 2; } ;;
+*) echo "unknown action: ${action:-<empty>} (reset or report)" >&2; exit 2 ;;
 esac
 
 case "$db" in
@@ -76,19 +72,14 @@ steelcore_test) unit=steelcore-test.service ;;
 esac
 
 psql_db() { psql -X -q -v ON_ERROR_STOP=1 -d "$db" "$@"; }
-# Row counts of the core tables (needs a split database).
+# Row counts of the core tables.
 counts() {
   psql_db -At -F ' ' -c "SELECT part, table_name, rows_before FROM campaign_reset(false) WHERE part = 'core'"
 }
 
 if [ "$action" = report ]; then
   echo "$db: report (read only)"
-  if [ "$(psql_db -At -c "SELECT to_regclass('core.player') IS NOT NULL")" != t ]; then
-    echo "$db: not split"
-    exit 0
-  fi
   psql_db -At -F ' ' <<'SQL'
-SELECT 'split', name, rows, md5, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM core.split_report ORDER BY name;
 SELECT part, table_name, rows_before FROM campaign_reset(false);
 SELECT 'settings', round, turn, to_char("period" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM settings;
 SQL
@@ -97,21 +88,10 @@ fi
 
 if ! $apply; then
   echo "$db: dry run of $action (add 'apply' to change data)"
-  case "$action" in
-  reset)
-    psql_db -At -F ' ' -v start="${start:-}" <<'SQL'
+  psql_db -At -F ' ' -v start="${start:-}" <<'SQL'
 SELECT part, table_name, rows_before
 FROM campaign_reset(false, nullif(:'start', '')::timestamptz, 'maint.sh');
 SQL
-    ;;
-  unsplit)
-    if [ "$(psql_db -At -c "SELECT to_regclass('core.player') IS NOT NULL")" != t ]; then
-      echo "$db: not split, nothing to do"
-      exit 0
-    fi
-    counts | sed 's/^/would move back: /'
-    ;;
-  esac
   exit 0
 fi
 
@@ -130,32 +110,18 @@ elif systemctl is-active --quiet "$unit"; then
   exit 2
 fi
 
-echo "$db: backup before $action"
+echo "$db: backup before the reset"
 BACKUP_DBS=$db bash "$here/backup.sh"
 
-case "$action" in
-reset)
-  echo "$db: season reset${start:+, turn 1 ends $start}"
-  psql_db -At -F ' ' -v start="${start:-}" <<'SQL'
+echo "$db: season reset${start:+, turn 1 ends $start}"
+psql_db -At -F ' ' -v start="${start:-}" <<'SQL'
 SELECT part, table_name, rows_before
 FROM campaign_reset(true, nullif(:'start', '')::timestamptz, 'maint.sh');
 SQL
-  echo "$db: after the reset"
-  psql_db -At -F ' ' <<'SQL'
+echo "$db: after the reset"
+psql_db -At -F ' ' <<'SQL'
 SELECT 'settings', round, turn, to_char("period" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM settings;
 SELECT 'campaign accounts', count(*) FROM accounts;
 SQL
-  counts
-  echo "$db: season reset done"
-  ;;
-unsplit)
-  echo "$db: core unsplit"
-  { echo 'BEGIN;'; cat "$release/sql/fork/core_unsplit.sql"; echo ';'; echo 'COMMIT;'; } | psql_db
-  psql_db -At -F ' ' <<'SQL'
-SELECT 'public player', count(*) FROM public.player;
-SELECT 'public display_name', count(*) FROM public.display_name;
-SELECT 'schema core left', count(*) FROM pg_namespace WHERE nspname = 'core';
-SQL
-  echo "$db: core unsplit done; now roll back to a release from before the split"
-  ;;
-esac
+counts
+echo "$db: season reset done"

@@ -46,7 +46,7 @@ database work runs inside the services below.
 | `steelcore-test` | notify | test campaign, database `steelcore_test` (synthetic data only), `127.0.0.1:23458`; runs `releases/test` |
 | `steelcore-migrate` | oneshot | `sql/fork/migrations.list` on both databases, plus a one-time seed each |
 | `steelcore-test-migrate` | oneshot | the same for the test database only, with the test release (`deploy.sh --test`) |
-| `steelcore-maint` | oneshot, by hand | season reset or core unsplit of the production database (backup first, confirmation file) |
+| `steelcore-maint` | oneshot, by hand | season reset or report of the production database (backup first, confirmation file) |
 | `steelcore-test-maint` | oneshot, by hand | the same for the test database, with the test release; cannot touch production |
 | `steelcore-backup` + `.timer` | oneshot, daily 04:30 UTC | encrypted `pg_dump` of both databases, 14 days retention |
 | `steelcore-restore` | oneshot, by hand | restore a decrypted dump from the drop folder |
@@ -107,7 +107,8 @@ deploy/deploy.sh --rollback <commit12>    # back to an older release
 A rollback only switches the symlink, reinstalls that release's units and
 restarts the services. It never touches the database, so roll back only to
 releases whose code understands the current schema. Releases from before the
-core split do not: see "Core split", way back.
+campaign restart with 0.10.0 do not (see "Campaign restart with a new
+database").
 
 ### First setup
 
@@ -175,13 +176,14 @@ Run a backup now: `sudo steelnet-admin svc start steelcore-backup`.
 
 ## Restore
 
-Since the core split a restore replaces **only the campaign** (schema
-`public`) and keeps the core (players, identities, display names) as it is,
-e.g. yesterday's campaign with today's players and names. Only if
+A restore replaces **only the campaign** (schema `public`) and keeps the
+core (players, identities, display names) and the war (schema `meta`) as
+they are, e.g. yesterday's campaign with today's players and names. Only if
 `/etc/steelcore/restore/RESTORE_CORE` exists, the whole dump is restored
-(schemas `public` and `core`): disaster recovery, or the way back to the
-state before the split. A dump from before the split (players still in
-`public`) is refused without `RESTORE_CORE`.
+(schemas `public`, `core` and `meta`): disaster recovery. A dump with other
+schema files than the database (the names in `fork_migrations`, e.g. a dump
+from before the campaign restart with 0.10.0) is refused without
+`RESTORE_CORE` (W937; before, only a dump from before the core split was).
 
 1. Fetch and decrypt a backup on the operator machine:
    ```sh
@@ -581,38 +583,20 @@ that outlast a season. Undo: restore the backup of step 2 (campaign only).
 schema `core` (FORK.md, "Core and campaign"). It runs with the normal
 migrations, in one transaction, and only drops the old tables after every
 copied table matched its source in row count and md5. The checked values
-stay in `core.split_report`:
+stay in `core.split_report`. The report of a database:
 
 ```sh
-deploy/deploy.sh --report steelcore      # read only: "split <table> <rows> <md5> <time>", row counts, period
+deploy/deploy.sh --report steelcore      # read only: row counts of every campaign and core table, period
 ```
 
-The md5 uses the formula of the status fingerprint, so each `split <table>`
-line must equal the line `<table>|<rows>|<md5>` of
-`/var/lib/steelcore/status/fingerprint-<db>.txt` taken before the deploy, and
-after the next status run the line `core.<table>|…` as well. The old
-`audit_log` count equals `split audit_log` plus `split campaign audit_log
-(stays)`.
-
-After the split the status check shows `core: <n> players, <m> display names`
+The status check shows `core: <n> players, <m> display names`
 per database, and the fingerprint files list core tables as `core.<table>`.
 Core API audit rows are in `core.audit_log`, game audit rows stay in
 `audit_log` (schema `public`).
 
-**Way back**, two options:
-
-- *Keep the data* (display names set since the split stay):
-  `deploy/deploy.sh --unsplit <db>` (dry run), then
-  `deploy/deploy.sh --unsplit <db> apply [--confirm-production]`: stops the
-  instance, backup, `sql/fork/core_unsplit.sql` (copies back, compares,
-  drops schema `core`, forgets the split in `fork_migrations`), leaves the
-  instance stopped. Then `deploy/deploy.sh --rollback <release before the
-  split>` (starts it again). Every core player gets an empty campaign account
-  (the old schema needs one); core audit rows get new ids.
-- *Back to the backup* taken right before the deploy: stop the instance,
-  restore that dump with `RESTORE_CORE` (and `CONFIRM_PRODUCTION`), then
-  `deploy/deploy.sh --rollback <release before the split>`. Everything since
-  the backup is lost.
+The way back to a release from before the split (`core_unsplit.sql`,
+`deploy.sh --unsplit`) is gone since the campaign restart with 0.10.0
+(W937): no release before it runs on the new database.
 
 ## War on fields (W880)
 

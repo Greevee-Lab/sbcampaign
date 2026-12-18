@@ -49,7 +49,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Handshake test client | `tools/handshake_client.py` | possibly |
 | CI: build, test, handshake test, artifact | `.github/workflows/ci.yml` | no |
 | Fork documentation | `README.md`, `FORK.md` | no |
-| Players and identities: tables `provider`, `player`, `identity`, `audit_log`; backfill of existing accounts (ADR-0002) | `sql/fork/identity.sql`, `sql/fork/migrations.list`, `tools/test_identity_backfill.sh` | no |
+| Players and identities: tables `provider`, `player`, `identity`, `audit_log`; backfill of existing accounts (ADR-0002) | `sql/fork/identity.sql`, `sql/fork/migrations.list` | no |
 | Core boundary: trait `CampaignCore` with every campaign operation, dispatcher for the original protocol, no database access outside the core (ADR-0001, enforced by a test) | `src/core_api/` | no |
 | Campaign core: adapter that puts the upstream commands behind `CampaignCore`, identity resolution | `src/campaign_core/` | no |
 | Hook: the client stream is boxed (`BoxedTransport`) so the protocol code also runs over TLS or in tests; `codec`/`session_id` visible in the crate; module declarations | `src/client.rs`, `src/main.rs` | no |
@@ -63,7 +63,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Fix: buying an unlimited VT (`vtstock` NULL) set its stock to 0 (`GREATEST(NULL - n, 0)` is 0 in PostgreSQL), so the VT vanished from every shop until the next restock | `src/command.rs` (`vt_add`) | **yes** (see below) |
 | Changing sides at any time: `SetUserFaction` answers status 0 (the game stays in the campaign, no sign-out), faction rankings count one statistic per player over all sides; `[campaign] transfer_in_place` / `rank_per_player` (default `true`, `false` = upstream) | `src/campaign_core/faction_swap.rs`, `src/campaign_core/faction_swap_tests.rs`, `src/command.rs` (`set_user_faction`, `rank_values`, `rank_count_internal`), `src/main.rs` (config field), `deploy/config/*.example` | maybe (as an option) |
 | Public campaign data: `sbcampaign <config> --public-export` writes a read-only, privacy-filtered JSON snapshot (period, war tide per sector, side summaries, rankings with display names only, latest battles; schema 1) for the steelcore web page; unit `steelcore-public` + timer | `src/campaign_core/public.rs`, `src/campaign_core/public_tests.rs`, `src/main.rs` (switch), `deploy/units/steelcore-public.*`, `deploy/caddy-api.core.example`, `deploy/README.md` ("Public campaign data") | no (fork infrastructure) |
-| Core split: players, identities, display names, accesses, idempotency keys and the Core API audit move into schema `core` (takeover with row count and md5 check, way back, own connection pool with `search_path = core`); the campaign keeps schema `public` and refers to the core by value only | `sql/fork/core_split.sql`, `sql/fork/core_unsplit.sql`, `sql/fork/gateway_annul.sql` (schema-qualified), `src/campaign_core/mod.rs` (`connect_core`), `src/campaign_core/identity.rs`, `src/campaign_core/profile.rs`, `src/main.rs` (open the core pool), `tools/test_core_split.sh` | no |
+| Core split: players, identities, display names, accesses, idempotency keys and the Core API audit move into schema `core` (takeover with row count and md5 check, own connection pool with `search_path = core`); the campaign keeps schema `public` and refers to the core by value only | `sql/fork/core_split.sql`, `sql/fork/gateway_annul.sql` (schema-qualified), `src/campaign_core/mod.rs` (`connect_core`), `src/campaign_core/identity.rs`, `src/campaign_core/profile.rs`, `src/main.rs` (open the core pool), `tools/test_maint.sh` | no |
 | Season reset that keeps the core: `campaign_reset()` empties every campaign table, refills the shop, starts round 1 / turn 1 and checks that the core did not change; maintenance units with backup first; restore keeps the core unless asked; test-first deploy (`releases/test`, `deploy.sh --test`) | `sql/fork/season_reset.sql`, `deploy/server/maint.sh`, `deploy/server/restore.sh`, `deploy/server/activate.sh`, `deploy/deploy.sh`, `deploy/units/steelcore-maint.service`, `deploy/units/steelcore-test-*.service`, `src/campaign_core/reset_tests.rs`, `tools/test_activate.sh` | no |
 | Fix: rank awards could not be claimed. `AwardAvailable` took the best place with `Option::min` over the four categories, which is `None` as soon as one category has no place (`None` orders before `Some`), so the game got an empty list ("No top-rank player awards can be received.") unless a pilot was placed in all four categories; now the best set place counts, like the original C server. `AwardRanks` reports the kill-points place as category 3 (kill points, as ranked by `give_turn_award`) instead of 2 (kill count) and answers an empty list instead of a database error when the award is gone; `AwardClaim` hands out nothing (status 1) without an open award or for a VT the award does not offer (the game claims with an empty list or exactly the offered VT) | `src/command.rs` (`best_award_rank`, `award_vt`, `award_available`, `award_ranks`, `award_claim`), `src/command/tx.rs` (log text), `src/campaign_core/award_tests.rs` | **yes** (the first two are upstream bugs of the Rust port) |
 | Trades in the chat room: the token is bound to the identity that asked for it and to the named partner pilot, expires, is used once per command and is never 0; exactly the issuer and the partner meet; VTs move only if both report the same swap and the giver owns every VT, both sides in one transaction (upstream paired the commands with a barrier only) | `src/command.rs`, `src/campaign_core/trade_tests.rs` | yes, after review (see "Trades") |
@@ -243,15 +243,12 @@ instance is therefore split into two parts (`sql/fork/core_split.sql`):
   table, compares row count and an md5 over all rows with the source (the
   fingerprint formula of `collect-status.sh`, so the values can be checked
   against the fingerprint file taken before the deploy), records them in
-  `core.split_report` (`deploy.sh --report <db>` prints it), and only then
+  `core.split_report`, and only then
   drops the foreign keys of campaign tables to the old tables, deletes the
   moved audit rows and drops the old tables. Any difference rolls the whole
   transaction back.
-- **Way back:** `sql/fork/core_unsplit.sql` (not in the migration list; run
-  through `maint.sh unsplit` right before rolling back to a release from
-  before the split) puts everything back as before, compared the same way;
-  core audit rows get new ids. Or restore the backup taken before the
-  deploy with `RESTORE_CORE` (see `deploy/README.md`).
+- **Way back:** removed with the campaign restart with 0.10.0 (W937: no
+  release before the split runs on the new database).
 - **Season reset:** `campaign_reset(apply, turn1_end, source)` in
   `sql/fork/season_reset.sql` empties every table in `public` except
   `fork_migrations`, refills the shop (stock = limit, serials from 1), starts
@@ -268,10 +265,11 @@ instance is therefore split into two parts (`sql/fork/core_split.sql`):
 - **Tests:** `db_core_survives_season_reset` (own database
   `SBCAMPAIGN_TEST_RESET_DATABASE_URL`: names, 7-day limit, 30-day
   reservation and identities unchanged after a reset, a new account on the
-  next session), `tools/test_core_split.sh` (takeover with synthetic season
-  data, second run, annulment, reset through `maint.sh` with backup, restore
-  of the campaign only, refusal of a pre-split dump, way back, split again,
-  way back through a pre-split backup), `tools/test_activate.sh` (test-first
+  next session), `tools/test_maint.sh` (W937, replaces
+  `tools/test_core_split.sh`: synthetic season data on a fresh database,
+  second run, annulment, reset through `maint.sh` with backup, restore of the
+  campaign only, refusal of a dump with other schema files, restore of
+  everything with `RESTORE_CORE`), `tools/test_activate.sh` (test-first
   deploy). All other tests run unchanged against the split schema.
 
 ## Pilot campaign data (W838)
@@ -1502,9 +1500,7 @@ strong they play (fine balance), from an internal Elo of the players.
   Elo fifth, share of plans at the limit; for the last week (Monday 06:00 UTC
   to Monday) and since the start. Unit `steelcore-calibration` + weekly timer.
 - **Core and campaign**: no foreign key between the schemas (rating events
-  name battles and plans by value). The way back to a release before the core
-  split (`core_unsplit.sql`) drops the rating tables with schema `core`; the
-  ratings then start again at the veteran.
+  name battles and plans by value).
 
 Tests: `campaign_core::rating_tests` (the examples of §12.1: +-10 / +-20 at
 50 %, 1450 against 1350 = 64 %, +7 / -13; bot anchors; provisional phase and

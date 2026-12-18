@@ -101,7 +101,7 @@ jobs:
           bash deploy/server/migrate.sh migrate_ci_prod sql/fork/preseason.sql
           test "$(psql -At -d migrate_ci_prod -c 'SELECT count(*) FROM settings')" = 1
 
-      - name: Database tests (identity, core boundary, gateway, season reset) and identity backfill
+      - name: Database tests (identity, core boundary, gateway, season reset)
         env:
           PGHOST: 127.0.0.1
           PGUSER: sbcampaign
@@ -125,17 +125,15 @@ jobs:
           grep -q "db_turn_awards_reach_the_game_and_can_be_claimed ... ok" dbtest.log
           grep -q "db_round_award_uses_the_best_set_place ... ok" dbtest.log
           grep -q "db_one_statistic_per_player_over_all_sides ... ok" dbtest.log
-          createdb backfill_ci
-          bash tools/test_identity_backfill.sh backfill_ci
 
-      - name: Core split (takeover, season reset, restore, way back), test-only deploy, campaign reset into a new database
+      - name: Maintenance (season reset, backup, restore), test-only deploy, campaign reset into a new database
         env:
           PGHOST: 127.0.0.1
           PGUSER: sbcampaign
           PGDATABASE: loc_campaign
         run: |
-          createdb split_ci
-          bash tools/test_core_split.sh split_ci
+          createdb maint_ci
+          bash tools/test_maint.sh maint_ci
           bash tools/test_activate.sh
           createdb reset_campaign_ci
           bash tools/test_reset_campaign.sh reset_campaign_ci

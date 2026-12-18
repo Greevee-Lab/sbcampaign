@@ -19,12 +19,8 @@
 #                                           keep players and display names
 #                                           (dry run without "apply"; with
 #                                           "apply": stop, backup, reset, start)
-#   deploy/deploy.sh --report <db>          read only: values checked by the core
-#                                           split, row counts, period
-#   deploy/deploy.sh --unsplit <db> [apply] [--confirm-production]
-#                                           way back from the core split
-#                                           (stops the instance, leaves it
-#                                           stopped for the rollback)
+#   deploy/deploy.sh --report <db>          read only: row counts of every
+#                                           campaign and core table, period
 #
 # Environment:
 #   STEELCORE_SSH      ssh target, e.g. deploy@campaign.example.org (required)
@@ -63,7 +59,7 @@ case "${1:-}" in
     sudo steelnet-admin logs steelcore-annul 6"
   exit $?
   ;;
---reset | --unsplit | --report)
+--reset | --report)
   action=${1#--}
   db=${2:-}
   shift 2 || true
@@ -92,7 +88,6 @@ case "${1:-}" in
   conf=; $confirm && conf="touch /etc/steelcore/maint/CONFIRM_PRODUCTION"
   if $apply; then
     restart="sudo steelnet-admin svc start $svc"
-    [ "$action" = unsplit ] && restart="echo '$svc stays stopped: roll back now (deploy.sh --rollback <release before the split>)'"
     remote "set -e; umask 027; mkdir -p -m 2770 /etc/steelcore/maint
       echo '$line' > /etc/steelcore/maint/$db.request; $conf
       sudo steelnet-admin svc stop $svc

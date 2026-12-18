@@ -16,9 +16,11 @@
 #      the campaign of yesterday with today's players and names,
 #   4. or, only if RESTORE_DIR/RESTORE_CORE exists, restores everything
 #      (drops schemas public, core and meta, restores the whole dump): disaster
-#      recovery, or the way back to the state before the core split. A dump
-#      from before the split (players still in public) can only be restored
-#      this way,
+#      recovery. A campaign-only restore needs a dump with the same schema
+#      files as the database (the names in fork_migrations, W937): a dump of
+#      another schema (e.g. from before the campaign restart with 0.10.0)
+#      would put a campaign beside a core and meta it was not built for, so
+#      it can only be restored this way,
 #   5. deletes the plain dump and the confirmation files in every case.
 #
 # Environment: RESTORE_DIR [/etc/steelcore/restore],
@@ -52,10 +54,13 @@ if command -v systemctl >/dev/null && systemctl is-active --quiet "$unit"; then
   exit 2
 fi
 
-toc=$(pg_restore -l "$dump")
-# Before the core split the players were campaign tables (public.player).
-presplit=false
-grep -Eq '^[0-9]+; [0-9]+ [0-9]+ TABLE public player ' <<<"$toc" && presplit=true
+# The schema files applied to the dump and to the database (names only: a
+# repeatable file may differ in content between releases and is applied
+# again by the next migrate.sh).
+migrations() { sort | tr -d '\r'; }
+dump_migrations=$(pg_restore --data-only --table=fork_migrations -f - "$dump" |
+  awk '/^COPY / { on = 1; next } /^\\\.$/ { on = 0 } on { print $1 }' | migrations)
+db_migrations=$(psql -X -q -At -d "$db" -c 'SELECT name FROM fork_migrations' | migrations)
 
 if [ -f "$dir/RESTORE_CORE" ]; then
   echo "restoring $(basename "$dump") into $db: everything (campaign and core)"
@@ -67,8 +72,9 @@ CREATE SCHEMA public;
 SQL
   pg_restore --no-owner --no-privileges --exit-on-error -d "$db" "$dump"
 else
-  if $presplit; then
-    echo "$(basename "$dump") is from before the core split (players in public): it would bring back"       "old players and names; restore it only with $dir/RESTORE_CORE (replaces the core too)" >&2
+  if [ -z "$dump_migrations" ] || [ "$dump_migrations" != "$db_migrations" ]; then
+    echo "$(basename "$dump") has other schema files than $db (fork_migrations): restore it only with" \
+      "$dir/RESTORE_CORE (replaces the core and meta too)" >&2
     exit 2
   fi
   echo "restoring $(basename "$dump") into $db: campaign only, the core stays"
