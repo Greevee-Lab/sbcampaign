@@ -571,6 +571,8 @@ struct Row {
     vt_type: Option<i16>,
     /// W865: seconds from the pilot's sortie to this report (None: no sortie).
     fought_secs: Option<i64>,
+    /// When the report arrived (W933 N1: the item drop's report window).
+    at: DateTime<Utc>,
 }
 
 /// A user report of a settled battle, for the pay check (K02).
@@ -693,7 +695,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT g.result_id, g.player_id, g.identity_id, g.kind, g.faction::text AS faction, g.points,
                 g.applied_at IS NOT NULL AS applied, v.vt_types, v.vt_type,
-                floor(EXTRACT(EPOCH FROM (g.at - v.sortied_at)))::bigint AS fought_secs
+                floor(EXTRACT(EPOCH FROM (g.at - v.sortied_at)))::bigint AS fought_secs, g.at
          FROM gateway_result g LEFT JOIN battle_vt v ON v.result_id = g.result_id
          WHERE g.battle_id = $1 AND g.annulled_at IS NULL ORDER BY g.result_id FOR UPDATE OF g",
     )
@@ -999,6 +1001,7 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         .enumerate()
         .map(|(i, u)| super::items::SettledReport {
             player_id: u.player_id,
+            reported_at: u.at,
             won: d.outcome == Outcome::Scored
                 && !d.draw
                 && d.sides[i].is_some()

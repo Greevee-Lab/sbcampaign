@@ -938,3 +938,82 @@ async fn db_w932_new_pilot_and_sweep() {
     let pending: bool = sqlx::query_scalar("SELECT pending FROM item_account WHERE player_id = $1").bind(b).fetch_one(&pool).await.unwrap();
     assert!(!pending);
 }
+
+// ---- W933: follow-up review -----------------------------------------------------
+
+/// N1: a drop counts only if the pilot's own report comes at most
+/// ROLL_REPORT_SECS after the roll. N2: a roll the pilot has reported on is
+/// not open (the next mission rolls). N3: a drop of a key whose earlier
+/// battle is settled already is refused at a second settlement.
+#[tokio::test]
+async fn db_w933_report_window_open_roll_key() {
+    let Some(pool) = test_pool().await else { return };
+    let round = own_round();
+    let t0 = future();
+    let s = |sec: i64| t0 + Duration::seconds(sec);
+    let (w, l) = (pl(round, 91), pl(round, 92));
+    let c = checks(Mode::Enforce);
+    use items::RollRefusal::*;
+    for (p, f) in [(w, "hsd"), (l, "prf")] {
+        account(&pool, p, f, &pilot(&[])).await;
+    }
+    let hit = RollOutcome::Rolled { item: Some(0), tier: 2 };
+
+    // N1: report exactly at the limit counts, one second later does not.
+    let k1 = key();
+    for p in [w, l] {
+        claim(&pool, p, &k1, s(-100)).await;
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k1, s(0), (round, 2), &[0, 0]).await, hit);
+    fight(&pool, &c, (round, 2, 1), (w, l), &k1, s(items::ROLL_REPORT_SECS)).await;
+    assert_eq!(drop_state(&pool, w, &k1).await.0, "confirmed");
+    let k2 = key();
+    for p in [w, l] {
+        claim(&pool, p, &k2, s(1000)).await;
+    }
+    assert_eq!(roll(&pool, &c.items, w, &k2, s(1100), (round, 2), &[0, 0]).await, hit);
+    fight(&pool, &c, (round, 2, 2), (w, l), &k2, s(1100 + items::ROLL_REPORT_SECS + 1)).await;
+    assert_eq!(drop_state(&pool, w, &k2).await.1.as_deref(), Some("late_report"));
+    assert_eq!(acct(&pool, w).await[0], 1, "only the drop reported in time");
+
+    // N2: W's roll of k3 is open until he reports on it, then k4 rolls.
+    let (k3, k4) = (key(), key());
+    claim(&pool, w, &k3, s(2000)).await;
+    assert_eq!(roll(&pool, &c.items, w, &k3, s(2100), (round, 2), &[0, 0]).await, hit);
+    claim(&pool, w, &k4, s(2110)).await;
+    assert_eq!(roll(&pool, &c.items, w, &k4, s(2180), (round, 2), &[0, 0]).await, RollOutcome::Refused(OpenRoll));
+    report(&pool, (round, 2, 3), w, "hsd", true, s(2103), &k3).await;
+    assert_eq!(roll(&pool, &c.items, w, &k4, s(2185), (round, 2), &[0, 0]).await, hit);
+
+    // N3: a drop of k1 (settled above) that slipped in (a roll racing that
+    // settlement) is refused at the settlement of a second battle of k1.
+    sqlx::query("INSERT INTO item_roll (player_id, lobby_key, round, turn, tier, hit, rolled_at) VALUES ($1, $2, $3, 2, 2, true, $4)")
+        .bind(l)
+        .bind(k1.to_vec())
+        .bind(round)
+        .bind(s(3000))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO item_drop (round, turn, tier, lobby_key, player_id, item, rolled_at) VALUES ($1, 2, 2, $2, $3, 0, $4)")
+        .bind(round)
+        .bind(k1.to_vec())
+        .bind(l)
+        .bind(s(3000))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let b2: i64 = sqlx::query_scalar("INSERT INTO battle (round, turn, \"map\", opened_at, lobby_key) VALUES ($1, 2, 4, $2, $3) RETURNING battle_id")
+        .bind(round)
+        .bind(s(3001))
+        .bind(k1.to_vec())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let rep = [items::SettledReport { player_id: l, reported_at: s(3002), won: true }];
+    items::settle_battle(&mut tx, &c.items, b2, true, &rep, s(3010)).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(drop_state(&pool, l, &k1).await.1.as_deref(), Some("key_settled"));
+    assert_eq!(acct(&pool, l).await[0], 0);
+}

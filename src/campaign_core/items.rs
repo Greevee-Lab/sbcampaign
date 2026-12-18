@@ -209,6 +209,10 @@ pub const ROLL_OPEN_SECS: i64 = 15 * 60;
 /// The earliest roll after the key claim. The game claims the key at the
 /// mission start and asks for the roll at its end (security review W932 M1).
 pub const ROLL_MIN_CLAIM_AGE_SECS: i64 = 60;
+/// A drop counts only if the pilot's own result report arrives at most this
+/// long after the roll (review W933 N1; the game reports about 3 s after the
+/// roll). Closes "roll early, abort on a miss, play out only the hits".
+pub const ROLL_REPORT_SECS: i64 = 120;
 
 /// Why a roll is refused (security review W932 M1). Every refusal is final
 /// for the mission: the game gets no item.
@@ -380,8 +384,14 @@ pub async fn roll_at(
     if other_turn {
         return Ok(Refused(RollRefusal::Stale));
     }
-    // At most one open roll per pilot.
-    let open: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_roll WHERE player_id = $1 AND closed_at IS NULL AND rolled_at > $2)")
+    // At most one open roll per pilot. A roll the pilot has reported on
+    // already is not open (W933 N2: a quick follow-up mission gets its roll;
+    // its drop counts only with that report, N1).
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM item_roll r WHERE r.player_id = $1 AND r.closed_at IS NULL AND r.rolled_at > $2
+             AND NOT EXISTS (SELECT 1 FROM gateway_result g
+                             WHERE g.lobby_key = r.lobby_key AND g.player_id = r.player_id AND g.kind = 'user_points'))",
+    )
         .bind(player)
         .bind(open_since(now))
         .fetch_one(&mut *conn)
@@ -429,6 +439,9 @@ pub async fn roll_at(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledReport {
     pub player_id: Uuid,
+    /// When his report arrived (W933 N1: at most [`ROLL_REPORT_SECS`] after
+    /// the roll).
+    pub reported_at: DateTime<Utc>,
     pub won: bool,
 }
 
@@ -437,8 +450,10 @@ pub struct SettledReport {
 /// `scored`: the battle outcome is `scored`; `reports`: every user report.
 ///
 /// Every roll of the battle's key is closed: the key never rolls or drops
-/// again (W932 M1). A drop counts only in the turn it was rolled in and
-/// while it is open.
+/// again (W932 M1). A drop counts only in the turn it was rolled in, while it
+/// is open, if the pilot's own report came at most [`ROLL_REPORT_SECS`] after
+/// the roll (W933 N1) and no other battle with the key is settled already
+/// (W933 N3).
 pub async fn settle_battle(
     conn: &mut PgConnection,
     c: &ItemDrops,
@@ -463,6 +478,16 @@ pub async fn settle_battle(
     for id in &ids {
         super::hangar::lock_pilot(conn, *id).await?;
     }
+    // W933 N3: a key carries the drops of one battle only. The settlement of
+    // the first battle closes every roll of the key and roll_at refuses a
+    // settled key; this closes the race of a roll with that settlement.
+    let key_settled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM battle WHERE lobby_key = $1 AND battle_id <> $2 AND settled_at IS NOT NULL)",
+    )
+    .bind(&key)
+    .bind(battle_id)
+    .fetch_one(&mut *conn)
+    .await?;
     let drops: Vec<(i64, Uuid, i16, i16, i16, DateTime<Utc>)> = sqlx::query_as(
         "SELECT drop_id, player_id, item, round, turn, rolled_at FROM item_drop
          WHERE lobby_key = $1 AND state = 'rolled' ORDER BY player_id FOR UPDATE",
@@ -473,9 +498,11 @@ pub async fn settle_battle(
     for (drop_id, player, item, d_round, d_turn, rolled_at) in drops {
         let report = reports.iter().find(|r| r.player_id == player);
         let reason = match report {
+            _ if key_settled => Some("key_settled"),
             _ if (d_round, d_turn) != (b_round, b_turn) => Some("stale_roll"),
             _ if rolled_at <= open_since(now) => Some("expired"),
             None => Some("no_report"),
+            Some(r) if r.reported_at > rolled_at + chrono::Duration::seconds(ROLL_REPORT_SECS) => Some("late_report"),
             Some(_) if !scored => Some("not_scored"),
             Some(r) if !r.won => Some("not_won"),
             Some(_) => None,

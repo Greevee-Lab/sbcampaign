@@ -1032,8 +1032,10 @@ chosen by a client:
    - `stale`: the pilot's roll of the key, or a battle of the key, belongs to
      another turn (a last-turn roll never gives tier 9 later);
    - `open_roll`: the pilot has another open roll. A roll is open until the
-     battle of its key is settled or `ROLL_OPEN_SECS` (15 min) passed, so a
-     lost or refused roll is not replaced by claiming a new key.
+     battle of its key is settled, `ROLL_OPEN_SECS` (15 min) passed, or the
+     pilot reported his result with its key (review W933 N2: a quick
+     follow-up mission gets its roll), so a lost or refused roll is not
+     replaced by claiming a new key.
 3. The game credits exactly that item, and only after its own win check.
    Without an answer (no channel, a server without item drops, a refusal)
    the game credits nothing.
@@ -1041,8 +1043,11 @@ chosen by a client:
    closed, and a drop is `confirmed` for a pilot who reported a win himself
    and whose side won the **scored** battle (K01 pairing; bots count as a
    party like for the war points), rolled in the battle's turn and less than
-   `ROLL_OPEN_SECS` ago. Every other drop is `refused` (`not_won`,
-   `not_scored` = unpaired or annulled, `no_report`, `stale_roll`, `expired`,
+   `ROLL_OPEN_SECS` ago, whose own report arrived at most `ROLL_REPORT_SECS`
+   (120 s) after the roll (review W933 N1; the game reports about 3 s after
+   it), and no other battle of the key is settled already (N3). Every other
+   drop is `refused` (`not_won`, `not_scored` = unpaired or annulled,
+   `no_report`, `late_report`, `key_settled`, `stale_roll`, `expired`,
    `pilot_deleted`, `new_pilot`; `late`/`expired` by the sweep). Empty places
    and bots never ask, so they never get an item. Known limit: a win against
    an opponent who quits (no loss report) is unpaired and gives no item, like
@@ -1060,7 +1065,9 @@ the drop counts. The server cannot see the mission end itself (no report
 exists yet); a modified client can therefore ask early, but it gains at most
 knowledge of its own upcoming battle: one roll per pilot and key, no new key
 while a roll is open, no roll on a settled key or in another turn, the drop
-only with a scored win of that battle within 15 minutes of the roll.
+only with a scored win of that battle whose own report came at most 120 s
+after the roll (review W933 N1: "roll early, abort on a miss, play out only
+the hits" needs a won battle within 120 s of each roll).
 
 **Item account** (`item_account`, the shadow stock): per pilot the most he
 can hold of each item. A confirmed drop raises it by 1; a save that holds less

@@ -41,6 +41,10 @@ CREATE TABLE item_roll (
     battle_id  bigint      REFERENCES battle (battle_id) ON DELETE SET NULL,
     UNIQUE (player_id, lobby_key)
 );
+-- Review W933 N4: the battles and reports of a key (roll_at, settlement,
+-- open rolls); IF NOT EXISTS, the migration stays idempotent for them.
+CREATE INDEX IF NOT EXISTS battle_lobby_key_idx ON battle (lobby_key);
+CREATE INDEX IF NOT EXISTS gateway_result_lobby_key_idx ON gateway_result (lobby_key, player_id);
 CREATE INDEX item_roll_open_idx ON item_roll (player_id) WHERE closed_at IS NULL;
 CREATE INDEX item_roll_key_idx ON item_roll (lobby_key) WHERE closed_at IS NULL;
 
