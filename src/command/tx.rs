@@ -239,10 +239,15 @@ pub enum TxCommand {
     TradeUserInfo {
         status: u8,
         delay: u16,
+        /// W941 K1: reason of a refusal (`TRADE_REFUSED`), for the audit
+        /// only - never on the wire.
+        refused: Option<&'static str>,
     },
     TradeVT {
         status: u8,
         vt_list: VTEntryList,
+        /// W941 K1: as for `TradeUserInfo`.
+        refused: Option<&'static str>,
     },
 }
 
@@ -442,10 +447,10 @@ impl fmt::Display for TxCommand {
             TxCommand::TradeToken { status, token } => {
                 write!(f, "TradeToken ({}) - Token {:08X}", status, token)
             }
-            TxCommand::TradeUserInfo { status, delay } => {
+            TxCommand::TradeUserInfo { status, delay, .. } => {
                 write!(f, "TradeUserInfo ({}) - Delay {}", status, delay)
             }
-            TxCommand::TradeVT { status, vt_list } => {
+            TxCommand::TradeVT { status, vt_list, .. } => {
                 write!(f, "TradeVT ({}) - VtListLen {}", status, vt_list.len())
             }
         }
@@ -862,12 +867,12 @@ impl Encoder<TxCommand> for CampaignCodec {
                 data.put_u32_le(token);
                 TxID::TradeToken
             }
-            TxCommand::TradeUserInfo { status, delay } => {
+            TxCommand::TradeUserInfo { status, delay, .. } => {
                 data.put_u8(status);
                 data.put_u16(delay);
                 TxID::TradeUserInfo
             }
-            TxCommand::TradeVT { status, vt_list } => {
+            TxCommand::TradeVT { status, vt_list, .. } => {
                 data.put_u8(status);
                 encode_vt_entry_list(&mut data, &vt_list)?;
                 TxID::TradeVT

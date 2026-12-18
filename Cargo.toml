@@ -10,6 +10,10 @@ edition = "2024"
 # (e.g. for local testing on machines without systemd).
 default = ["journal"]
 journal = ["dep:systemd"]
+# W935 Nachtrag 2: test switches read from the environment (trade timing of
+# the end-to-end race tests). Test builds only; never in a release build:
+#   cargo build --release --features test-hooks
+test-hooks = []
 
 [dependencies]
 bytes = "1.12.1"

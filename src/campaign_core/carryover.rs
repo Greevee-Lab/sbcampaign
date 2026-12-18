@@ -39,6 +39,9 @@ use uuid::Uuid;
 pub const MAX_GEN1: usize = 3;
 /// Gen 2 a pilot with a rank may carry over.
 pub const MAX_GEN2: usize = 1;
+// W935 Nachtrag 2: the new round starts with empty garages; a pilot gets at
+// most one round prize and the carried VTs, far within the game's VT list.
+const _: () = assert!(1 + MAX_GEN1 + MAX_GEN2 <= hangar::VT_SLOTS as usize);
 /// Share of the supply points carried over, in percent, and its cap.
 pub const SP_SHARE_PCT: i64 = 10;
 pub const SP_SHARE_MAX: i64 = 20_000;
@@ -132,7 +135,8 @@ pub enum ChooseError {
     TooManyGen1,
     /// More than 1 Gen 2, or a Gen 2 without a rank.
     TooManyGen2,
-    /// Does not fit into the hangar of its side (600).
+    /// Does not fit into the hangar of its side (600) or its VT list (60,
+    /// W935 Nachtrag 3).
     Hangar,
 }
 
@@ -399,6 +403,12 @@ async fn apply(tx: &mut PgConnection, player: Uuid, round: i16, picks: &[(i16, i
         let name = side_name(side);
         let need: u32 = chosen.iter().filter(|c| c.faction == name).map(|c| hangar::space(c.vt_type).unwrap_or(0)).sum();
         if need > 0 && !hangar::fits(hangar::used(tx, player, side).await?, need) {
+            return Ok(Err(ChooseError::Hangar));
+        }
+        // W935 Nachtrag 3 (K1): the VT list of the side stays within
+        // hangar::VT_SLOTS (60) too, also after purchases in turn 1.
+        let add = u32::try_from(chosen.iter().filter(|c| c.faction == name).count()).unwrap_or(u32::MAX);
+        if add > 0 && !hangar::slots_fit(hangar::vt_count(tx, player, side).await?, add) {
             return Ok(Err(ChooseError::Hangar));
         }
     }

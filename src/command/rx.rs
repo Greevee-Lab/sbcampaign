@@ -206,6 +206,9 @@ pub enum RxCommand {
         pilot_name: String,
         token: TradeToken,
         pilot_data: PilotData,
+        /// W935 Nachtrag 4: the client's announcement of a VT part
+        /// ([`TRADE_ANNOUNCE_MAGIC`]); `None` without one.
+        vt_part: Option<bool>,
     },
     TradeVT {
         token: TradeToken,
@@ -484,6 +487,35 @@ fn decode_pilot_data<R: Buf + Read>(data: &mut R) -> Result<PilotData, CampaignC
     return Ok(pilot_data);
 }
 
+/// W935 Nachtrag 4: the Steelbound client's announcement of a trade's VT
+/// part, appended behind the pilot data of a TradeUserInfo (its own format,
+/// not part of the game's protocol): magic `SBVA`, version 1, flags (bit 0:
+/// VTs are among the trade objects of either side, i.e. a TradeVT follows).
+/// Bound to the token and the trade by the frame it travels in.
+pub const TRADE_ANNOUNCE_MAGIC: [u8; 4] = *b"SBVA";
+pub const TRADE_ANNOUNCE_VERSION: u8 = 1;
+pub const TRADE_ANNOUNCE_FLAG_VT: u8 = 1;
+pub const TRADE_ANNOUNCE_LEN: usize = 6;
+
+/// The announcement behind the pilot data: `None` without one (a game
+/// without the Steelbound client), `Some(vt_part)` with one. Anything else
+/// behind the pilot data is a broken frame.
+fn decode_trade_announce<R: Buf>(data: &mut R) -> Result<Option<bool>, CampaignCodecError> {
+    let rest = data.remaining();
+    if rest == 0 {
+        return Ok(None);
+    }
+    if rest != TRADE_ANNOUNCE_LEN {
+        return Err(CampaignCodecError::InvalidTradeAnnounce(rest));
+    }
+    let mut block = [0u8; TRADE_ANNOUNCE_LEN];
+    data.copy_to_slice(&mut block);
+    if block[0..4] != TRADE_ANNOUNCE_MAGIC || block[4] != TRADE_ANNOUNCE_VERSION || block[5] & !TRADE_ANNOUNCE_FLAG_VT != 0 {
+        return Err(CampaignCodecError::InvalidTradeAnnounce(rest));
+    }
+    Ok(Some(block[5] & TRADE_ANNOUNCE_FLAG_VT != 0))
+}
+
 fn decode_vt_entry_list<R: Buf + Read>(data: &mut R) -> Result<VTEntryList, CampaignCodecError> {
     let count = data.try_get_u16_le()? as usize;
     let mut list: VTEntryList = Vec::with_capacity(count);
@@ -700,6 +732,7 @@ impl Decoder for CampaignCodec {
                 pilot_name: decode_name(&mut data)?,
                 token: data.try_get_u32_le()?,
                 pilot_data: decode_pilot_data(&mut data)?,
+                vt_part: decode_trade_announce(&mut data)?,
             },
             RxID::TradeVT => RxCommand::TradeVT {
                 token: data.try_get_u32_le()?,
@@ -737,5 +770,42 @@ mod tests {
             _ => panic!("expected a decoded XUID command"),
         }
         assert!(buf.is_empty());
+    }
+
+    /// A TradeUserInfo frame as the game builds it (`FUN_00120A90`: name,
+    /// token, pilot length, pilot), with `tail` behind the pilot data.
+    fn trade_user_info_frame(tail: &[u8]) -> BytesMut {
+        let mut p = Vec::new();
+        p.extend_from_slice(b"W935N4\0\0\0\0\0\0\0\0\0\0");
+        p.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        p.extend_from_slice(&PILOT_DATA_LENGTH.to_le_bytes());
+        p.extend_from_slice(&[0u8; PILOT_DATA_LENGTH as usize]);
+        p.extend_from_slice(tail);
+        let mut frame = BytesMut::new();
+        frame.extend_from_slice(&(p.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&(RxID::TradeUserInfo as u16).to_le_bytes());
+        frame.extend_from_slice(&p);
+        frame
+    }
+
+    /// W935 Nachtrag 4: the Steelbound client's announcement behind the
+    /// pilot data; none is `None`, anything else behind it a broken frame.
+    #[test]
+    fn w935_n4_trade_announce() {
+        let decode = |tail: &[u8]| CampaignCodec.decode(&mut trade_user_info_frame(tail));
+        let vt_part = |tail: &[u8]| match decode(tail) {
+            Ok(Some(RxCommand::TradeUserInfo { vt_part, token, .. })) => {
+                assert_eq!(token, 0x1234_5678);
+                Some(vt_part)
+            }
+            _ => None,
+        };
+        assert_eq!(vt_part(&[]), Some(None), "game without the Steelbound client");
+        assert_eq!(vt_part(b"SBVA\x01\x01"), Some(Some(true)));
+        assert_eq!(vt_part(b"SBVA\x01\x00"), Some(Some(false)));
+        for bad in [&b"SBVA\x01"[..], b"SBVA\x01\x01\x00", b"SBVB\x01\x01", b"SBVA\x02\x01", b"SBVA\x01\x02", b"SBVA\x01\x81", b"\x00"] {
+            assert!(matches!(decode(bad), Err(CampaignCodecError::InvalidTradeAnnounce(_))), "{bad:?}");
+        }
+        assert_eq!(TRADE_ANNOUNCE_LEN, 4 + 1 + 1);
     }
 }

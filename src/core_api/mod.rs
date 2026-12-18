@@ -367,13 +367,15 @@ pub trait CampaignCore: Send + Sync {
     /// TradeToken.
     fn create_trade_token(&self, client: &mut Client, pilot_name: String)
     -> impl Future<Output = CommandResult> + Send;
-    /// TradeUserInfo.
+    /// TradeUserInfo. `vt_part`: the client's announcement of a VT part
+    /// (W935 Nachtrag 4), `None` without one.
     fn trade_pilot(
         &self,
         client: &mut Client,
         pilot_name: String,
         token: u32,
         pilot_data: PilotData,
+        vt_part: Option<bool>,
     ) -> impl Future<Output = CommandResult> + Send;
     /// TradeVT.
     fn trade_vts(

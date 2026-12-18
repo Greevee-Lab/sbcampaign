@@ -58,6 +58,11 @@ pub enum CampaignCodecError {
     #[error("Invalid VT List. length: {0}")]
     InvalidListSize(usize),
 
+    /// W935 Nachtrag 4: bytes behind the pilot data of a TradeUserInfo that
+    /// are not the Steelbound client's announcement.
+    #[error("Invalid trade announcement. length: {0}")]
+    InvalidTradeAnnounce(usize),
+
     #[error("Not enough data in payload")]
     InsufficientData(#[from] bytes::TryGetError),
 
@@ -72,7 +77,7 @@ const NAME_CSTR_LEN: usize = 16;
 
 const PILOT_DATA_NAME_OFFSET: usize = 40;
 pub const PILOT_DATA_LENGTH: u16 = 1816;
-type PilotData = [u8; PILOT_DATA_LENGTH as usize];
+pub(crate) type PilotData = [u8; PILOT_DATA_LENGTH as usize];
 
 pub fn pilot_data_decode_name(data: &PilotData) -> Result<String, CampaignCodecError> {
     let mut name_bytes = [0u8; NAME_CSTR_LEN + 1];
@@ -772,17 +777,41 @@ struct GarageTypeSerial {
     serial: i64,
 }
 
+use crate::campaign_core::hangar::VT_SLOTS;
+
+/// W935 Nachtrag 2: do `add` more VTs fit into a pilot's VT list on a
+/// side ([`VT_SLOTS`])? Takes the pilot's lock, so the answer holds until the
+/// end of the caller's transaction.
+async fn vt_slots_left(transaction: &mut sqlx::PgConnection, xuid: Uuid, faction: Faction, add: usize) -> Result<bool, sqlx::Error> {
+    crate::campaign_core::hangar::lock_pilot(&mut *transaction, xuid).await?;
+    vt_slots_free(transaction, xuid, faction, add).await
+}
+
+/// [`vt_slots_left`] without taking the lock (the caller holds it).
+async fn vt_slots_free(transaction: &mut sqlx::PgConnection, xuid: Uuid, faction: Faction, add: usize) -> Result<bool, sqlx::Error> {
+    let count = crate::campaign_core::hangar::vt_count(&mut *transaction, xuid, faction).await?;
+    Ok(crate::campaign_core::hangar::slots_fit(count, u32::try_from(add).unwrap_or(u32::MAX)))
+}
+
 // Garage Management
 pub async fn vt_owned(client: &mut Client) -> CommandResult {
     let pg = get_pool();
 
-    let garage_list: Vec<GarageTypeSerial> = sqlx::query_as(
-        "SELECT type, serial FROM garage WHERE sortied = false AND faction = $2 AND xuid = $1",
+    // W935 Nachtrag 2: the game writes this list into the pilot record's
+    // 60 VT slots without a bound; never send more (one more row is fetched
+    // to notice and log a garage over the bound, data from before it).
+    let mut garage_list: Vec<GarageTypeSerial> = sqlx::query_as(
+        "SELECT type, serial FROM garage WHERE sortied = false AND faction = $2 AND xuid = $1 ORDER BY type, serial LIMIT $3",
     )
     .bind(client.xuid)
     .bind(client.faction)
+    .bind(i64::from(VT_SLOTS) + 1)
     .fetch_all(pg)
     .await?;
+    if garage_list.len() > VT_SLOTS as usize {
+        garage_list.truncate(VT_SLOTS as usize);
+        client.log(file!(), module_path!(), line!(), 4, format_args!("VtOwned: garage over {VT_SLOTS} VTs, list cut to {VT_SLOTS}"));
+    }
 
     let vt_list: VTEntryList = garage_list
         .iter()
@@ -796,6 +825,18 @@ pub async fn vt_owned(client: &mut Client) -> CommandResult {
 }
 
 pub async fn vt_add(client: &mut Client, vt_list_in: VTIDList) -> CommandResult {
+    vt_add_in(client, vt_list_in, false).await
+}
+
+/// [`vt_add`] for a caller that holds the pilot's lock
+/// ([`crate::campaign_core::hangar::lock_pilot`]) in a transaction of its own
+/// connection (`checks::add_vts`): the purchase runs on the server's pool, so
+/// taking the lock again here would wait for that caller forever.
+pub async fn vt_add_lock_held(client: &mut Client, vt_list_in: VTIDList) -> CommandResult {
+    vt_add_in(client, vt_list_in, true).await
+}
+
+async fn vt_add_in(client: &mut Client, vt_list_in: VTIDList, lock_held: bool) -> CommandResult {
     if get_config().steelbound_rules.enabled {
         let mut c = get_pool().acquire().await?;
         let (status, bought) = crate::campaign_core::economy::buy(&mut c, client.xuid, client.faction, &vt_list_in).await?;
@@ -823,6 +864,21 @@ pub async fn vt_add(client: &mut Client, vt_list_in: VTIDList) -> CommandResult 
     }
 
     let mut transaction = pg.begin().await?;
+
+    // W935 Nachtrag 2: no more than VT_SLOTS VTs on the side (the pilot's
+    // lock, here or held by the caller, keeps the count until the commit).
+    // Refused whole with the purchase refusal status: the game restores its
+    // pilot, nothing is lost.
+    let fits = if lock_held {
+        vt_slots_free(&mut transaction, client.xuid, client.faction, vt_list_in.len()).await?
+    } else {
+        vt_slots_left(&mut transaction, client.xuid, client.faction, vt_list_in.len()).await?
+    };
+    if !fits {
+        transaction.rollback().await?;
+        client.log(file!(), module_path!(), line!(), 4, format_args!("VtAdd refused (garage_full), {} asked", vt_list_in.len()));
+        return Ok(TxCommand::VtAdd { status: crate::campaign_core::economy::VT_ADD_REFUSED, vt_list: Vec::new() });
+    }
 
     // Fetch all relevant VT entries from the shop and lock them to prevent duplicate VTs from being created
     let mut shop_query_builder: QueryBuilder<Postgres> =
@@ -924,34 +980,41 @@ pub async fn vt_capture(
         return Ok(TxCommand::VtCapture { status: 0, pilot_name, vt_list });
     }
 
-    // Execute all queries in parallel. We want all of them to execute even if one fails
-    let mut query_futures = Vec::with_capacity(vt_list_in.len());
-    for vt in vt_list_in.iter() {
-        query_futures.push(
-            sqlx::query(
-                "
-                INSERT INTO garage (\"type\", \"serial\", xuid, faction)
-                VALUES ($3, $4, $1, $2)
-                ON CONFLICT (\"type\", \"serial\")
-                DO UPDATE SET sortied = false, faction = excluded.faction, xuid = excluded.xuid
-                ",
-            )
-            .bind(client.xuid)
-            .bind(client.faction)
-            .bind(vt.id as i16)
-            .bind(vt.serial as i64)
-            .execute(pg),
-        );
+    // W935 Nachtrag 2: only as many as the VT list has slots left (one
+    // transaction under the pilot's lock); the others stay with their owner
+    // and are not in the answer (the game takes the answer's list, as with
+    // the campaign rules' hangar).
+    let mut transaction = pg.begin().await?;
+    crate::campaign_core::hangar::lock_pilot(&mut transaction, client.xuid).await?;
+    let count = crate::campaign_core::hangar::vt_count(&mut transaction, client.xuid, client.faction).await?;
+    let free = VT_SLOTS.saturating_sub(count) as usize;
+    let mut vt_list = vt_list_in;
+    if vt_list.len() > free {
+        client.log(file!(), module_path!(), line!(), 4, format_args!("VtCapture: garage_full, {} of {} captured", free, vt_list.len()));
+        vt_list.truncate(free);
     }
-
-    for query_result in join_all(query_futures).await {
-        query_result?;
+    for vt in vt_list.iter() {
+        sqlx::query(
+            "
+            INSERT INTO garage (\"type\", \"serial\", xuid, faction)
+            VALUES ($3, $4, $1, $2)
+            ON CONFLICT (\"type\", \"serial\")
+            DO UPDATE SET sortied = false, faction = excluded.faction, xuid = excluded.xuid
+            ",
+        )
+        .bind(client.xuid)
+        .bind(client.faction)
+        .bind(vt.id as i16)
+        .bind(vt.serial as i64)
+        .execute(&mut *transaction)
+        .await?;
     }
+    transaction.commit().await?;
 
     Ok(TxCommand::VtCapture {
         status: 0,
         pilot_name,
-        vt_list: vt_list_in,
+        vt_list,
     })
 }
 
@@ -1296,7 +1359,7 @@ const AWARD_NO_VT: VTID = 35;
 
 /// VT of an award for its best place: turn awards from turn 6 on and round
 /// awards (turn 0) per side from the configuration, otherwise none.
-fn award_vt(cfg: &CampaignConfig, faction: Faction, turn: i16, rank: i32) -> VTID {
+pub(crate) fn award_vt(cfg: &CampaignConfig, faction: Faction, turn: i16, rank: i32) -> VTID {
     let vt_ids: &[VTID] = if turn >= 6 {
         // End of Turn Award
         match faction {
@@ -1439,6 +1502,9 @@ pub async fn award_claim(
     let pg = get_pool();
 
     let mut transaction = pg.begin().await?;
+    // W935 Nachtrag 2: the pilot's lock first (W932 S2 order), it holds the
+    // VT count of the slot check below.
+    crate::campaign_core::hangar::lock_pilot(&mut transaction, client.xuid).await?;
 
     // Claim the award. Nothing is handed out (status 1, like the original C
     // server's refusal) without an open award row (claimed already, or never
@@ -1464,6 +1530,17 @@ pub async fn award_claim(
     };
     if !valid {
         transaction.rollback().await?;
+        return Ok(TxCommand::AwardClaim {
+            status: 1,
+            vt_list: Vec::new(),
+        });
+    }
+    // W935 Nachtrag 2: the award's VT needs a free slot of the VT list
+    // ([`VT_SLOTS`]); otherwise the claim is refused like an invalid one and
+    // the award stays open (rollback) for a claim after a slot is free.
+    if !vt_list_in.is_empty() && !vt_slots_left(&mut transaction, client.xuid, client.faction, vt_list_in.len()).await? {
+        transaction.rollback().await?;
+        client.log(file!(), module_path!(), line!(), 4, format_args!("AwardClaim refused (garage_full), award stays open"));
         return Ok(TxCommand::AwardClaim {
             status: 1,
             vt_list: Vec::new(),
@@ -1560,7 +1637,187 @@ pub async fn award_claim(
 // - VTs change hands only if both sides report the same swap and the giving
 //   side owns every VT it gives (not sortied); both sides of a command are
 //   applied in one transaction by whoever arrives second.
+//
+// W935: a trade refused for what it moves (items over the account or across
+// the sides, VTs not owned or against the VT rules, a partner that never
+// answers) is answered with status `TRADE_REFUSED` on both sides; the
+// session stays. The game itself ends the campaign connection on any status
+// other than 0 (and the delay status 4) of TradeUserInfo and TradeVT
+// (`FUN_0011FAA0`, docs: LOC_CAMPAIGN.md "Abgelehnter Handel (W935)"); the
+// Steelbound client turns this one status into "Trade failed" instead.
+// Refusals an honest client cannot cause (unknown or spent token, a party
+// that is not the issuer or the named partner, both sides reporting
+// different swaps) still reject the command and end the session - only of
+// the side that caused it (W941 S1): the other side gets `TRADE_REFUSED`.
+//
+// W941 (review of W935): both sides always get the same result (M1: the
+// waiting side's timeout and the arriving side's booking are decided under
+// the pending lock, and the booking runs in its own task, so a dropped
+// connection cannot cut it in half), and a trade is booked whole or not at
+// all (M2). The game books in two commands: TradeUserInfo carries both
+// traded pilot records, TradeVT the VT lists. The pilot record already holds
+// the VT part (its VT list `Pilot+0x3C` is changed by the trade objects of
+// kind 1), so a VT part is seen at TradeUserInfo: then the VT rules are
+// checked at once (a trade whose VT part would be refused is refused whole
+// before anything is booked) and the pilot part is held and booked together
+// with the VT part in TradeVT's transaction; if TradeVT is refused or never
+// comes, nothing is booked. Docs: LOC_CAMPAIGN.md "Abgelehnter Handel".
+//
+// W935 Nachtrag 4: a VT part can stay unseen in the records (a side gives a
+// VT and "receives" one with the same id, the other side hides the VT it
+// receives). The Steelbound client therefore announces with TradeUserInfo
+// whether VTs are among the trade objects of either side (`rx::
+// TRADE_ANNOUNCE_MAGIC`, bound to the token by the frame). Both announce
+// the same when honest; no announcement or a contradiction refuses the
+// whole trade, an announced VT part holds the pilot part for TradeVT, and
+// without one the pilot part is booked at once. No waiting time decides.
+//
+// W935 Nachtrag 5 (review W944): the token is bound to the two identities
+// that met at TradeUserInfo (pilot names are not unique), and a command of a
+// party that ends without a booking ends the token's trade: a held pilot
+// part is dropped, further commands are refused in-band (`trade_ended`). A
+// new token of the issuer ends his previous one the same way.
 type TradeToken = u32;
+
+/// W935: answer status of a trade refused for its content (TradeUserInfo,
+/// TradeVT). Nothing is stored; the Steelbound client shows "Trade failed".
+pub const TRADE_REFUSED: u8 = 1;
+
+/// W935: whether a refusal reason is answered in-band (`TRADE_REFUSED`, the
+/// session stays) or rejects the command (protocol violation). In-band are
+/// the reasons an honest pair of clients can meet: the trade's content
+/// (items, VT rules, a VT gone since the offer) and a partner that left or
+/// never answered.
+fn trade_refusal_in_band(why: &str) -> bool {
+    matches!(
+        why,
+        "item_other_side"
+            | "item_side_change"
+            | "item_not_owned"
+            | "vt_not_owned"
+            | "vt_for_vt_only"
+            | "value_unknown"
+            | "values_apart"
+            | "hangar_full"
+            | "garage_full"
+            | "partner_gone"
+            | "partner_timeout"
+            | "vt_announce_missing"
+            | "vt_announce_mismatch"
+            | "vt_part_mismatch"
+            | "vt_after_pilot_part"
+            | "swap_mismatch"
+            | "token_expired"
+            | "trade_ended"
+    )
+}
+
+/// W941 K1: the audit outcome of a trade refused in-band, with its reason
+/// (server-internal; the wire carries the status only).
+pub fn trade_refused_outcome(why: Option<&str>) -> &'static str {
+    match why {
+        Some("item_other_side") => "refused:item_other_side",
+        Some("item_side_change") => "refused:item_side_change",
+        Some("item_not_owned") => "refused:item_not_owned",
+        Some("vt_not_owned") => "refused:vt_not_owned",
+        Some("vt_for_vt_only") => "refused:vt_for_vt_only",
+        Some("value_unknown") => "refused:value_unknown",
+        Some("values_apart") => "refused:values_apart",
+        Some("hangar_full") => "refused:hangar_full",
+        Some("garage_full") => "refused:garage_full",
+        Some("partner_gone") => "refused:partner_gone",
+        Some("partner_timeout") => "refused:partner_timeout",
+        Some("partner_refused") => "refused:partner_refused",
+        Some("vt_announce_missing") => "refused:vt_announce_missing",
+        Some("vt_announce_mismatch") => "refused:vt_announce_mismatch",
+        Some("vt_part_mismatch") => "refused:vt_part_mismatch",
+        Some("vt_after_pilot_part") => "refused:vt_after_pilot_part",
+        Some("swap_mismatch") => "refused:swap_mismatch",
+        Some("token_expired") => "refused:token_expired",
+        Some("trade_ended") => "refused:trade_ended",
+        _ => "refused",
+    }
+}
+
+/// Why a paired trade command was not booked. `by`: the identity that
+/// broke the protocol (W941 S1: only its command is rejected, the other side
+/// gets `TRADE_REFUSED`); `None`: refused for the trade's content, the same
+/// answer on both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TradeFail {
+    why: &'static str,
+    by: Option<Uuid>,
+}
+
+impl TradeFail {
+    fn content(why: &'static str) -> Self {
+        Self { why, by: None }
+    }
+    fn by(why: &'static str, xuid: Uuid) -> Self {
+        Self { why, by: Some(xuid) }
+    }
+}
+
+impl From<&'static str> for TradeFail {
+    fn from(why: &'static str) -> Self {
+        Self::content(why)
+    }
+}
+
+/// W941 S1: the answer of one side to a failed trade command. `Ok(why)`:
+/// answered in-band (`TRADE_REFUSED`); `Err`: the command is rejected.
+fn trade_fail_answer(me: Uuid, fail: TradeFail) -> Result<&'static str, ClientError> {
+    match fail.by {
+        Some(by) if by == me => Err(ClientError::Runtime(format!("trade refused ({})", fail.why))),
+        Some(_) => Ok("partner_refused"),
+        None if trade_refusal_in_band(fail.why) => Ok(fail.why),
+        None => Err(ClientError::Runtime(format!("trade refused ({})", fail.why))),
+    }
+}
+
+/// W941 M2: the VT list of a pilot record (`Pilot+0x3C`, 60 slots of 8
+/// bytes: used flag 1, type, 2 bytes, serial u32 LE). The game fills it from
+/// the VT list (`FUN_000E5840`) and the trade changes it like the VTs
+/// (`FUN_00109610` clears the given ones, `FUN_00109680` puts each received
+/// one into the first free slot).
+const PILOT_VT_OFFSET: usize = 0x3C;
+const PILOT_VT_SLOTS: usize = 60;
+
+fn pilot_vts(pilot: &[u8]) -> Vec<(VTID, u32)> {
+    let mut vts = Vec::new();
+    for slot in 0..PILOT_VT_SLOTS {
+        let Some(s) = pilot.get(PILOT_VT_OFFSET + slot * 8..PILOT_VT_OFFSET + slot * 8 + 8) else { break };
+        if s[0] == 1 {
+            vts.push((VTID::from(s[1]), u32::from_le_bytes([s[4], s[5], s[6], s[7]])));
+        }
+    }
+    vts
+}
+
+/// W941 M2 / W935 Nachtrag 3 (N1): the VTs a side received in the traded
+/// pilot record: every VT that occurs there more often than in its garage
+/// (duplicates included). The stored record is not consulted: a VT with the
+/// serial of one there (the receiver's own offer, or one handed over by
+/// market or hangar since the last save) would hide the VT part. An honest
+/// receiver's game puts every received VT into the record; a VT the game
+/// still lists but the garage no longer holds counts as received too, which
+/// refuses the trade ("Trade failed", nothing booked: the safe side).
+fn pilot_vts_received(after: &[(VTID, u32)], garage: &[(VTID, u32)]) -> Vec<(VTID, u32)> {
+    let mut held: HashMap<(VTID, u32), usize> = HashMap::new();
+    for v in garage {
+        *held.entry(*v).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for v in after {
+        match held.get_mut(v) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => out.push(*v),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 /// How long a token stays valid after TradeToken.
 const TRADE_TOKEN_TTL: Duration = Duration::from_secs(180);
@@ -1584,6 +1841,35 @@ struct TradeTokenInfo {
     partner_name: String,
     expires: tokio::time::Instant,
     used: [bool; 2],
+    /// W941 M2: the pilot part of a TradeUserInfo with a VT part, booked
+    /// with TradeVT (or never).
+    held: Option<TradeHeld>,
+    /// The pilot part was booked on its own (both sides announced no VT
+    /// part): a TradeVT moving VTs afterwards is refused (whole or nothing).
+    pilot_booked: bool,
+    /// W935 Nachtrag 5 (M-NEU1): the two identities that met at
+    /// TradeUserInfo; from then on only they may use the token (pilot
+    /// names are not unique, an identity is).
+    parties: Option<[Uuid; 2]>,
+    /// W935 Nachtrag 5: the trade of this token is over without a booking
+    /// (a command of a party refused or timed out, or the issuer asked for a
+    /// new token): a held part is dropped, every further command of a party
+    /// is refused in-band (`trade_ended`) until the TTL.
+    ended: bool,
+}
+
+/// W941 M2: a pilot part waiting for its VT part: both sides with their
+/// traded records and the VTs each side was seen to give.
+#[derive(Clone)]
+struct TradeHeld {
+    sides: [TradeSide; 2],
+    gives: [Vec<(VTID, u32)>; 2],
+}
+
+impl fmt::Debug for TradeHeld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TradeHeld").field("gives", &self.gives).finish_non_exhaustive()
+    }
 }
 
 /// One side of a trade command.
@@ -1596,10 +1882,13 @@ struct TradeSide {
     rx: Vec<(VTID, u32)>,
     tx: Vec<(VTID, u32)>,
     pilot: Option<PilotData>,
+    /// W935 Nachtrag 4: the announcement of a VT part in TradeUserInfo
+    /// (`None`: no announcement, a game without the Steelbound client).
+    vt_part: Option<bool>,
 }
 
-type TradeDone = tokio::sync::oneshot::Sender<Result<(), &'static str>>;
-type TradeWait = tokio::sync::oneshot::Receiver<Result<(), &'static str>>;
+type TradeDone = tokio::sync::oneshot::Sender<Result<(), TradeFail>>;
+type TradeWait = tokio::sync::oneshot::Receiver<Result<(), TradeFail>>;
 
 struct TradePending {
     side: TradeSide,
@@ -1642,7 +1931,12 @@ fn trade_token_next() -> TradeToken {
 
 /// Whether `side` may use the token: the issuer naming the partner, or the
 /// partner (another identity, the named pilot) naming the issuer.
+/// W935 Nachtrag 5 (M-NEU1): once the two identities met at TradeUserInfo,
+/// only they.
 fn trade_token_admits(info: &TradeTokenInfo, side: &TradeSide) -> bool {
+    if info.parties.is_some_and(|p| !p.contains(&side.xuid)) {
+        return false;
+    }
     if side.xuid == info.issuer {
         trade_name(&side.partner_name) == info.partner_name
     } else {
@@ -1682,6 +1976,12 @@ fn trade_vt_swap_ok(a: &TradeSide, b: &TradeSide) -> Result<(), &'static str> {
     if a_tx != sorted(&b.rx) || b_tx != sorted(&a.rx) {
         return Err("swap_mismatch");
     }
+    // W935 Nachtrag 3: a VT id is unique (garage primary key), so no honest
+    // swap moves one both ways. Moved one after the other, it would come
+    // back to its owner while the pilot part is booked.
+    if a_tx.iter().any(|v| b_tx.binary_search(v).is_ok()) {
+        return Err("swap_mismatch");
+    }
     Ok(())
 }
 
@@ -1693,7 +1993,15 @@ async fn trade_token_issue(issuer: Uuid, issuer_name: &str, partner_name: &str) 
     }
     let now = tokio::time::Instant::now();
     let mut tokens = TRADE_TOKENS.lock().await;
-    tokens.retain(|_, t| t.expires > now && t.issuer != issuer); // one open token per identity
+    // One open token per identity. W935 Nachtrag 5 (S-NEU1): the issuer's
+    // previous token is ended, not dropped (its held part goes, nothing is
+    // booked), so the partner's command on it is refused in-band instead of
+    // as an unknown token; at most one ended token per identity is kept.
+    tokens.retain(|_, t| t.expires > now && !(t.issuer == issuer && t.ended));
+    for t in tokens.values_mut().filter(|t| t.issuer == issuer) {
+        t.ended = true;
+        t.held = None;
+    }
     if tokens.len() >= TRADE_TOKENS_MAX {
         return None;
     }
@@ -1711,6 +2019,10 @@ async fn trade_token_issue(issuer: Uuid, issuer_name: &str, partner_name: &str) 
             partner_name: partner,
             expires: now + TRADE_TOKEN_TTL,
             used: [false; 2],
+            held: None,
+            pilot_booked: false,
+            parties: None,
+            ended: false,
         },
     );
     Some(token)
@@ -1724,30 +2036,58 @@ enum TradeMeet {
 }
 
 /// Bring the two sides of one command together (no database access).
-async fn trade_meet(trade_type: TradeType, token: TradeToken, side: TradeSide) -> Result<TradeMeet, &'static str> {
+async fn trade_meet(trade_type: TradeType, token: TradeToken, side: TradeSide) -> Result<TradeMeet, TradeFail> {
+    let me = side.xuid;
     {
         let now = tokio::time::Instant::now();
         let tokens = TRADE_TOKENS.lock().await;
         let info = match tokens.get(&token) {
             Some(info) if info.expires > now => info,
-            _ => return Err("unknown_token"),
+            // W935 Nachtrag 3 (K2): a party's command after the token's TTL
+            // while nothing was booked with it: refused in-band (both sides
+            // arrive here on their own). A token dropped already cannot be
+            // told from a forged one.
+            Some(info) if trade_token_admits(info, &side) && !info.pilot_booked => {
+                return Err(TradeFail::content("token_expired"));
+            }
+            _ => return Err(TradeFail::by("unknown_token", me)),
         };
+        if info.ended {
+            // W935 Nachtrag 5: the trade of this token ended without a
+            // booking; a party (a late partner, S-NEU1) is told in-band.
+            return Err(if trade_token_admits(info, &side) {
+                TradeFail::content("trade_ended")
+            } else {
+                TradeFail::by("not_a_party", me)
+            });
+        }
         if info.used[trade_type as usize] {
-            return Err("token_used");
+            return Err(TradeFail::by("token_used", me));
         }
         if !trade_token_admits(info, &side) {
-            return Err("not_a_party");
+            return Err(TradeFail::by("not_a_party", me));
         }
     }
     let mut pending = TRADE_PENDING.lock().await;
     match pending.remove(&(token, trade_type)) {
         Some(first) if !first.done.is_closed() => {
             if let Err(why) = trade_pair_ok(&first.side, &side) {
-                let _ = first.done.send(Err(why));
-                return Err(why);
+                // W941 S1: the side that arrives with data contradicting the
+                // waiting side's is the one that broke the protocol (both
+                // were admitted by the token on their own); a side without a
+                // faction is to blame for itself.
+                let by = if matches!(first.side.faction, Faction::None) { first.side.xuid } else { me };
+                let fail = TradeFail::by(why, by);
+                let _ = first.done.send(Err(fail));
+                return Err(fail);
             }
             if let Some(info) = TRADE_TOKENS.lock().await.get_mut(&token) {
                 info.used[trade_type as usize] = true;
+                // W935 Nachtrag 5 (M-NEU1): bind the token to the two
+                // identities of the trade (TradeUserInfo comes first).
+                if info.parties.is_none() {
+                    info.parties = Some([first.side.xuid, side.xuid]);
+                }
             }
             Ok(TradeMeet::Second(first.side, first.done))
         }
@@ -1760,33 +2100,109 @@ async fn trade_meet(trade_type: TradeType, token: TradeToken, side: TradeSide) -
     }
 }
 
+/// Test hook: rendezvous timing per token (see [`trade_timing`]).
+#[cfg(test)]
+pub(crate) static TRADE_TEST_TIMING: LazyLock<std::sync::Mutex<HashMap<TradeToken, (Duration, Duration)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Timing of the rendezvous: how long the first side waits for the partner,
+/// and a delay before the booking (0). Both can be set for tests of the
+/// race at the end of the wait: unit tests per token
+/// ([`TRADE_TEST_TIMING`]), end-to-end tests by `SBCAMPAIGN_TEST_TRADE_WAIT_MS`
+/// and `SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS`, read only by a test build
+/// (Cargo feature `test-hooks`; W935 Nachtrag 2: the release build has
+/// neither the switches nor their names).
+fn trade_timing(token: TradeToken) -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(t) = TRADE_TEST_TIMING.lock().unwrap().get(&token) {
+        return *t;
+    }
+    let _ = token;
+    #[cfg(feature = "test-hooks")]
+    {
+        static ENV: LazyLock<(Duration, Duration)> = LazyLock::new(|| {
+            let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
+            let (wait, delay) = (ms("SBCAMPAIGN_TEST_TRADE_WAIT_MS"), ms("SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS"));
+            if wait.is_some() || delay.is_some() {
+                let _ = systemd_log!(4, "trade test timing set (wait {:?}, booking delay {:?}) - test build only", wait, delay);
+            }
+            (wait.unwrap_or(TRADE_PARTNER_WAIT), delay.unwrap_or(Duration::ZERO))
+        });
+        *ENV
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    (TRADE_PARTNER_WAIT, Duration::ZERO)
+}
+
 /// Run one trade command: meet the partner, then `apply` both sides once.
-async fn trade_run<F, Fut>(trade_type: TradeType, token: TradeToken, side: TradeSide, apply: F) -> Result<(), ClientError>
+/// `Ok(Err(why))`: not booked, answered with `TRADE_REFUSED` (W935); `Err`:
+/// this side broke the protocol, the command is rejected.
+///
+/// W941 M1/S2: both sides always learn the same result. The side arriving
+/// second books in a task of its own (a connection dropped meanwhile cannot
+/// stop it between the commit and the report); the waiting side gives up at
+/// the end of its wait only while its entry is still pending (under the
+/// pending lock, where the second side takes it), otherwise it waits for
+/// the booking's result.
+async fn trade_run<F, Fut>(
+    trade_type: TradeType,
+    token: TradeToken,
+    side: TradeSide,
+    apply: F,
+) -> Result<Result<(), &'static str>, ClientError>
 where
-    F: FnOnce(TradeSide, TradeSide) -> Fut,
-    Fut: std::future::Future<Output = Result<(), &'static str>>,
+    F: FnOnce(TradeSide, TradeSide) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), TradeFail>> + Send + 'static,
 {
-    let refused = |why: &str| ClientError::Runtime(format!("trade refused ({why})"));
     let me = side.xuid;
-    match trade_meet(trade_type, token, side.clone()).await {
-        Err(why) => Err(refused(why)),
-        Ok(TradeMeet::First(wait)) => match timeout(TRADE_PARTNER_WAIT, wait).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(why))) => Err(refused(why)),
-            Ok(Err(_)) => Err(refused("partner_gone")),
+    let (wait_for, delay) = trade_timing(token);
+    let outcome = match trade_meet(trade_type, token, side.clone()).await {
+        Err(fail) => Err(fail),
+        Ok(TradeMeet::First(mut wait)) => match timeout(wait_for, &mut wait).await {
+            Ok(Ok(result)) => result,
+            // The booking task ended without a result (it panicked): its
+            // transaction was dropped, nothing is stored.
+            Ok(Err(_)) => Err(TradeFail::content("partner_gone")),
             Err(_) => {
-                let mut pending = TRADE_PENDING.lock().await;
-                if pending.get(&(token, trade_type)).is_some_and(|p| p.side.xuid == me) {
-                    pending.remove(&(token, trade_type));
+                let still_mine = {
+                    let mut pending = TRADE_PENDING.lock().await;
+                    let mine = pending.get(&(token, trade_type)).is_some_and(|p| p.side.xuid == me);
+                    if mine {
+                        pending.remove(&(token, trade_type));
+                    }
+                    mine
+                };
+                if still_mine {
+                    Err(TradeFail::content("partner_timeout"))
+                } else {
+                    // The partner took the entry just before: its booking
+                    // decides, for both sides.
+                    let _ = systemd_log!(6, "trade: wait over while the partner books, waiting for its result");
+                    match wait.await {
+                        Ok(result) => result,
+                        Err(_) => Err(TradeFail::content("partner_gone")),
+                    }
                 }
-                Err(ClientError::Timeout)
             }
         },
         Ok(TradeMeet::Second(first, done)) => {
-            let result = apply(first, side).await;
-            let _ = done.send(result);
-            result.map_err(refused)
+            let booking = tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let result = apply(first, side).await;
+                let _ = done.send(result);
+                result
+            });
+            booking.await.unwrap_or(Err(TradeFail::content("database")))
         }
+    };
+    if let Err(fail) = &outcome {
+        trade_token_end(token, fail.why).await;
+    }
+    match outcome {
+        Ok(()) => Ok(Ok(())),
+        Err(fail) => trade_fail_answer(me, fail).map(Err),
     }
 }
 
@@ -1813,6 +2229,7 @@ async fn trade_side(xuid: Uuid, faction: Faction, partner_name: String) -> Resul
         rx: Vec::new(),
         tx: Vec::new(),
         pilot: None,
+        vt_part: None,
     })
 }
 
@@ -1827,78 +2244,290 @@ pub async fn trade_token(client: &mut Client, pilot_name: String) -> CommandResu
     }
 }
 
+/// The pilot part of a trade in the caller's transaction: both pilots'
+/// locks (sorted), both traded records stored, supply points and items
+/// moved on their accounts. Returns the stored records from before, or the
+/// item refusal (the caller drops the transaction, then audits it).
+async fn trade_pilot_part(
+    transaction: &mut sqlx::PgConnection,
+    a: &TradeSide,
+    b: &TradeSide,
+) -> Result<Result<[Option<Vec<u8>>; 2], crate::campaign_core::items::TradeRefused>, sqlx::Error> {
+    // Fork (W919 Nachtrag 4): both pilots' locks first (sorted), then
+    // their records, the order of every account change (checks::lock).
+    let mut both = [a.xuid, b.xuid];
+    both.sort();
+    crate::campaign_core::hangar::lock_pilot(&mut *transaction, both[0]).await?;
+    crate::campaign_core::hangar::lock_pilot(&mut *transaction, both[1]).await?;
+    // Fork (W849): supply points handed over in the trade move on the
+    // supply point accounts (campaign_core::checks::credit_trade).
+    let mut sp = [(a.xuid, None, None), (b.xuid, None, None)];
+    let mut befores: [Option<Vec<u8>>; 2] = [None, None];
+    for (i, s) in [a, b].into_iter().enumerate() {
+        let before: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 FOR UPDATE")
+            .bind(s.xuid)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let pilot = s.pilot.expect("pilot data of a TradeUserInfo side");
+        befores[i] = before.flatten();
+        sp[i] = (s.xuid, befores[i].as_deref().and_then(crate::campaign_core::checks::sp_of), crate::campaign_core::checks::sp_of(&pilot));
+        sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1")
+            .bind(s.xuid)
+            .bind(pilot)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    crate::campaign_core::checks::credit_trade(&mut *transaction, crate::campaign_core::checks::config(), sp).await?;
+    // Fork (W924 I6): items handed over move on the item accounts,
+    // only on the same side and as far as the giver holds them;
+    // refused in `enforce` otherwise (nothing is stored).
+    let (pa, pb) = (a.pilot.expect("pilot data"), b.pilot.expect("pilot data"));
+    let items = crate::campaign_core::items::credit_trade(
+        &mut *transaction,
+        &crate::campaign_core::checks::config().items,
+        a.faction as u8 == b.faction as u8,
+        [
+            crate::campaign_core::items::TradeParty { player: a.xuid, before: befores[0].as_deref(), after: &pa },
+            crate::campaign_core::items::TradeParty { player: b.xuid, before: befores[1].as_deref(), after: &pb },
+        ],
+        chrono::Utc::now(),
+    )
+    .await?;
+    Ok(items.map(|()| befores))
+}
+
+/// An item refusal of the pilot part: audited (own transaction) after the
+/// caller dropped its transaction.
+async fn trade_pilot_refused(refused: crate::campaign_core::items::TradeRefused) -> TradeFail {
+    match refused.audit(get_pool(), &crate::campaign_core::checks::config().items).await {
+        Ok(()) => TradeFail::content(refused.wire()),
+        Err(_) => TradeFail::content("database"),
+    }
+}
+
+/// W941 M2: the VT part seen in a TradeUserInfo: what each side gives (what
+/// the other side's traded record received).
+async fn trade_vt_part_seen(
+    transaction: &mut sqlx::PgConnection,
+    sides: [&TradeSide; 2],
+) -> Result<[Vec<(VTID, u32)>; 2], sqlx::Error> {
+    let mut received: [Vec<(VTID, u32)>; 2] = [Vec::new(), Vec::new()];
+    for (i, s) in sides.into_iter().enumerate() {
+        let after = s.pilot.expect("pilot data of a TradeUserInfo side");
+        let garage: Vec<(i16, i64)> = sqlx::query_as("SELECT \"type\", \"serial\" FROM garage WHERE xuid = $1")
+            .bind(s.xuid)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let garage: Vec<(VTID, u32)> = garage.into_iter().map(|(t, n)| (t as VTID, n as u32)).collect();
+        received[i] = pilot_vts_received(&pilot_vts(&after), &garage);
+    }
+    // Side 0 gives what side 1 received and the other way round.
+    let [r0, r1] = received;
+    Ok([r1, r0])
+}
+
+/// W935 Nachtrag 4: whether a VT part follows, from both sides'
+/// announcements. Both games list the same trade objects (each side's offer
+/// is exchanged before TradeUserInfo), so honest clients announce the same;
+/// a cheater cannot suppress his victim's announcement, only contradict it.
+/// No announcement (a game without the Steelbound client) or a
+/// contradiction refuses the whole trade before anything is booked.
+fn trade_vt_part_announced(a: &TradeSide, b: &TradeSide) -> Result<bool, TradeFail> {
+    match (a.vt_part, b.vt_part) {
+        (Some(x), Some(y)) if x == y => Ok(x),
+        (Some(_), Some(_)) => Err(TradeFail::content("vt_announce_mismatch")),
+        _ => Err(TradeFail::content("vt_announce_missing")),
+    }
+}
+
+/// What happened to the pilot part of a TradeUserInfo.
+enum PilotPart {
+    Booked,
+    Held(TradeHeld),
+}
+
 pub async fn trade_user_info(
     client: &mut Client,
     pilot_name: String,
     token: u32,
     pilot_data: PilotData,
+    vt_part: Option<bool>,
 ) -> CommandResult {
     let mut side = trade_side(client.xuid, client.faction, pilot_name).await?;
     side.pilot = Some(pilot_data);
-    trade_run(TradeType::UserInfo, token, side, |a, b| async move {
+    side.vt_part = vt_part;
+    let outcome = trade_run(TradeType::UserInfo, token, side, move |a, b| async move {
+        let announced = trade_vt_part_announced(&a, &b)?;
         let pg = get_pool();
-        let apply = async {
+        let part = async {
             let mut transaction = pg.begin().await?;
-            // Fork (W919 Nachtrag 4): both pilots' locks first (sorted), then
-            // their records, the order of every account change (checks::lock).
-            let mut both = [a.xuid, b.xuid];
-            both.sort();
-            crate::campaign_core::hangar::lock_pilot(&mut transaction, both[0]).await?;
-            crate::campaign_core::hangar::lock_pilot(&mut transaction, both[1]).await?;
-            // Fork (W849): supply points handed over in the trade move on the
-            // supply point accounts (campaign_core::checks::credit_trade).
-            let mut sp = [(a.xuid, None, None), (b.xuid, None, None)];
-            let mut befores: [Option<Vec<u8>>; 2] = [None, None];
-            for (i, s) in [&a, &b].into_iter().enumerate() {
-                let before: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pilot FROM accounts WHERE xuid = $1 FOR UPDATE")
-                    .bind(s.xuid)
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-                let pilot = s.pilot.expect("pilot data of a TradeUserInfo side");
-                befores[i] = before.flatten();
-                sp[i] = (s.xuid, befores[i].as_deref().and_then(crate::campaign_core::checks::sp_of), crate::campaign_core::checks::sp_of(&pilot));
-                sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1")
-                    .bind(s.xuid)
-                    .bind(pilot)
-                    .execute(&mut *transaction)
-                    .await?;
+            if let Err(refused) = trade_pilot_part(&mut transaction, &a, &b).await? {
+                drop(transaction);
+                return Ok(Err(trade_pilot_refused(refused).await));
             }
-            crate::campaign_core::checks::credit_trade(&mut transaction, crate::campaign_core::checks::config(), sp).await?;
-            // Fork (W924 I6): items handed over move on the item accounts,
-            // only on the same side and as far as the giver holds them;
-            // refused in `enforce` otherwise (nothing is stored).
-            let (pa, pb) = (a.pilot.expect("pilot data"), b.pilot.expect("pilot data"));
-            let items = crate::campaign_core::items::credit_trade(
-                &mut transaction,
-                &crate::campaign_core::checks::config().items,
-                a.faction as u8 == b.faction as u8,
-                [
-                    crate::campaign_core::items::TradeParty { player: a.xuid, before: befores[0].as_deref(), after: &pa },
-                    crate::campaign_core::items::TradeParty { player: b.xuid, before: befores[1].as_deref(), after: &pb },
-                ],
-                chrono::Utc::now(),
-            )
-            .await?;
-            match items {
-                Ok(()) => transaction.commit().await.map(|()| Ok(())),
-                Err(refused) => {
-                    drop(transaction);
-                    refused.audit(pg, &crate::campaign_core::checks::config().items).await?;
-                    Ok(Err(refused.wire()))
+            let gives = trade_vt_part_seen(&mut transaction, [&a, &b]).await?;
+            let seen = !gives[0].is_empty() || !gives[1].is_empty();
+            if !announced {
+                if seen {
+                    // W935 Nachtrag 4: both announced no VT part, but a
+                    // traded record received a VT: refused whole (a stale
+                    // VT list of an honest game lands here too: the safe
+                    // side, "Trade failed", nothing booked).
+                    return Ok(Err(TradeFail::content("vt_announce_mismatch")));
                 }
+                // No VT part: booked at once, no TradeVT follows.
+                transaction.commit().await?;
+                return Ok(Ok(PilotPart::Booked));
             }
+            // W941 M2 / W935 Nachtrag 4: a VT part follows. A VT part seen in
+            // the records is checked now (a trade whose VT part would be
+            // refused is refused whole); the pilot part is kept for TradeVT,
+            // which books both in one transaction or nothing. A VT part that
+            // is announced but not seen in the records (same VT id given and
+            // "received", a hidden VT) is decided by TradeVT alone.
+            let check = if !seen {
+                Ok(())
+            } else if get_config().steelbound_rules.enabled {
+                crate::campaign_core::hangar::trade_allowed(&mut transaction, (a.xuid, a.faction, &gives[0]), (b.xuid, b.faction, &gives[1])).await
+            } else {
+                match trade_vts_owned(&mut transaction, [(a.xuid, &gives[0]), (b.xuid, &gives[1])]).await {
+                    Ok(()) => trade_slots(&mut transaction, (a.xuid, a.faction, &gives[0]), (b.xuid, b.faction, &gives[1])).await,
+                    Err(why) => Err(why),
+                }
+            };
+            drop(transaction); // nothing stored yet
+            if let Err(why) = check {
+                return Ok(Err(TradeFail::content(why)));
+            }
+            Ok(Ok(PilotPart::Held(TradeHeld { sides: [a.clone(), b.clone()], gives })))
         };
-        match apply.await {
-            Ok(r) => r,
-            Err::<_, sqlx::Error>(_) => Err("database"),
+        let part: Result<Result<PilotPart, TradeFail>, sqlx::Error> = part.await;
+        let part = match part {
+            Ok(r) => r?,
+            Err(_) => return Err(TradeFail::content("database")),
+        };
+        // Mark the token (it lives until its TTL; a new token of the issuer
+        // ends it and drops a held part).
+        let mut tokens = TRADE_TOKENS.lock().await;
+        let Some(info) = tokens.get_mut(&token).filter(|info| !info.ended) else {
+            // Ended or gone meanwhile (the issuer asked for a new token): a
+            // held part is dropped with it; a booked part stays booked.
+            return match part {
+                PilotPart::Booked => Ok(()),
+                PilotPart::Held(_) => Err(TradeFail::content("partner_gone")),
+            };
+        };
+        match part {
+            PilotPart::Booked => info.pilot_booked = true,
+            PilotPart::Held(held) => info.held = Some(held),
         }
+        Ok(())
     })
     .await?;
 
-    Ok(TxCommand::TradeUserInfo {
-        status: 0,
-        delay: 0,
+    let status = trade_status(client, "TradeUserInfo", outcome);
+    Ok(TxCommand::TradeUserInfo { status, delay: 0, refused: outcome.err() })
+}
+
+/// Without the Steelbound rules a VT part is checked at TradeUserInfo for
+/// ownership only (in the giver's garage, not sortied).
+async fn trade_vts_owned(transaction: &mut sqlx::PgConnection, gives: [(Uuid, &Vec<(VTID, u32)>); 2]) -> Result<(), &'static str> {
+    for (giver, list) in gives {
+        for &(id, serial) in list {
+            let owned: Option<bool> = sqlx::query_scalar(
+                "SELECT true FROM garage WHERE xuid = $1 AND \"type\" = $2 AND \"serial\" = $3 AND NOT sortied",
+            )
+            .bind(giver)
+            .bind(id as i16)
+            .bind(serial as i64)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| "database")?;
+            if owned.is_none() {
+                return Err("vt_not_owned");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// W935 Nachtrag 2: without the campaign rules a VT swap is checked for the
+/// VT list bound only ([`VT_SLOTS`], `garage_full`); with them
+/// [`crate::campaign_core::hangar::trade_allowed`] checks it.
+async fn trade_slots(
+    transaction: &mut sqlx::PgConnection,
+    a: (Uuid, Faction, &[(VTID, u32)]),
+    b: (Uuid, Faction, &[(VTID, u32)]),
+) -> Result<(), &'static str> {
+    let conv = |l: &[(VTID, u32)]| l.iter().map(|&(t, s)| (t as i16, i64::from(s))).collect::<Vec<_>>();
+    let (la, lb) = (conv(a.2), conv(b.2));
+    match crate::campaign_core::hangar::swap_slots(transaction, (a.0, a.1, &la), (b.0, b.1, &lb)).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("garage_full"),
+        Err(_) => Err("database"),
+    }
+}
+
+/// W935: answer status of a trade command; logs an in-band refusal.
+fn trade_status(client: &Client, command: &str, outcome: Result<(), &'static str>) -> u8 {
+    match outcome {
+        Ok(()) => 0,
+        Err(why) => {
+            client.log(file!(), module_path!(), line!(), 5, format_args!("{command} refused ({why}), answered with status {TRADE_REFUSED}"));
+            TRADE_REFUSED
+        }
+    }
+}
+
+/// W941 S1: both sides must report the same swap; a list that is broken on
+/// its own (too long, a VT twice) is its sender's fault. W935 Nachtrag 3
+/// (N3): a swap the two lists disagree on cannot be blamed on either side
+/// (the side sending first can lie as well as the second), so it is refused
+/// in-band on both sides (`swap_mismatch`, nothing moved).
+fn trade_vt_swap_check(a: &TradeSide, b: &TradeSide) -> Result<(), TradeFail> {
+    for s in [a, b] {
+        if s.tx.len() > TRADE_VTS_MAX {
+            return Err(TradeFail::by("too_many_vts", s.xuid));
+        }
+        let mut tx = s.tx.clone();
+        tx.sort_unstable();
+        if tx.windows(2).any(|w| w[0] == w[1]) {
+            return Err(TradeFail::by("duplicate_vt", s.xuid));
+        }
+    }
+    trade_vt_swap_ok(a, b).map_err(|why| match why {
+        "swap_mismatch" => TradeFail::content(why),
+        _ => TradeFail::by(why, b.xuid),
     })
+}
+
+/// W941 M2: the held pilot part of a token (taken), and whether a pilot
+/// part was booked on its own. W935 Nachtrag 5: a token that ended (or
+/// went) since the two sides met books nothing.
+async fn trade_take_held(token: TradeToken) -> Result<(Option<TradeHeld>, bool), TradeFail> {
+    let mut tokens = TRADE_TOKENS.lock().await;
+    match tokens.get_mut(&token) {
+        Some(info) if !info.ended => Ok((info.held.take(), info.pilot_booked)),
+        _ => Err(TradeFail::content("trade_ended")),
+    }
+}
+
+/// W935 Nachtrag 5 (M-NEU1): a command of a party that ends without a
+/// booking ends the token's trade: a held pilot part is dropped and the
+/// token is refused for good (`trade_ended`). A command refused before it
+/// was admitted (an unknown or spent token, an identity that is not a
+/// party) does not touch the trade of the two parties.
+async fn trade_token_end(token: TradeToken, why: &str) {
+    if matches!(why, "unknown_token" | "token_used" | "not_a_party") {
+        return;
+    }
+    if let Some(info) = TRADE_TOKENS.lock().await.get_mut(&token) {
+        if !info.ended && info.held.is_some() {
+            let _ = systemd_log!(6, "trade: held pilot part dropped ({why}), token ended");
+        }
+        info.ended = true;
+        info.held = None;
+    }
 }
 
 pub async fn trade_vt(
@@ -1911,13 +2540,51 @@ pub async fn trade_vt(
     let mut side = trade_side(client.xuid, client.faction, pilot_name).await?;
     side.rx = rx_vt_list.iter().map(|vt| (vt.id, vt.serial)).collect();
     side.tx = tx_vt_list.iter().map(|vt| (vt.id, vt.serial)).collect();
-    trade_run(TradeType::VtList, token, side, |a, b| async move {
-        trade_vt_swap_ok(&a, &b)?;
+    let outcome = trade_run(TradeType::VtList, token, side, move |a, b| async move {
+        trade_vt_swap_check(&a, &b)?;
+        let (held, pilot_booked) = trade_take_held(token).await?;
+        if pilot_booked && (!a.tx.is_empty() || !b.tx.is_empty()) {
+            // W941 M2: the pilot part was booked without a VT part in sight.
+            return Err(TradeFail::content("vt_after_pilot_part"));
+        }
+        if let Some(h) = &held {
+            // W935 Nachtrag 5 (M-NEU1): the held part belongs to the two
+            // identities of its TradeUserInfo (the token admits no others
+            // once they met; checked here once more).
+            let (mut h_ids, mut ids) = ([h.sides[0].xuid, h.sides[1].xuid], [a.xuid, b.xuid]);
+            h_ids.sort();
+            ids.sort();
+            if h_ids != ids {
+                return Err(TradeFail::content("vt_part_mismatch"));
+            }
+            // Every VT seen in the traded records must be in the swap.
+            for (s, gives) in h.sides.iter().zip(h.gives.iter()) {
+                let tx = if s.xuid == a.xuid { &a.tx } else { &b.tx };
+                if gives.iter().any(|v| !tx.contains(v)) {
+                    return Err(TradeFail::content("vt_part_mismatch"));
+                }
+            }
+        }
         let pg = get_pool();
         let mut transaction = pg.begin().await.map_err(|_| "database")?;
+        if let Some(h) = held {
+            // W941 M2: the held pilot part, in the same transaction.
+            match trade_pilot_part(&mut transaction, &h.sides[0], &h.sides[1]).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(refused)) => {
+                    drop(transaction);
+                    return Err(trade_pilot_refused(refused).await);
+                }
+                Err(_) => return Err(TradeFail::content("database")),
+            }
+        }
         if get_config().steelbound_rules.enabled {
-            // Fork (W830, K10): VT for VT, values at most 30 % apart, hangars within 600.
+            // Fork (W830, K10): VT for VT, values at most 30 % apart, hangars
+            // within 600, VT lists within 60 (W935 Nachtrag 2).
             crate::campaign_core::hangar::trade_allowed(&mut transaction, (a.xuid, a.faction, &a.tx), (b.xuid, b.faction, &b.tx)).await?;
+        } else {
+            // W935 Nachtrag 2: VT lists within 60 without the rules too.
+            trade_slots(&mut transaction, (a.xuid, a.faction, &a.tx), (b.xuid, b.faction, &b.tx)).await?;
         }
         for (giver, receiver) in [(&a, &b), (&b, &a)] {
             for &(id, serial) in giver.tx.iter() {
@@ -1934,18 +2601,19 @@ pub async fn trade_vt(
                 .await
                 .map_err(|_| "database")?;
                 if moved.rows_affected() != 1 {
-                    return Err("vt_not_owned"); // dropping the transaction rolls back
+                    return Err(TradeFail::content("vt_not_owned")); // dropping the transaction rolls back
                 }
             }
         }
-        transaction.commit().await.map_err(|_| "database")
+        transaction.commit().await.map_err(|_| TradeFail::content("database"))
     })
     .await?;
 
-    Ok(TxCommand::TradeVT {
-        status: 0,
-        vt_list: rx_vt_list,
-    })
+    match trade_status(client, "TradeVT", outcome) {
+        0 => Ok(TxCommand::TradeVT { status: 0, vt_list: rx_vt_list, refused: None }),
+        // Nothing moved: no VT list to take over.
+        status => Ok(TxCommand::TradeVT { status, vt_list: VTEntryList::default(), refused: outcome.err() }),
+    }
 }
 
 #[cfg(test)]
@@ -1961,6 +2629,7 @@ mod trade_tests {
             rx: Vec::new(),
             tx: Vec::new(),
             pilot: None,
+            vt_part: None,
         }
     }
 
@@ -1971,7 +2640,78 @@ mod trade_tests {
             partner_name: trade_name(partner),
             expires: tokio::time::Instant::now() + TRADE_TOKEN_TTL,
             used: [false; 2],
+            held: None,
+            pilot_booked: false,
+            parties: None,
+            ended: false,
         }
+    }
+
+    /// W935 Nachtrag 3 (K2): a party's command after the token's TTL is
+    /// refused in-band while nothing was booked with the token; otherwise,
+    /// and for strangers, it stays a rejected command.
+    #[test]
+    fn w935_k2_expired_token_in_band_when_nothing_booked() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let token = trade_token_issue(Uuid::from_u128(71), "KKA", "KKB").await.unwrap();
+            let expire = |booked: bool| async move {
+                let mut tokens = TRADE_TOKENS.lock().await;
+                let info = tokens.get_mut(&token).unwrap();
+                info.expires = tokio::time::Instant::now() - Duration::from_secs(1);
+                info.pilot_booked = booked;
+            };
+            expire(false).await;
+            for (n, me, partner) in [(71, "KKA", "KKB"), (72, "KKB", "KKA")] {
+                let r = trade_meet(TradeType::VtList, token, side(n, me, partner)).await;
+                assert!(matches!(r, Err(TradeFail { why: "token_expired", by: None })), "{me}");
+                assert_eq!(trade_fail_answer(Uuid::from_u128(n), TradeFail::content("token_expired")).unwrap(), "token_expired");
+            }
+            assert!(matches!(trade_meet(TradeType::VtList, token, side(73, "KKC", "KKA")).await, Err(TradeFail { why: "unknown_token", .. })));
+            expire(true).await;
+            assert!(matches!(trade_meet(TradeType::VtList, token, side(71, "KKA", "KKB")).await, Err(TradeFail { why: "unknown_token", .. })));
+        });
+    }
+
+    /// W935 Nachtrag 3: a VT id is unique, so a swap moving one both ways is
+    /// refused (in-band, nobody to blame).
+    #[test]
+    fn w935_swap_same_vt_both_ways_refused() {
+        let mut a = side(1, "AAA", "BBB");
+        let mut b = side(2, "BBB", "AAA");
+        a.tx = vec![(4, 2)];
+        a.rx = vec![(4, 2)];
+        b.tx = vec![(4, 2)];
+        b.rx = vec![(4, 2)];
+        assert_eq!(trade_vt_swap_ok(&a, &b), Err("swap_mismatch"));
+        assert_eq!(trade_vt_swap_check(&a, &b), Err(TradeFail::content("swap_mismatch")));
+        a.tx = vec![(4, 2), (5, 5)];
+        b.rx = vec![(5, 5), (4, 2)];
+        a.rx = vec![(4, 2), (6, 6)];
+        b.tx = vec![(6, 6), (4, 2)];
+        assert_eq!(trade_vt_swap_ok(&a, &b), Err("swap_mismatch"));
+        b.tx = vec![(6, 6)];
+        a.rx = vec![(6, 6)];
+        assert_eq!(trade_vt_swap_ok(&a, &b), Ok(()));
+    }
+
+    /// W935: content refusals are answered in-band, protocol violations reject.
+    #[test]
+    fn w935_refusals_in_band_or_reject() {
+        use crate::campaign_core::hangar::TradeRefusal;
+        for r in [TradeRefusal::NotOwned, TradeRefusal::Empty, TradeRefusal::UnknownValue, TradeRefusal::Values, TradeRefusal::Hangar] {
+            assert!(trade_refusal_in_band(r.as_str()), "{}", r.as_str());
+        }
+        for why in ["item_other_side", "item_side_change", "item_not_owned", "partner_gone", "partner_timeout", "trade_ended"] {
+            assert!(trade_refusal_in_band(why), "{why}");
+        }
+        for why in [
+            "unknown_token", "token_used", "not_a_party", "same_identity", "no_faction", "partner_mismatch",
+            "too_many_vts", "duplicate_vt", "database", "no_pilot",
+        ] {
+            assert!(!trade_refusal_in_band(why), "{why}");
+        }
+        assert_ne!(TRADE_REFUSED, 0);
+        assert_ne!(TRADE_REFUSED, 4, "4 is the game's delay status (0x304B follows)");
     }
 
     #[test]
@@ -1989,6 +2729,71 @@ mod trade_tests {
         assert_eq!(trade_name("AAA             "), "aaa");
         assert_eq!(trade_name("Bbb\0"), "bbb");
         assert_ne!(trade_name("AAA"), trade_name("AAB"));
+    }
+
+    #[test]
+    fn w935_n5_token_bound_to_the_parties() {
+        let mut t = info(1, "AAA", "BBB");
+        assert!(trade_token_admits(&t, &side(3, "BBB", "AAA")), "by name before the parties met");
+        t.parties = Some([Uuid::from_u128(1), Uuid::from_u128(2)]);
+        assert!(trade_token_admits(&t, &side(1, "AAA", "BBB")));
+        assert!(trade_token_admits(&t, &side(2, "BBB", "AAA")));
+        assert!(!trade_token_admits(&t, &side(3, "BBB", "AAA")), "second account with the partner's pilot name");
+    }
+
+    /// W935 Nachtrag 5: the first TradeUserInfo meeting binds the token; a
+    /// failed command of a party ends it (held part gone, `trade_ended`
+    /// in-band), a stranger's does not; a new token of the issuer ends the
+    /// previous one, one ended token per identity is kept.
+    #[test]
+    fn w935_n5_bind_and_end() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (i, p, alt) = (Uuid::from_u128(81), Uuid::from_u128(82), Uuid::from_u128(83));
+            let token = trade_token_issue(i, "NNA", "NNB").await.unwrap();
+            let Ok(TradeMeet::First(_wait)) = trade_meet(TradeType::UserInfo, token, side(81, "NNA", "NNB")).await else {
+                panic!("issuer first")
+            };
+            let Ok(TradeMeet::Second(..)) = trade_meet(TradeType::UserInfo, token, side(82, "NNB", "NNA")).await else {
+                panic!("partner second")
+            };
+            assert_eq!(TRADE_TOKENS.lock().await[&token].parties, Some([i, p]));
+            let r = trade_meet(TradeType::VtList, token, side(83, "NNB", "NNA")).await;
+            assert!(matches!(r, Err(TradeFail { why: "not_a_party", by: Some(b) }) if b == alt));
+            let held = TradeHeld { sides: [side(81, "NNA", "NNB"), side(82, "NNB", "NNA")], gives: [Vec::new(), Vec::new()] };
+            TRADE_TOKENS.lock().await.get_mut(&token).unwrap().held = Some(held.clone());
+            for why in ["unknown_token", "token_used", "not_a_party"] {
+                trade_token_end(token, why).await;
+                assert!(!TRADE_TOKENS.lock().await[&token].ended, "{why}");
+            }
+            trade_token_end(token, "partner_timeout").await;
+            {
+                let tokens = TRADE_TOKENS.lock().await;
+                assert!(tokens[&token].ended && tokens[&token].held.is_none());
+            }
+            assert!(matches!(trade_take_held(token).await, Err(TradeFail { why: "trade_ended", by: None })));
+            for n in [81, 82] {
+                let me = if n == 81 { ("NNA", "NNB") } else { ("NNB", "NNA") };
+                let r = trade_meet(TradeType::VtList, token, side(n, me.0, me.1)).await;
+                assert!(matches!(r, Err(TradeFail { why: "trade_ended", by: None })), "{n}");
+            }
+            assert!(matches!(trade_meet(TradeType::VtList, token, side(83, "NNB", "NNA")).await, Err(TradeFail { why: "not_a_party", .. })));
+
+            // S-NEU1: a new token of the issuer ends the open one; the
+            // partner's command on it is answered in-band.
+            let t1 = trade_token_issue(Uuid::from_u128(91), "SSA", "SSB").await.unwrap();
+            TRADE_TOKENS.lock().await.get_mut(&t1).unwrap().held = Some(held.clone());
+            let t2 = trade_token_issue(Uuid::from_u128(91), "SSA", "SSB").await.unwrap();
+            {
+                let tokens = TRADE_TOKENS.lock().await;
+                assert!(tokens[&t1].ended && tokens[&t1].held.is_none() && !tokens[&t2].ended);
+            }
+            let r = trade_meet(TradeType::VtList, t1, side(92, "SSB", "SSA")).await;
+            assert!(matches!(r, Err(TradeFail { why: "trade_ended", by: None })));
+            let t3 = trade_token_issue(Uuid::from_u128(91), "SSA", "SSB").await.unwrap();
+            let tokens = TRADE_TOKENS.lock().await;
+            assert!(!tokens.contains_key(&t1), "one ended token per identity");
+            assert!(tokens[&t2].ended && !tokens[&t3].ended);
+        });
     }
 
     #[test]
@@ -2036,7 +2841,7 @@ mod trade_tests {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let token = trade_token_issue(Uuid::from_u128(11), "AAA", "BBB").await.unwrap();
             // A stranger cannot join, the partner can; a second use is refused.
-            assert!(matches!(trade_meet(TradeType::VtList, token, side(13, "CCC", "AAA")).await, Err("not_a_party")));
+            assert!(matches!(trade_meet(TradeType::VtList, token, side(13, "CCC", "AAA")).await, Err(TradeFail { why: "not_a_party", .. })));
             let Ok(TradeMeet::First(wait)) = trade_meet(TradeType::VtList, token, side(11, "AAA", "BBB")).await else {
                 panic!("issuer arrives first")
             };
@@ -2047,7 +2852,7 @@ mod trade_tests {
             assert_eq!(other.xuid, Uuid::from_u128(11));
             done.send(Ok(())).unwrap();
             assert_eq!(wait.await.unwrap(), Ok(()));
-            assert!(matches!(trade_meet(TradeType::VtList, token, side(11, "AAA", "BBB")).await, Err("token_used")));
+            assert!(matches!(trade_meet(TradeType::VtList, token, side(11, "AAA", "BBB")).await, Err(TradeFail { why: "token_used", .. })));
 
             // The same identity on a second connection is no partner.
             let token = trade_token_issue(Uuid::from_u128(21), "DDD", "EEE").await.unwrap();
@@ -2056,11 +2861,134 @@ mod trade_tests {
                 panic!("issuer arrives first")
             };
             assert!(trade_meet(TradeType::UserInfo, token, side(21, "DDD", "EEE")).await.is_err());
-            assert_eq!(wait.await.unwrap(), Err("same_identity"));
+            assert_eq!(wait.await.unwrap(), Err(TradeFail::by("same_identity", Uuid::from_u128(21))));
 
             // Token 0 ("no token" for the game) and unknown tokens are refused; no token for oneself.
-            assert!(matches!(trade_meet(TradeType::UserInfo, 0, side(21, "DDD", "EEE")).await, Err("unknown_token")));
+            assert!(matches!(trade_meet(TradeType::UserInfo, 0, side(21, "DDD", "EEE")).await, Err(TradeFail { why: "unknown_token", .. })));
             assert!(trade_token_issue(Uuid::from_u128(31), "FFF", "fff ").await.is_none());
         });
+    }
+
+    /// W941 S1: a protocol violation ends only the session of its author;
+    /// the other side is answered in-band. Content refusals: the same answer
+    /// on both sides; a database error rejects both.
+    #[test]
+    fn w941_violation_rejects_only_its_author() {
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert!(trade_fail_answer(me, TradeFail::by("swap_mismatch", me)).is_err());
+        assert_eq!(trade_fail_answer(other, TradeFail::by("swap_mismatch", me)).unwrap(), "partner_refused");
+        assert_eq!(trade_fail_answer(me, TradeFail::content("vt_for_vt_only")).unwrap(), "vt_for_vt_only");
+        assert!(trade_fail_answer(me, TradeFail::content("database")).is_err());
+        for why in ["vt_announce_missing", "vt_announce_mismatch", "vt_part_mismatch", "vt_after_pilot_part"] {
+            assert!(trade_refusal_in_band(why), "{why}");
+        }
+        // K1: every in-band reason has its own audit outcome.
+        for why in [
+            "item_other_side", "item_side_change", "item_not_owned", "vt_not_owned", "vt_for_vt_only", "value_unknown",
+            "values_apart", "hangar_full", "garage_full", "partner_gone", "partner_timeout", "partner_refused",
+            "vt_announce_missing", "vt_announce_mismatch", "vt_part_mismatch", "vt_after_pilot_part", "swap_mismatch",
+            "token_expired",
+        ] {
+            assert!(trade_refusal_in_band(why) || why == "partner_refused", "{why}");
+            assert_eq!(trade_refused_outcome(Some(why)), format!("refused:{why}"));
+        }
+        assert_eq!(trade_refused_outcome(None), "refused");
+        // A list broken on its own is its sender's fault.
+        let mut a = side(1, "AAA", "BBB");
+        let mut b = side(2, "BBB", "AAA");
+        a.tx = vec![(0, 7), (0, 7)];
+        b.rx = vec![(0, 7), (0, 7)];
+        assert_eq!(trade_vt_swap_check(&a, &b), Err(TradeFail::by("duplicate_vt", me)));
+        a.tx = vec![(0, 7)];
+        b.rx = vec![(0, 8)];
+        // W935 Nachtrag 3 (N3): a disagreement is nobody's fault, both sides
+        // get status 1 (the honest one stays in the session).
+        assert_eq!(trade_vt_swap_check(&a, &b), Err(TradeFail::content("swap_mismatch")));
+        assert_eq!(trade_vt_swap_check(&b, &a), Err(TradeFail::content("swap_mismatch")));
+        for who in [me, other] {
+            assert_eq!(trade_fail_answer(who, TradeFail::content("swap_mismatch")).unwrap(), "swap_mismatch");
+        }
+        b.tx = (0..17).map(|i| (1, i)).collect();
+        assert_eq!(trade_vt_swap_check(&a, &b), Err(TradeFail::by("too_many_vts", other)));
+    }
+
+    /// W941 M2: the VT list of a pilot record and what a side received.
+    #[test]
+    fn w941_pilot_vt_list() {
+        let mut p = [0u8; PILOT_DATA_LENGTH as usize];
+        let put = |p: &mut [u8], slot: usize, t: u8, serial: u32| {
+            let o = PILOT_VT_OFFSET + slot * 8;
+            p[o] = 1;
+            p[o + 1] = t;
+            p[o + 4..o + 8].copy_from_slice(&serial.to_le_bytes());
+        };
+        put(&mut p, 0, 3, 1000);
+        put(&mut p, 2, 7, 0x0102_0304);
+        p[PILOT_VT_OFFSET + 8] = 0; // slot 1 cleared (given away)
+        assert_eq!(pilot_vts(&p), vec![(3, 1000), (7, 0x0102_0304)]);
+        for slot in 0..PILOT_VT_SLOTS {
+            put(&mut p, slot, 1, slot as u32);
+        }
+        assert_eq!(pilot_vts(&p).len(), PILOT_VT_SLOTS);
+        // The item counters follow the VT list (+0x21C) and are no VT.
+        assert_eq!(PILOT_VT_OFFSET + PILOT_VT_SLOTS * 8, crate::campaign_core::items::ITEM_OFFSET);
+        // W935 Nachtrag 3 (N1): received is what the record holds more often
+        // than the own garage; the stored record plays no part.
+        let after = [(3, 1), (4, 2), (5, 3)];
+        assert_eq!(pilot_vts_received(&after, &[(3, 1), (4, 2)]), vec![(5, 3)]);
+        assert!(pilot_vts_received(&after, &after).is_empty());
+        assert!(pilot_vts_received(&[], &after).is_empty(), "VTs given away are no VT received");
+    }
+
+    /// W935 Nachtrag 3 (N1): the attack of W943. The cheater offers a VT with
+    /// the serial of one in the victim's stored record (the victim's own
+    /// offered VT, or one handed over by market or hangar since the last
+    /// save); the VT part must still be seen.
+    #[test]
+    fn w935_n1_vt_part_not_hidden_by_stored_serial() {
+        // Victim's garage: (3, 1) and (4, 2). It offers (4, 2) and receives
+        // the cheater's VT carrying the same id (4, 2): the game clears its
+        // own slot and puts the received one in.
+        let garage = [(3, 1), (4, 2)];
+        assert_eq!(pilot_vts_received(&[(3, 1), (4, 2)], &garage), Vec::<(VTID, u32)>::new(), "a VT swap the same id cannot be told apart");
+        // The victim keeps its VT (items for a VT, no VT given): the record
+        // holds (4, 2) twice; the duplicate is received.
+        assert_eq!(pilot_vts_received(&[(3, 1), (4, 2), (4, 2)], &garage), vec![(4, 2)]);
+        // Market/hangar: (9, 9) was handed over since the last save (still in
+        // the stored record, no longer in the garage); the cheater gives a VT
+        // with that id: received.
+        assert_eq!(pilot_vts_received(&[(3, 1), (4, 2), (9, 9)], &garage), vec![(9, 9)]);
+        // An honest received VT next to a duplicate one.
+        assert_eq!(pilot_vts_received(&[(3, 1), (3, 1), (8, 8), (4, 2)], &garage), vec![(3, 1), (8, 8)]);
+        // A false alarm (the game lists a VT the garage no longer holds) is
+        // seen as a VT part: the trade is refused, nothing booked.
+        assert_eq!(pilot_vts_received(&[(3, 1)], &[]), vec![(3, 1)]);
+    }
+
+    /// W935 Nachtrag 4: the VT part follows from both announcements; none
+    /// or a contradiction refuses the whole trade (status 1 on both sides).
+    #[test]
+    fn w935_n4_vt_part_announced() {
+        let mut a = side(1, "AAA", "BBB");
+        let mut b = side(2, "BBB", "AAA");
+        for (x, y, want) in [
+            (Some(false), Some(false), Ok(false)),
+            (Some(true), Some(true), Ok(true)),
+            (Some(true), Some(false), Err(TradeFail::content("vt_announce_mismatch"))),
+            (Some(false), Some(true), Err(TradeFail::content("vt_announce_mismatch"))),
+            (None, Some(true), Err(TradeFail::content("vt_announce_missing"))),
+            (Some(false), None, Err(TradeFail::content("vt_announce_missing"))),
+            (None, None, Err(TradeFail::content("vt_announce_missing"))),
+        ] {
+            a.vt_part = x;
+            b.vt_part = y;
+            assert_eq!(trade_vt_part_announced(&a, &b), want, "{x:?} {y:?}");
+            assert_eq!(trade_vt_part_announced(&b, &a), want, "{y:?} {x:?}");
+        }
+        for who in [Uuid::from_u128(1), Uuid::from_u128(2)] {
+            for why in ["vt_announce_missing", "vt_announce_mismatch"] {
+                assert_eq!(trade_fail_answer(who, TradeFail::content(why)).unwrap(), why);
+            }
+        }
     }
 }
