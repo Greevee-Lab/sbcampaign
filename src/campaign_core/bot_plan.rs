@@ -496,14 +496,6 @@ fn choose_strength(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2], x:
     best.expect("grid is never empty")
 }
 
-/// Win chance of side 0 for given bot strengths, without choosing and without
-/// a VT part (for tests and the calibration).
-pub fn plan_win_chance(table: &StrengthTable, humans: [&[f64]; 2], bots: [(u8, u16); 2]) -> f64 {
-    let t0 = rating::team_strength(humans[0], bots[0].0, table.elo(bots[0].1));
-    let t1 = rating::team_strength(humans[1], bots[1].0, table.elo(bots[1].1));
-    win_chance(t0 - t1)
-}
-
 // ---- The plan --------------------------------------------------------------
 
 /// Bot VTs and bot strengths of both sides together (W852, §2.1/§12.2/§12.3):

@@ -188,16 +188,6 @@ impl SbCampaignCore {
     pub fn core_pool(&self) -> &PgPool {
         &self.core
     }
-
-    /// Bot plan of a campaign battle (K16, `bot_plan_req`), with the strength
-    /// table loaded at start; see [`bot_plan::bot_plan`].
-    pub async fn bot_plan(
-        &self,
-        host: Option<uuid::Uuid>,
-        req: &bot_plan::BotPlanRequest,
-    ) -> Result<bot_plan::BotPlan, bot_plan::BotPlanError> {
-        bot_plan::bot_plan(&self.pool, &self.core, bot_strength::table(), host, req).await
-    }
 }
 
 /// W919 S2: why the server must not start on this database, if it is the

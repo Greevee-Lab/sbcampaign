@@ -435,11 +435,6 @@ pub async fn board(c: &mut PgConnection, war: i32) -> Result<Board, MetaError> {
     Ok(b)
 }
 
-/// Ownership of the war's regions in map order.
-pub async fn owners(c: &mut PgConnection, war: i32) -> Result<Vec<Owner>, MetaError> {
-    Ok(board(c, war).await?.owners)
-}
-
 const TURN_COLS: &str = "turn_end, war, week, season, round, turn, hsd_won, hsd_possible, prf_won, prf_possible, \
      rb_won, rb_possible, hsd_points, prf_points, rb_points, placement, war_won, \
      battles, decided_at, fields_due, frozen, war_ended";

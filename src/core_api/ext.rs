@@ -47,14 +47,6 @@ impl SideFaction {
         }
     }
 
-    pub fn faction(self) -> Faction {
-        match self {
-            SideFaction::Hsd => Faction::Hsd,
-            SideFaction::Prf => Faction::Prf,
-            SideFaction::Rb => Faction::Rb,
-        }
-    }
-
     /// The side of a pilot's faction (None for no faction and JAR).
     pub fn of(f: Faction) -> Option<Self> {
         match f {

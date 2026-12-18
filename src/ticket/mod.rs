@@ -45,10 +45,7 @@ mod tests;
 
 use crate::core_api::{Provider, STEELBOUND_XUID_PREFIX};
 use ed25519_dalek::{Signature, VerifyingKey};
-use std::{
-    fmt,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::fmt;
 use thiserror::Error;
 
 pub const MAGIC: &[u8; 4] = b"SBCT";
@@ -394,11 +391,3 @@ pub fn verify_at(ticket: &[u8], config: &TicketConfig, now: u64) -> Result<Ticke
     })
 }
 
-/// Verify a ticket against the current system time.
-pub fn verify(ticket: &[u8], config: &TicketConfig) -> Result<Ticket, TicketError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    verify_at(ticket, config, now)
-}

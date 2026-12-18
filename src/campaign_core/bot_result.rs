@@ -492,15 +492,9 @@ pub fn kills_losses(points: &[i64]) -> (i64, i64) {
     (points.get(2).copied().unwrap_or(0).max(0), points.get(4).copied().unwrap_or(0).max(0))
 }
 
-/// Time window of a battle that opened at `opened_at` in which the host's
-/// result may have arrived (before or after his own report).
-pub fn match_window(opened_at: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    let w = Duration::seconds(MATCH_WINDOW_SECS);
-    (opened_at - w, opened_at + w + Duration::seconds(super::battle::SETTLE_GRACE_SECS))
-}
-
-/// Length of [`match_window`] (W862: the shortest allowed
-/// `bot_min_battle_secs`).
+/// Length of the time window of a battle in which the host's result may
+/// arrive: before and after the battle opened, plus the settle grace (W862:
+/// the shortest allowed `bot_min_battle_secs`).
 pub const MATCH_SPAN_SECS: i64 = 2 * MATCH_WINDOW_SECS + super::battle::SETTLE_GRACE_SECS;
 
 /// The settled decision with the bots: the decision and, per extra report

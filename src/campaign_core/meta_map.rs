@@ -201,11 +201,6 @@ impl Quota {
     pub fn units(&self) -> i64 {
         if self.possible == 0 { 0 } else { i64::from(self.won) * QUOTA_UNITS / i64::from(self.possible) }
     }
-
-    /// The quota as a number (for the export only; the rules use `units`).
-    pub fn ratio(&self) -> f64 {
-        self.units() as f64 / QUOTA_UNITS as f64
-    }
 }
 
 /// Whether `side` fights in turn `turn` of a round (RB from turn 3 on).

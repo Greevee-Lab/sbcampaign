@@ -196,11 +196,6 @@ pub fn map_json(map: &MetaMap) -> Value {
     })
 }
 
-/// Ownership after each decided turn of one war, starting from the map's start.
-pub fn owners_after_turns(map: &MetaMap, turns: &[DecidedTurn]) -> Vec<Vec<Owner>> {
-    boards_after(map, turns).into_iter().map(|b| b.owners).collect()
-}
-
 /// What happened in a turn, in one word, from the board before and after it.
 /// `war_decided`, `hq_fallen` (a side lost its last field), `neutral_taken` /
 /// `region_taken` (a zone changed owner), `fields_taken`, `frozen` (decided
