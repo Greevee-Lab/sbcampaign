@@ -1671,6 +1671,12 @@ pub async fn award_claim(
 // the same when honest; no announcement or a contradiction refuses the
 // whole trade, an announced VT part holds the pilot part for TradeVT, and
 // without one the pilot part is booked at once. No waiting time decides.
+//
+// W935 Nachtrag 5 (review W944): the token is bound to the two identities
+// that met at TradeUserInfo (pilot names are not unique), and a command of a
+// party that ends without a booking ends the token's trade: a held pilot
+// part is dropped, further commands are refused in-band (`trade_ended`). A
+// new token of the issuer ends his previous one the same way.
 type TradeToken = u32;
 
 /// W935: answer status of a trade refused for its content (TradeUserInfo,
@@ -1702,6 +1708,7 @@ fn trade_refusal_in_band(why: &str) -> bool {
             | "vt_after_pilot_part"
             | "swap_mismatch"
             | "token_expired"
+            | "trade_ended"
     )
 }
 
@@ -1727,6 +1734,7 @@ pub fn trade_refused_outcome(why: Option<&str>) -> &'static str {
         Some("vt_after_pilot_part") => "refused:vt_after_pilot_part",
         Some("swap_mismatch") => "refused:swap_mismatch",
         Some("token_expired") => "refused:token_expired",
+        Some("trade_ended") => "refused:trade_ended",
         _ => "refused",
     }
 }
@@ -1839,6 +1847,15 @@ struct TradeTokenInfo {
     /// The pilot part was booked on its own (both sides announced no VT
     /// part): a TradeVT moving VTs afterwards is refused (whole or nothing).
     pilot_booked: bool,
+    /// W935 Nachtrag 5 (M-NEU1): the two identities that met at
+    /// TradeUserInfo; from then on only they may use the token (pilot
+    /// names are not unique, an identity is).
+    parties: Option<[Uuid; 2]>,
+    /// W935 Nachtrag 5: the trade of this token is over without a booking
+    /// (a command of a party refused or timed out, or the issuer asked for a
+    /// new token): a held part is dropped, every further command of a party
+    /// is refused in-band (`trade_ended`) until the TTL.
+    ended: bool,
 }
 
 /// W941 M2: a pilot part waiting for its VT part: both sides with their
@@ -1914,7 +1931,12 @@ fn trade_token_next() -> TradeToken {
 
 /// Whether `side` may use the token: the issuer naming the partner, or the
 /// partner (another identity, the named pilot) naming the issuer.
+/// W935 Nachtrag 5 (M-NEU1): once the two identities met at TradeUserInfo,
+/// only they.
 fn trade_token_admits(info: &TradeTokenInfo, side: &TradeSide) -> bool {
+    if info.parties.is_some_and(|p| !p.contains(&side.xuid)) {
+        return false;
+    }
     if side.xuid == info.issuer {
         trade_name(&side.partner_name) == info.partner_name
     } else {
@@ -1971,7 +1993,15 @@ async fn trade_token_issue(issuer: Uuid, issuer_name: &str, partner_name: &str) 
     }
     let now = tokio::time::Instant::now();
     let mut tokens = TRADE_TOKENS.lock().await;
-    tokens.retain(|_, t| t.expires > now && t.issuer != issuer); // one open token per identity
+    // One open token per identity. W935 Nachtrag 5 (S-NEU1): the issuer's
+    // previous token is ended, not dropped (its held part goes, nothing is
+    // booked), so the partner's command on it is refused in-band instead of
+    // as an unknown token; at most one ended token per identity is kept.
+    tokens.retain(|_, t| t.expires > now && !(t.issuer == issuer && t.ended));
+    for t in tokens.values_mut().filter(|t| t.issuer == issuer) {
+        t.ended = true;
+        t.held = None;
+    }
     if tokens.len() >= TRADE_TOKENS_MAX {
         return None;
     }
@@ -1991,6 +2021,8 @@ async fn trade_token_issue(issuer: Uuid, issuer_name: &str, partner_name: &str) 
             used: [false; 2],
             held: None,
             pilot_booked: false,
+            parties: None,
+            ended: false,
         },
     );
     Some(token)
@@ -2020,6 +2052,15 @@ async fn trade_meet(trade_type: TradeType, token: TradeToken, side: TradeSide) -
             }
             _ => return Err(TradeFail::by("unknown_token", me)),
         };
+        if info.ended {
+            // W935 Nachtrag 5: the trade of this token ended without a
+            // booking; a party (a late partner, S-NEU1) is told in-band.
+            return Err(if trade_token_admits(info, &side) {
+                TradeFail::content("trade_ended")
+            } else {
+                TradeFail::by("not_a_party", me)
+            });
+        }
         if info.used[trade_type as usize] {
             return Err(TradeFail::by("token_used", me));
         }
@@ -2042,6 +2083,11 @@ async fn trade_meet(trade_type: TradeType, token: TradeToken, side: TradeSide) -
             }
             if let Some(info) = TRADE_TOKENS.lock().await.get_mut(&token) {
                 info.used[trade_type as usize] = true;
+                // W935 Nachtrag 5 (M-NEU1): bind the token to the two
+                // identities of the trade (TradeUserInfo comes first).
+                if info.parties.is_none() {
+                    info.parties = Some([first.side.xuid, side.xuid]);
+                }
             }
             Ok(TradeMeet::Second(first.side, first.done))
         }
@@ -2151,6 +2197,9 @@ where
             booking.await.unwrap_or(Err(TradeFail::content("database")))
         }
     };
+    if let Err(fail) = &outcome {
+        trade_token_end(token, fail.why).await;
+    }
     match outcome {
         Ok(()) => Ok(Ok(())),
         Err(fail) => trade_fail_answer(me, fail).map(Err),
@@ -2358,11 +2407,11 @@ pub async fn trade_user_info(
             Err(_) => return Err(TradeFail::content("database")),
         };
         // Mark the token (it lives until its TTL; a new token of the issuer
-        // drops it together with a held part).
+        // ends it and drops a held part).
         let mut tokens = TRADE_TOKENS.lock().await;
-        let Some(info) = tokens.get_mut(&token) else {
-            // Gone meanwhile (the issuer asked for a new token): a held part
-            // is dropped with it; a booked part stays booked.
+        let Some(info) = tokens.get_mut(&token).filter(|info| !info.ended) else {
+            // Ended or gone meanwhile (the issuer asked for a new token): a
+            // held part is dropped with it; a booked part stays booked.
             return match part {
                 PilotPart::Booked => Ok(()),
                 PilotPart::Held(_) => Err(TradeFail::content("partner_gone")),
@@ -2453,12 +2502,31 @@ fn trade_vt_swap_check(a: &TradeSide, b: &TradeSide) -> Result<(), TradeFail> {
 }
 
 /// W941 M2: the held pilot part of a token (taken), and whether a pilot
-/// part was booked on its own.
-async fn trade_take_held(token: TradeToken) -> (Option<TradeHeld>, bool) {
+/// part was booked on its own. W935 Nachtrag 5: a token that ended (or
+/// went) since the two sides met books nothing.
+async fn trade_take_held(token: TradeToken) -> Result<(Option<TradeHeld>, bool), TradeFail> {
     let mut tokens = TRADE_TOKENS.lock().await;
     match tokens.get_mut(&token) {
-        Some(info) => (info.held.take(), info.pilot_booked),
-        None => (None, false),
+        Some(info) if !info.ended => Ok((info.held.take(), info.pilot_booked)),
+        _ => Err(TradeFail::content("trade_ended")),
+    }
+}
+
+/// W935 Nachtrag 5 (M-NEU1): a command of a party that ends without a
+/// booking ends the token's trade: a held pilot part is dropped and the
+/// token is refused for good (`trade_ended`). A command refused before it
+/// was admitted (an unknown or spent token, an identity that is not a
+/// party) does not touch the trade of the two parties.
+async fn trade_token_end(token: TradeToken, why: &str) {
+    if matches!(why, "unknown_token" | "token_used" | "not_a_party") {
+        return;
+    }
+    if let Some(info) = TRADE_TOKENS.lock().await.get_mut(&token) {
+        if !info.ended && info.held.is_some() {
+            let _ = systemd_log!(6, "trade: held pilot part dropped ({why}), token ended");
+        }
+        info.ended = true;
+        info.held = None;
     }
 }
 
@@ -2474,12 +2542,21 @@ pub async fn trade_vt(
     side.tx = tx_vt_list.iter().map(|vt| (vt.id, vt.serial)).collect();
     let outcome = trade_run(TradeType::VtList, token, side, move |a, b| async move {
         trade_vt_swap_check(&a, &b)?;
-        let (held, pilot_booked) = trade_take_held(token).await;
+        let (held, pilot_booked) = trade_take_held(token).await?;
         if pilot_booked && (!a.tx.is_empty() || !b.tx.is_empty()) {
             // W941 M2: the pilot part was booked without a VT part in sight.
             return Err(TradeFail::content("vt_after_pilot_part"));
         }
         if let Some(h) = &held {
+            // W935 Nachtrag 5 (M-NEU1): the held part belongs to the two
+            // identities of its TradeUserInfo (the token admits no others
+            // once they met; checked here once more).
+            let (mut h_ids, mut ids) = ([h.sides[0].xuid, h.sides[1].xuid], [a.xuid, b.xuid]);
+            h_ids.sort();
+            ids.sort();
+            if h_ids != ids {
+                return Err(TradeFail::content("vt_part_mismatch"));
+            }
             // Every VT seen in the traded records must be in the swap.
             for (s, gives) in h.sides.iter().zip(h.gives.iter()) {
                 let tx = if s.xuid == a.xuid { &a.tx } else { &b.tx };
@@ -2565,6 +2642,8 @@ mod trade_tests {
             used: [false; 2],
             held: None,
             pilot_booked: false,
+            parties: None,
+            ended: false,
         }
     }
 
@@ -2622,7 +2701,7 @@ mod trade_tests {
         for r in [TradeRefusal::NotOwned, TradeRefusal::Empty, TradeRefusal::UnknownValue, TradeRefusal::Values, TradeRefusal::Hangar] {
             assert!(trade_refusal_in_band(r.as_str()), "{}", r.as_str());
         }
-        for why in ["item_other_side", "item_side_change", "item_not_owned", "partner_gone", "partner_timeout"] {
+        for why in ["item_other_side", "item_side_change", "item_not_owned", "partner_gone", "partner_timeout", "trade_ended"] {
             assert!(trade_refusal_in_band(why), "{why}");
         }
         for why in [
@@ -2650,6 +2729,71 @@ mod trade_tests {
         assert_eq!(trade_name("AAA             "), "aaa");
         assert_eq!(trade_name("Bbb\0"), "bbb");
         assert_ne!(trade_name("AAA"), trade_name("AAB"));
+    }
+
+    #[test]
+    fn w935_n5_token_bound_to_the_parties() {
+        let mut t = info(1, "AAA", "BBB");
+        assert!(trade_token_admits(&t, &side(3, "BBB", "AAA")), "by name before the parties met");
+        t.parties = Some([Uuid::from_u128(1), Uuid::from_u128(2)]);
+        assert!(trade_token_admits(&t, &side(1, "AAA", "BBB")));
+        assert!(trade_token_admits(&t, &side(2, "BBB", "AAA")));
+        assert!(!trade_token_admits(&t, &side(3, "BBB", "AAA")), "second account with the partner's pilot name");
+    }
+
+    /// W935 Nachtrag 5: the first TradeUserInfo meeting binds the token; a
+    /// failed command of a party ends it (held part gone, `trade_ended`
+    /// in-band), a stranger's does not; a new token of the issuer ends the
+    /// previous one, one ended token per identity is kept.
+    #[test]
+    fn w935_n5_bind_and_end() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (i, p, alt) = (Uuid::from_u128(81), Uuid::from_u128(82), Uuid::from_u128(83));
+            let token = trade_token_issue(i, "NNA", "NNB").await.unwrap();
+            let Ok(TradeMeet::First(_wait)) = trade_meet(TradeType::UserInfo, token, side(81, "NNA", "NNB")).await else {
+                panic!("issuer first")
+            };
+            let Ok(TradeMeet::Second(..)) = trade_meet(TradeType::UserInfo, token, side(82, "NNB", "NNA")).await else {
+                panic!("partner second")
+            };
+            assert_eq!(TRADE_TOKENS.lock().await[&token].parties, Some([i, p]));
+            let r = trade_meet(TradeType::VtList, token, side(83, "NNB", "NNA")).await;
+            assert!(matches!(r, Err(TradeFail { why: "not_a_party", by: Some(b) }) if b == alt));
+            let held = TradeHeld { sides: [side(81, "NNA", "NNB"), side(82, "NNB", "NNA")], gives: [Vec::new(), Vec::new()] };
+            TRADE_TOKENS.lock().await.get_mut(&token).unwrap().held = Some(held.clone());
+            for why in ["unknown_token", "token_used", "not_a_party"] {
+                trade_token_end(token, why).await;
+                assert!(!TRADE_TOKENS.lock().await[&token].ended, "{why}");
+            }
+            trade_token_end(token, "partner_timeout").await;
+            {
+                let tokens = TRADE_TOKENS.lock().await;
+                assert!(tokens[&token].ended && tokens[&token].held.is_none());
+            }
+            assert!(matches!(trade_take_held(token).await, Err(TradeFail { why: "trade_ended", by: None })));
+            for n in [81, 82] {
+                let me = if n == 81 { ("NNA", "NNB") } else { ("NNB", "NNA") };
+                let r = trade_meet(TradeType::VtList, token, side(n, me.0, me.1)).await;
+                assert!(matches!(r, Err(TradeFail { why: "trade_ended", by: None })), "{n}");
+            }
+            assert!(matches!(trade_meet(TradeType::VtList, token, side(83, "NNB", "NNA")).await, Err(TradeFail { why: "not_a_party", .. })));
+
+            // S-NEU1: a new token of the issuer ends the open one; the
+            // partner's command on it is answered in-band.
+            let t1 = trade_token_issue(Uuid::from_u128(91), "SSA", "SSB").await.unwrap();
+            TRADE_TOKENS.lock().await.get_mut(&t1).unwrap().held = Some(held.clone());
+            let t2 = trade_token_issue(Uuid::from_u128(91), "SSA", "SSB").await.unwrap();
+            {
+                let tokens = TRADE_TOKENS.lock().await;
+                assert!(tokens[&t1].ended && tokens[&t1].held.is_none() && !tokens[&t2].ended);
+            }
+            let r = trade_meet(TradeType::VtList, t1, side(92, "SSB", "SSA")).await;
+            assert!(matches!(r, Err(TradeFail { why: "trade_ended", by: None })));
+            let t3 = trade_token_issue(Uuid::from_u128(91), "SSA", "SSB").await.unwrap();
+            let tokens = TRADE_TOKENS.lock().await;
+            assert!(!tokens.contains_key(&t1), "one ended token per identity");
+            assert!(tokens[&t2].ended && !tokens[&t3].ended);
+        });
     }
 
     #[test]

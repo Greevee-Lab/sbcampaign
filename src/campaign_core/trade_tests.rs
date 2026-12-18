@@ -602,3 +602,164 @@ async fn swap_mismatch_both_stay() {
         assert_eq!(owner(&pool, vt_a).await, Some(a.xuid), "{label}");
     }
 }
+
+// ---- W935 Nachtrag 5: W944 review PoC as regression test (M-NEU1) -----------
+/// A held pilot part survives a TradeVT that ended unbooked (the victim's
+/// timeout) and is booked by a later TradeVT of the issuer with a second
+/// account whose pilot carries the victim's pilot name.
+#[test]
+fn db_w944_held_part_rebooked_by_alt() {
+    globals_runtime().block_on(held_part_rebooked_by_alt());
+}
+
+async fn held_part_rebooked_by_alt() {
+    let Some(pool) = global_pool().await else { return };
+    let core = test_core(&pool).await;
+    let mut v = pilot(&core, 9441, "W944V", Faction::Hsd).await;
+    let mut x = pilot(&core, 9442, "W944X", Faction::Hsd).await;
+    let mut y = pilot(&core, 9443, "W944V", Faction::Hsd).await; // alt: victim's pilot name
+    core.add_vts(&mut v, vec![0]).await.unwrap();
+    let vt_v = newest_vt(&pool, v.xuid).await;
+    core.add_vts(&mut x, vec![0]).await.unwrap();
+    let vt_x = newest_vt(&pool, x.xuid).await;
+    core.add_vts(&mut y, vec![0]).await.unwrap();
+    let vt_y = newest_vt(&pool, y.xuid).await;
+    let entry = |vt: (u16, u32)| vec![VTEntry::new(vt.0, vt.1)];
+    let v0 = record("W944V", &[vt_v], 3);
+    let x0 = record("W944X", &[vt_x], 0);
+    store(&pool, v.xuid, &v0).await;
+    store(&pool, x.xuid, &x0).await;
+    // X (issuer) names the victim; hidden receipt: V offers vt_v + 3 items,
+    // X "gives" a VT with vt_v's id and hides vt_v. Both announce a VT part.
+    let token = token_of(core.create_trade_token(&mut x, "W944V".into()).await.unwrap());
+    timing(token, 300, 0);
+    let v1 = record("W944V", &[vt_v], 0);
+    let x1 = record("W944X", &[vt_x], 3);
+    let (rx, rv) = tokio::join!(
+        core.trade_pilot(&mut x, "W944V".into(), token, x1, VT),
+        later(100, core.trade_pilot(&mut v, "W944X".into(), token, v1, VT)),
+    );
+    eprintln!("W944 UI: x={:?} v={:?}", ui_status(&rx), ui_status(&rv));
+    // The victim's honest TradeVT; X never answers: timeout, "Trade failed".
+    let rv = core.trade_vts(&mut v, token, "W944X".into(), entry(vt_v), entry(vt_v)).await;
+    eprintln!("W944 victim TradeVT: {:?}", vt_status(&rv));
+    assert_eq!(stored(&pool, v.xuid).await, v0.to_vec(), "nothing booked for the victim yet");
+    // Later: X and its alt Y (pilot "W944V") meet on the same token.
+    let (rx, ry) = tokio::join!(
+        core.trade_vts(&mut x, token, "W944V".into(), entry(vt_y), entry(vt_x)),
+        later(100, core.trade_vts(&mut y, token, "W944X".into(), entry(vt_x), entry(vt_y))),
+    );
+    eprintln!("W944 X+Y TradeVT: x={:?} y={:?} err_x={:?} err_y={:?}", vt_status(&rx), vt_status(&ry), rx.as_ref().err(), ry.as_ref().err());
+    let booked = stored(&pool, v.xuid).await == v1.to_vec();
+    eprintln!("W944 victim record booked after 'Trade failed': {booked}; X record booked: {}", stored(&pool, x.xuid).await == x1.to_vec());
+    assert!(!booked, "W944 PoC: victim's held pilot part booked after the victim got Trade failed");
+}
+
+/// W935 Nachtrag 5 (M-NEU1, S-NEU1): the token belongs to the two identities
+/// that met at TradeUserInfo, and a trade that ended without a booking stays
+/// ended. V gives 3 items for X's VT (a held pilot part); Y is X's second
+/// account with V's pilot name.
+#[test]
+fn db_w935_n5_held_part_bound_and_ended() {
+    globals_runtime().block_on(held_part_bound_and_ended());
+}
+
+async fn held_part_bound_and_ended() {
+    let Some(pool) = global_pool().await else { return };
+    let core = test_core(&pool).await;
+    let mut v = pilot(&core, 9351, "W935N5V", Faction::Hsd).await;
+    let mut x = pilot(&core, 9352, "W935N5X", Faction::Hsd).await;
+    let mut y = pilot(&core, 9353, "W935N5V", Faction::Hsd).await;
+    core.add_vts(&mut x, vec![0]).await.unwrap();
+    let vt_x = newest_vt(&pool, x.xuid).await;
+    let entry = |vt: (u16, u32)| vec![VTEntry::new(vt.0, vt.1)];
+    let (v0, x0) = (record("W935N5V", &[], 3), record("W935N5X", &[vt_x], 0));
+    store(&pool, v.xuid, &v0).await;
+    store(&pool, x.xuid, &x0).await;
+    let (v1, x1) = (record("W935N5V", &[vt_x], 0), record("W935N5X", &[], 3));
+    let (vx, xx) = (v.xuid, x.xuid);
+    let unchanged = |label: &'static str| {
+        let pool = pool.clone();
+        async move {
+            assert_eq!(stored(&pool, vx).await, v0.to_vec(), "{label}: nothing stored for V");
+            assert_eq!(stored(&pool, xx).await, x0.to_vec(), "{label}: nothing stored for X");
+            assert_eq!(owner(&pool, vt_x).await, Some(xx), "{label}: VT not moved");
+        }
+    };
+
+    // 1. S-NEU1: X asks for a new token after TradeUserInfo. The held part is
+    //    dropped; V's TradeVT on the old token is refused in-band (V stays in
+    //    the session), so is X's own.
+    let token = token_of(core.create_trade_token(&mut x, "W935N5V".into()).await.unwrap());
+    let (rx, rv) = tokio::join!(
+        core.trade_pilot(&mut x, "W935N5V".into(), token, x1, VT),
+        later(100, core.trade_pilot(&mut v, "W935N5X".into(), token, v1, VT)),
+    );
+    assert_eq!((ui_status(&rx), ui_status(&rv)), (Some(0), Some(0)), "held for TradeVT");
+    token_of(core.create_trade_token(&mut x, "W935N5V".into()).await.unwrap());
+    let rv = core.trade_vts(&mut v, token, "W935N5X".into(), entry(vt_x), vec![]).await;
+    assert_eq!(vt_status(&rv), Some(TRADE_REFUSED), "S-NEU1: the partner keeps its session");
+    let rx = core.trade_vts(&mut x, token, "W935N5V".into(), vec![], entry(vt_x)).await;
+    assert_eq!(vt_status(&rx), Some(TRADE_REFUSED));
+    unchanged("new token").await;
+
+    // 2. M-NEU1: V's TradeVT times out (X never sends): the token is ended.
+    //    Afterwards neither X with its second account nor X with V books the
+    //    held part; V's late retry is refused in-band too.
+    let token = token_of(core.create_trade_token(&mut x, "W935N5V".into()).await.unwrap());
+    timing(token, 300, 0);
+    let (rx, rv) = tokio::join!(
+        core.trade_pilot(&mut x, "W935N5V".into(), token, x1, VT),
+        later(100, core.trade_pilot(&mut v, "W935N5X".into(), token, v1, VT)),
+    );
+    assert_eq!((ui_status(&rx), ui_status(&rv)), (Some(0), Some(0)));
+    let rv = core.trade_vts(&mut v, token, "W935N5X".into(), entry(vt_x), vec![]).await;
+    assert_eq!(vt_status(&rv), Some(TRADE_REFUSED), "timeout: Trade failed");
+    let ry = core.trade_vts(&mut y, token, "W935N5X".into(), entry(vt_x), vec![]).await;
+    assert!(ry.is_err(), "second account: not a party of the token");
+    let (rx, rv) = tokio::join!(
+        core.trade_vts(&mut x, token, "W935N5V".into(), vec![], entry(vt_x)),
+        later(100, core.trade_vts(&mut v, token, "W935N5X".into(), entry(vt_x), vec![])),
+    );
+    assert_eq!((vt_status(&rx), vt_status(&rv)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "token ended for good");
+    unchanged("after timeout").await;
+
+    // 3. A refused TradeVT (the lists disagree) ends the token as well.
+    let token = token_of(core.create_trade_token(&mut x, "W935N5V".into()).await.unwrap());
+    let (rx, rv) = tokio::join!(
+        core.trade_pilot(&mut x, "W935N5V".into(), token, x1, VT),
+        later(100, core.trade_pilot(&mut v, "W935N5X".into(), token, v1, VT)),
+    );
+    assert_eq!((ui_status(&rx), ui_status(&rv)), (Some(0), Some(0)));
+    let (rx, rv) = tokio::join!(
+        core.trade_vts(&mut x, token, "W935N5V".into(), vec![], vec![]),
+        later(100, core.trade_vts(&mut v, token, "W935N5X".into(), entry(vt_x), vec![])),
+    );
+    assert_eq!((vt_status(&rx), vt_status(&rv)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "swap_mismatch");
+    let (rx, rv) = tokio::join!(
+        core.trade_vts(&mut x, token, "W935N5V".into(), vec![], entry(vt_x)),
+        later(100, core.trade_vts(&mut v, token, "W935N5X".into(), entry(vt_x), vec![])),
+    );
+    assert_eq!((vt_status(&rx), vt_status(&rv)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "no second TradeVT");
+    unchanged("after a refused TradeVT").await;
+
+    // 4. The second account knocking before V's TradeVT is rejected on its
+    //    own and does not end the trade: V and X book it whole.
+    let token = token_of(core.create_trade_token(&mut x, "W935N5V".into()).await.unwrap());
+    let (rx, rv) = tokio::join!(
+        core.trade_pilot(&mut x, "W935N5V".into(), token, x1, VT),
+        later(100, core.trade_pilot(&mut v, "W935N5X".into(), token, v1, VT)),
+    );
+    assert_eq!((ui_status(&rx), ui_status(&rv)), (Some(0), Some(0)));
+    let ry = core.trade_vts(&mut y, token, "W935N5X".into(), entry(vt_x), vec![]).await;
+    assert!(ry.is_err(), "second account rejected");
+    unchanged("second account").await;
+    let (rx, rv) = tokio::join!(
+        core.trade_vts(&mut x, token, "W935N5V".into(), vec![], entry(vt_x)),
+        later(100, core.trade_vts(&mut v, token, "W935N5X".into(), entry(vt_x), vec![])),
+    );
+    assert_eq!((vt_status(&rx), vt_status(&rv)), (Some(0), Some(0)), "honest trade booked");
+    assert_eq!(stored(&pool, v.xuid).await, v1.to_vec());
+    assert_eq!(stored(&pool, x.xuid).await, x1.to_vec());
+    assert_eq!(owner(&pool, vt_x).await, Some(v.xuid));
+}
