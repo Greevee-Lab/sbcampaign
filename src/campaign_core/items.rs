@@ -1150,6 +1150,13 @@ const SWEEP_BATCH: i64 = 200;
 /// Each pilot in its own transaction (a savepoint when the connection is in
 /// one); an error of one pilot does not stop the others.
 pub async fn sweep_on(conn: &mut PgConnection, c: &ItemDrops, now: DateTime<Utc>) -> Result<Sweep, sqlx::Error> {
+    sweep_of(conn, c, now, None).await
+}
+
+/// [`sweep_on`] for some pilots only (`Some`: tests, which share one
+/// database and use synthetic times).
+pub async fn sweep_of(conn: &mut PgConnection, c: &ItemDrops, now: DateTime<Utc>, only: Option<&[Uuid]>) -> Result<Sweep, sqlx::Error> {
+    let only: Option<Vec<Uuid>> = only.map(<[Uuid]>::to_vec);
     let mut out = Sweep::default();
     if !c.enabled {
         return Ok(out);
@@ -1159,25 +1166,27 @@ pub async fn sweep_on(conn: &mut PgConnection, c: &ItemDrops, now: DateTime<Utc>
         // Expired, or the key's battle settled before the roll came (late).
         out.drops_refused = sqlx::query(
             "UPDATE item_drop SET state = 'refused', reason = CASE WHEN rolled_at <= $2 THEN 'expired' ELSE 'late' END, settled_at = $1
-             WHERE drop_id IN (SELECT x.drop_id FROM item_drop x WHERE x.state = 'rolled'
+             WHERE drop_id IN (SELECT x.drop_id FROM item_drop x WHERE x.state = 'rolled' AND ($4::uuid[] IS NULL OR x.player_id = ANY($4))
                  AND (x.rolled_at <= $2 OR EXISTS (SELECT 1 FROM battle b WHERE b.lobby_key = x.lobby_key AND b.settled_at IS NOT NULL))
                  LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )
         .bind(now)
         .bind(open_since(now))
         .bind(SWEEP_BATCH)
+        .bind(&only)
         .execute(&mut *tx)
         .await?
         .rows_affected() as usize;
         out.rolls_closed = sqlx::query(
             "UPDATE item_roll SET closed_at = $1
-             WHERE roll_id IN (SELECT x.roll_id FROM item_roll x WHERE x.closed_at IS NULL
+             WHERE roll_id IN (SELECT x.roll_id FROM item_roll x WHERE x.closed_at IS NULL AND ($4::uuid[] IS NULL OR x.player_id = ANY($4))
                  AND (x.rolled_at <= $2 OR EXISTS (SELECT 1 FROM battle b WHERE b.lobby_key = x.lobby_key AND b.settled_at IS NOT NULL))
                  LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )
         .bind(now)
         .bind(open_since(now))
         .bind(SWEEP_BATCH)
+        .bind(&only)
         .execute(&mut *tx)
         .await?
         .rows_affected() as usize;
@@ -1185,13 +1194,14 @@ pub async fn sweep_on(conn: &mut PgConnection, c: &ItemDrops, now: DateTime<Utc>
     }
     let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT DISTINCT t.giver_id, t.receiver_id FROM item_trade t
-         WHERE t.state = 'pending'
+         WHERE t.state = 'pending' AND ($3::uuid[] IS NULL OR t.giver_id = ANY($3))
            AND NOT EXISTS (SELECT 1 FROM item_drop d WHERE d.player_id = t.giver_id AND d.item = t.item
                            AND d.state = 'rolled' AND d.rolled_at > $1)
          LIMIT $2",
     )
     .bind(open_since(now))
     .bind(SWEEP_BATCH)
+    .bind(&only)
     .fetch_all(&mut *conn)
     .await?;
     for (giver, receiver) in pairs {
@@ -1203,10 +1213,13 @@ pub async fn sweep_on(conn: &mut PgConnection, c: &ItemDrops, now: DateTime<Utc>
         }
     }
     if c.mode != Mode::Off {
-        let waiting: Vec<Uuid> = sqlx::query_scalar("SELECT player_id FROM item_account WHERE pending ORDER BY updated_at LIMIT $1")
-            .bind(SWEEP_BATCH)
-            .fetch_all(&mut *conn)
-            .await?;
+        let waiting: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT player_id FROM item_account WHERE pending AND ($2::uuid[] IS NULL OR player_id = ANY($2)) ORDER BY updated_at LIMIT $1",
+        )
+        .bind(SWEEP_BATCH)
+        .bind(&only)
+        .fetch_all(&mut *conn)
+        .await?;
         for player in waiting {
             let r: Result<bool, sqlx::Error> = async {
                 let mut tx = sqlx::Connection::begin(&mut *conn).await?;

@@ -760,9 +760,11 @@ async fn db_w932_side_change_locks_item_trade() {
     assert_eq!(trade(&pool, &o, true, (a, &pilot(&[])), (b, &pilot(&[(0, 2)])), s(40)).await, Ok(()));
     assert_eq!(acct(&pool, b).await[0], 1);
     // Two turns later (far in the past): free again.
-    sqlx::query("UPDATE item_side SET changed_round = 1, changed_turn = 1 WHERE player_id = $1").bind(a).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE item_side SET changed_round = -1000, changed_turn = 1 WHERE player_id = $1").bind(a).execute(&pool).await.unwrap();
     account(&pool, a, "hsd", &pilot(&[(0, 1)])).await;
     account(&pool, b, "hsd", &pilot(&[(0, 1)])).await;
+    set_acct(&pool, a, &[(0, 1)]).await;
+    set_acct(&pool, b, &[(0, 1)]).await;
     assert_eq!(trade(&pool, &c, true, (a, &pilot(&[])), (b, &pilot(&[(0, 2)])), s(50)).await, Ok(()));
     assert_eq!((acct(&pool, a).await[0], acct(&pool, b).await[0]), (0, 2));
     // A new pilot starts without a lock (and without items).
@@ -779,12 +781,15 @@ async fn waiting_hand_over(pool: &PgPool, c: &ServerChecks, round: i16, (w, mate
     for p in [w, l] {
         claim(pool, p, &k, at - Duration::seconds(100)).await;
     }
-    assert_eq!(roll(pool, &c.items, w, &k, at, (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
-    assert_eq!(trade(pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, 1)])), at + Duration::seconds(5)).await, Ok(()));
     let mut sorties = Vec::new();
     for (p, f) in [(w, "hsd"), (l, "prf")] {
-        sorties.push(sortie(pool, p, f, &[0], at).await);
+        sorties.push(sortie(pool, p, f, &[0], at - Duration::seconds(60)).await);
     }
+    assert_eq!(roll(pool, &c.items, w, &k, at, (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    // The game credited the item and saved (the check waits for the battle).
+    assert_eq!(save(pool, &c.items, w, &pilot(&[(0, 1)]), at + Duration::seconds(2)).await, SaveCheck::Pending);
+    let m = stored(pool, mate).await[0] as u8;
+    assert_eq!(trade(pool, &c.items, true, (w, &pilot(&[])), (mate, &pilot(&[(0, m + 1)])), at + Duration::seconds(5)).await, Ok(()));
     for (sortie, result) in sorties.into_iter().zip([
         report(pool, (round, 2, map), w, "hsd", true, at + Duration::seconds(10), &k).await,
         report(pool, (round, 2, map), l, "prf", false, at + Duration::seconds(11), &k).await,
@@ -814,33 +819,39 @@ async fn db_w932_lock_order() {
     // 1. The mate's lock is held elsewhere (his own trade, a deletion): the
     //    settlement finishes and leaves the hand-over open.
     let k = waiting_hand_over(&pool, &c, round, (w, mate, l), 1, s(0)).await;
+    // (own connections first: the shared test pool must not be what waits)
+    let mut conn = pool.acquire().await.unwrap();
     let mut hold = pool.begin().await.unwrap();
     crate::campaign_core::hangar::lock_pilot(&mut hold, mate).await.unwrap();
-    tokio::time::timeout(limit, battle::settle_due_in(&pool, &c, s(400), Some(round))).await.expect("no wait for the receiver").unwrap();
-    assert_eq!(drop_state(&pool, w, &k).await.0, "confirmed");
+    tokio::time::timeout(limit, battle::settle_due_on(&mut conn, &c, s(400), Some(round))).await.expect("no wait for the receiver").unwrap();
+    drop(conn);
+    assert_eq!(drop_state(&pool, w, &k).await, ("confirmed".into(), None, 0));
     assert_eq!(trades(&pool, w).await[0].0, "pending", "receiver busy: left open");
     drop(hold);
-    let sw = items::sweep_on(&mut pool.acquire().await.unwrap(), &c.items, s(420)).await.unwrap();
+    let sw = items::sweep_of(&mut pool.acquire().await.unwrap(), &c.items, s(420), Some(&[w, mate, l])).await.unwrap();
     assert_eq!(sw.trades, 1);
     assert_eq!(trades(&pool, w).await[0].0, "applied");
     assert_eq!((acct(&pool, w).await[0], acct(&pool, mate).await[0]), (0, 1));
 
     // 2. The mate is deleted while the settlement runs: no deadlock, the
-    //    hand-over is refused with the deletion, the giver keeps his item.
+    //    hand-over is refused with the deletion.
     let k2 = waiting_hand_over(&pool, &c, round, (w, mate, l), 2, s(1000)).await;
+    let mut conn = pool.acquire().await.unwrap();
     let mut del = pool.begin().await.unwrap();
     items::pilot_deleted_in(&mut del, &c.items, mate, s(1350)).await.unwrap();
     let settle = {
-        let pool = pool.clone();
         let c = c.clone();
-        tokio::spawn(async move { battle::settle_due_in(&pool, &c, s(1400), Some(round)).await })
+        let at = s(1400);
+        tokio::spawn(async move { battle::settle_due_on(&mut conn, &c, at, Some(round)).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     del.commit().await.unwrap();
     tokio::time::timeout(limit, settle).await.expect("no deadlock").unwrap().unwrap();
     assert_eq!(drop_state(&pool, w, &k2).await.0, "confirmed");
     assert_eq!(trades(&pool, w).await[1], ("refused".into(), Some("pilot_deleted".into()), 0, 1));
-    assert_eq!((acct(&pool, w).await[0], acct(&pool, mate).await[0]), (1, 0));
+    // The item went with the dead pilot: the giver's record no longer shows
+    // it, so his account follows it down at the settlement's check.
+    assert_eq!((acct(&pool, w).await[0], acct(&pool, mate).await[0]), (0, 0));
 
     // 3. One battle fails (here: its rows are locked past the lock timeout),
     //    the next one is still settled in the same run.
@@ -896,6 +907,7 @@ async fn db_w932_new_pilot_and_sweep() {
     let k = key();
     claim(&pool, a, &k, s(-100)).await;
     assert_eq!(roll(&pool, &c.items, a, &k, s(0), (round, 2), &[0, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
+    sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(a).bind(pilot(&[(0, 1)])).execute(&pool).await.unwrap();
     assert_eq!(trade(&pool, &c.items, true, (a, &pilot(&[])), (b, &pilot(&[(0, 1)])), s(5)).await, Ok(()));
     let data = [0u8; crate::command::PILOT_DATA_LENGTH as usize];
     items::check_new_pilot(&pool, &c.items, a, Faction::Hsd, data).await.unwrap();
@@ -911,7 +923,7 @@ async fn db_w932_new_pilot_and_sweep() {
     claim(&pool, b, &k3, s(200)).await;
     assert_eq!(roll(&pool, &c.items, b, &k3, s(300), (round, 2), &[0, 0]).await, RollOutcome::Refused(OpenRoll));
     let late = s(items::ROLL_OPEN_SECS + 1);
-    let sw = items::sweep_on(&mut pool.acquire().await.unwrap(), &c.items, late).await.unwrap();
+    let sw = items::sweep_of(&mut pool.acquire().await.unwrap(), &c.items, late, Some(&[a, b])).await.unwrap();
     assert!(sw.rolls_closed >= 1 && sw.drops_refused >= 1);
     assert_eq!(drop_state(&pool, b, &k2).await.1.as_deref(), Some("expired"));
     assert_eq!(roll(&pool, &c.items, b, &k3, late, (round, 2), &[255, 0]).await, RollOutcome::Rolled { item: Some(0), tier: 2 });
@@ -920,7 +932,7 @@ async fn db_w932_new_pilot_and_sweep() {
     sqlx::query("UPDATE accounts SET pilot = $2 WHERE xuid = $1").bind(b).bind(pilot(&[(0, 1), (3, 2)])).execute(&pool).await.unwrap();
     sqlx::query("UPDATE item_account SET pending = true WHERE player_id = $1").bind(b).execute(&pool).await.unwrap();
     // B's drop of k3 is open: as long as he has no battle pending the check runs.
-    let sw = items::sweep_on(&mut pool.acquire().await.unwrap(), &c.items, late + Duration::seconds(10)).await.unwrap();
+    let sw = items::sweep_of(&mut pool.acquire().await.unwrap(), &c.items, late + Duration::seconds(10), Some(&[a, b])).await.unwrap();
     assert!(sw.rechecked >= 1);
     assert_eq!(stored(&pool, b).await[3], 0, "corrected without a further save");
     let pending: bool = sqlx::query_scalar("SELECT pending FROM item_account WHERE player_id = $1").bind(b).fetch_one(&pool).await.unwrap();
