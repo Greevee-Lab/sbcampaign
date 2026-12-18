@@ -250,6 +250,13 @@ async fn command<C: CampaignCore + GatewayCore>(
         rx => dispatch(core, client, rx).await,
     };
     match &result {
+        // W935: a trade refused for its content is answered in-band (the
+        // session stays); nothing was stored.
+        Ok(TxCommand::TradeUserInfo { status, .. } | TxCommand::TradeVT { status, .. })
+            if *status == command::TRADE_REFUSED =>
+        {
+            audit(gw, identity, write, "refused").await;
+        }
         Ok(_) => {
             audit(gw, identity, write, "ok").await;
             if let Some(record) = record {

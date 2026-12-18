@@ -1560,7 +1560,43 @@ pub async fn award_claim(
 // - VTs change hands only if both sides report the same swap and the giving
 //   side owns every VT it gives (not sortied); both sides of a command are
 //   applied in one transaction by whoever arrives second.
+//
+// W935: a trade refused for what it moves (items over the account or across
+// the sides, VTs not owned or against the VT rules, a partner that never
+// answers) is answered with status `TRADE_REFUSED` on both sides; the
+// session stays. The game itself ends the campaign connection on any status
+// other than 0 (and the delay status 4) of TradeUserInfo and TradeVT
+// (`FUN_0011FAA0`, docs: LOC_CAMPAIGN.md "Abgelehnter Handel (W935)"); the
+// Steelbound client turns this one status into "Trade failed" instead.
+// Refusals an honest client cannot cause (unknown or spent token, a party
+// that is not the issuer or the named partner, both sides reporting
+// different swaps) still reject the command and end the session.
 type TradeToken = u32;
+
+/// W935: answer status of a trade refused for its content (TradeUserInfo,
+/// TradeVT). Nothing is stored; the Steelbound client shows "Trade failed".
+pub const TRADE_REFUSED: u8 = 1;
+
+/// W935: whether a refusal reason is answered in-band (`TRADE_REFUSED`, the
+/// session stays) or rejects the command (protocol violation). In-band are
+/// the reasons an honest pair of clients can meet: the trade's content
+/// (items, VT rules, a VT gone since the offer) and a partner that left or
+/// never answered.
+fn trade_refusal_in_band(why: &str) -> bool {
+    matches!(
+        why,
+        "item_other_side"
+            | "item_side_change"
+            | "item_not_owned"
+            | "vt_not_owned"
+            | "vt_for_vt_only"
+            | "value_unknown"
+            | "values_apart"
+            | "hangar_full"
+            | "partner_gone"
+            | "partner_timeout"
+    )
+}
 
 /// How long a token stays valid after TradeToken.
 const TRADE_TOKEN_TTL: Duration = Duration::from_secs(180);
@@ -1761,32 +1797,42 @@ async fn trade_meet(trade_type: TradeType, token: TradeToken, side: TradeSide) -
 }
 
 /// Run one trade command: meet the partner, then `apply` both sides once.
-async fn trade_run<F, Fut>(trade_type: TradeType, token: TradeToken, side: TradeSide, apply: F) -> Result<(), ClientError>
+/// `Ok(Err(why))`: refused for its content, answered with `TRADE_REFUSED`
+/// (W935); `Err`: a protocol violation, the command is rejected.
+async fn trade_run<F, Fut>(
+    trade_type: TradeType,
+    token: TradeToken,
+    side: TradeSide,
+    apply: F,
+) -> Result<Result<(), &'static str>, ClientError>
 where
     F: FnOnce(TradeSide, TradeSide) -> Fut,
     Fut: std::future::Future<Output = Result<(), &'static str>>,
 {
-    let refused = |why: &str| ClientError::Runtime(format!("trade refused ({why})"));
     let me = side.xuid;
-    match trade_meet(trade_type, token, side.clone()).await {
-        Err(why) => Err(refused(why)),
+    let outcome = match trade_meet(trade_type, token, side.clone()).await {
+        Err(why) => Err(why),
         Ok(TradeMeet::First(wait)) => match timeout(TRADE_PARTNER_WAIT, wait).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(why))) => Err(refused(why)),
-            Ok(Err(_)) => Err(refused("partner_gone")),
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("partner_gone"),
             Err(_) => {
                 let mut pending = TRADE_PENDING.lock().await;
                 if pending.get(&(token, trade_type)).is_some_and(|p| p.side.xuid == me) {
                     pending.remove(&(token, trade_type));
                 }
-                Err(ClientError::Timeout)
+                Err("partner_timeout")
             }
         },
         Ok(TradeMeet::Second(first, done)) => {
             let result = apply(first, side).await;
             let _ = done.send(result);
-            result.map_err(refused)
+            result
         }
+    };
+    match outcome {
+        Ok(()) => Ok(Ok(())),
+        Err(why) if trade_refusal_in_band(why) => Ok(Err(why)),
+        Err(why) => Err(ClientError::Runtime(format!("trade refused ({why})"))),
     }
 }
 
@@ -1835,7 +1881,7 @@ pub async fn trade_user_info(
 ) -> CommandResult {
     let mut side = trade_side(client.xuid, client.faction, pilot_name).await?;
     side.pilot = Some(pilot_data);
-    trade_run(TradeType::UserInfo, token, side, |a, b| async move {
+    let outcome = trade_run(TradeType::UserInfo, token, side, |a, b| async move {
         let pg = get_pool();
         let apply = async {
             let mut transaction = pg.begin().await?;
@@ -1895,10 +1941,19 @@ pub async fn trade_user_info(
     })
     .await?;
 
-    Ok(TxCommand::TradeUserInfo {
-        status: 0,
-        delay: 0,
-    })
+    let status = trade_status(client, "TradeUserInfo", outcome);
+    Ok(TxCommand::TradeUserInfo { status, delay: 0 })
+}
+
+/// W935: answer status of a trade command; logs an in-band refusal.
+fn trade_status(client: &Client, command: &str, outcome: Result<(), &'static str>) -> u8 {
+    match outcome {
+        Ok(()) => 0,
+        Err(why) => {
+            client.log(file!(), module_path!(), line!(), 5, format_args!("{command} refused ({why}), answered with status {TRADE_REFUSED}"));
+            TRADE_REFUSED
+        }
+    }
 }
 
 pub async fn trade_vt(
@@ -1911,7 +1966,7 @@ pub async fn trade_vt(
     let mut side = trade_side(client.xuid, client.faction, pilot_name).await?;
     side.rx = rx_vt_list.iter().map(|vt| (vt.id, vt.serial)).collect();
     side.tx = tx_vt_list.iter().map(|vt| (vt.id, vt.serial)).collect();
-    trade_run(TradeType::VtList, token, side, |a, b| async move {
+    let outcome = trade_run(TradeType::VtList, token, side, |a, b| async move {
         trade_vt_swap_ok(&a, &b)?;
         let pg = get_pool();
         let mut transaction = pg.begin().await.map_err(|_| "database")?;
@@ -1942,10 +1997,11 @@ pub async fn trade_vt(
     })
     .await?;
 
-    Ok(TxCommand::TradeVT {
-        status: 0,
-        vt_list: rx_vt_list,
-    })
+    match trade_status(client, "TradeVT", outcome) {
+        0 => Ok(TxCommand::TradeVT { status: 0, vt_list: rx_vt_list }),
+        // Nothing moved: no VT list to take over.
+        status => Ok(TxCommand::TradeVT { status, vt_list: VTEntryList::default() }),
+    }
 }
 
 #[cfg(test)]
@@ -1972,6 +2028,26 @@ mod trade_tests {
             expires: tokio::time::Instant::now() + TRADE_TOKEN_TTL,
             used: [false; 2],
         }
+    }
+
+    /// W935: content refusals are answered in-band, protocol violations reject.
+    #[test]
+    fn w935_refusals_in_band_or_reject() {
+        use crate::campaign_core::hangar::TradeRefusal;
+        for r in [TradeRefusal::NotOwned, TradeRefusal::Empty, TradeRefusal::UnknownValue, TradeRefusal::Values, TradeRefusal::Hangar] {
+            assert!(trade_refusal_in_band(r.as_str()), "{}", r.as_str());
+        }
+        for why in ["item_other_side", "item_side_change", "item_not_owned", "partner_gone", "partner_timeout"] {
+            assert!(trade_refusal_in_band(why), "{why}");
+        }
+        for why in [
+            "unknown_token", "token_used", "not_a_party", "same_identity", "no_faction", "partner_mismatch",
+            "too_many_vts", "duplicate_vt", "swap_mismatch", "database", "no_pilot",
+        ] {
+            assert!(!trade_refusal_in_band(why), "{why}");
+        }
+        assert_ne!(TRADE_REFUSED, 0);
+        assert_ne!(TRADE_REFUSED, 4, "4 is the game's delay status (0x304B follows)");
     }
 
     #[test]

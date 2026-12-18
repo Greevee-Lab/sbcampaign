@@ -5,8 +5,8 @@
 
 use super::tests::{global_pool, globals_runtime, session, synthetic_account, synthetic_pilot, test_core};
 use crate::{
-    client::{Client, Faction},
-    command::{VTEntry, tx::TxCommand},
+    client::{Client, ClientError, Faction},
+    command::{TRADE_REFUSED, VTEntry, tx::TxCommand},
     core_api::{CampaignCore, Provider, VerifiedBy},
 };
 use uuid::Uuid;
@@ -45,6 +45,11 @@ async fn newest_vt(pool: &sqlx::PgPool, xuid: Uuid) -> (u16, u32) {
             .await
             .unwrap();
     (t as u16, s as u32)
+}
+
+/// W935: a TradeVT answered with the refusal status (nothing moved, no list).
+fn refused_vt(r: &Result<TxCommand, ClientError>) -> bool {
+    matches!(r, Ok(TxCommand::TradeVT { status: TRADE_REFUSED, vt_list }) if vt_list.is_empty())
 }
 
 fn token_of(answer: TxCommand) -> u32 {
@@ -100,7 +105,8 @@ async fn trade_swaps_owned_vts_and_refuses_theft() {
         core.trade_vts(&mut a, token, "TradeThief".into(), entry(vt_a), vec![]),
         core.trade_vts(&mut c, token, "TradeHsd".into(), vec![], entry(vt_a)),
     );
-    assert!(ra.is_err() && rc.is_err(), "theft went through");
+    // W935: refused for its content (C does not own the VT), answered in-band on both sides.
+    assert!(refused_vt(&ra) && refused_vt(&rc), "theft went through");
     assert_eq!(owner(&pool, vt_a).await, Some(b.xuid), "rolled back");
 
     // A one-sided claim (upstream accepted it): A claims B's VT, B agrees to nothing in return - swap mismatch.
@@ -119,4 +125,40 @@ async fn trade_swaps_owned_vts_and_refuses_theft() {
     ));
     let token = token_of(core.create_trade_token(&mut a, "TradePrf".into()).await.unwrap());
     assert!(core.trade_vts(&mut c, token, "TradeHsd".into(), vec![], vec![]).await.is_err());
+}
+
+/// W935: a partner that never sends its command (left the room, lost the
+/// connection) refuses the trade in-band - the waiting side keeps its
+/// session and trades again afterwards.
+#[test]
+fn db_w935_partner_timeout_is_answered_in_band() {
+    globals_runtime().block_on(partner_timeout_is_answered_in_band());
+}
+
+async fn partner_timeout_is_answered_in_band() {
+    let Some(pool) = global_pool().await else { return };
+    let core = test_core(&pool).await;
+    let mut a = pilot(&core, 35, "W935Hsd", Faction::Hsd).await;
+    let mut b = pilot(&core, 36, "W935Prf", Faction::Prf).await;
+    core.add_vts(&mut a, vec![0]).await.unwrap();
+    let vt_a = newest_vt(&pool, a.xuid).await;
+    let entry = |vt: (u16, u32)| vec![VTEntry::new(vt.0, vt.1)];
+
+    // B never answers: TradeUserInfo and TradeVT of A wait the partner time, then status 1.
+    let token = token_of(core.create_trade_token(&mut a, "W935Prf".into()).await.unwrap());
+    let ui = core.trade_pilot(&mut a, "W935Prf".into(), token, synthetic_pilot("W935Hsd")).await;
+    assert!(matches!(ui, Ok(TxCommand::TradeUserInfo { status: TRADE_REFUSED, .. })), "TradeUserInfo not refused in-band");
+    let vt = core.trade_vts(&mut a, token, "W935Prf".into(), vec![], entry(vt_a)).await;
+    assert!(refused_vt(&vt), "TradeVT not refused in-band");
+    assert_eq!(owner(&pool, vt_a).await, Some(a.xuid));
+
+    // The same pair trades afterwards (a new token): the VT moves.
+    let token = token_of(core.create_trade_token(&mut a, "W935Prf".into()).await.unwrap());
+    let (ra, rb) = tokio::join!(
+        core.trade_vts(&mut a, token, "W935Prf".into(), vec![], entry(vt_a)),
+        core.trade_vts(&mut b, token, "W935Hsd".into(), entry(vt_a), vec![]),
+    );
+    assert!(matches!(ra, Ok(TxCommand::TradeVT { status: 0, .. })), "A refused");
+    assert!(matches!(rb, Ok(TxCommand::TradeVT { status: 0, .. })), "B refused");
+    assert_eq!(owner(&pool, vt_a).await, Some(b.xuid));
 }
