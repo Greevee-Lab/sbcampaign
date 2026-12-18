@@ -109,6 +109,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W920 (16.12.2026, review of W911 before the deploy): lobby keys get their own slow limit per identity (`identity_key_rate`/`identity_key_burst`, 1/min, burst 4; honest use is one to three per mission, retries included), `lobby_key_claim` holds one row per pilot and key (`UNIQUE (player_id, lobby_key)`, a repeat only renews `at` and stays the newest claim, `LobbyKeyOutcome::Repeated`, answered as 0 recorded, **no audit row**), `LobbyKeyClaim` prints only a 32-bit tag in `Debug`, never the key; `gateway_result.lobby_key` is `NOT NULL` from the start (the W911 transition `UPDATE ... md5(...)` / `SET NOT NULL` removed, the schema needs a new database anyway). Tests in `w911_tests` (repeat writes no row, limit and honest use) | `sql/fork/w820_fundament.sql`, `src/campaign_core/ext.rs` (`record_lobby_key`), `src/core_api/ext.rs`, `src/gateway_steelbound/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/w911_tests.rs` | no (Steelbound rules) |
 | W920 addendum 1 (16.12.2026, review of W920): (1) only a repeat of the pilot's **newest** claim is silent (`record_lobby_key` reads the newest claim under a per-pilot advisory lock); a switch back to an older key (A, B, A) changes the battle of his next result, so it is recorded with an audit row and its row becomes the newest again (fresh `claim_id`). (2) A plan or lobby key frame that the general extension limit refuses gives its token of the own limit back (`KeyedLimiter::refund`), so a refusal costs no token. (3) Every `*_burst` of `[gateway_steelbound.limits]` must be at least 1 (`Limits::check_bursts`, config error at start; a smaller burst never lets a request through) | `src/campaign_core/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `limits.rs`, `tests.rs`, `src/campaign_core/ext_tests.rs`, `w911_tests.rs` | no (Steelbound rules) |
 | W919 (16.12.2026, campaign restart with 0.10.0, #207): **mode per server check**. `[server_checks] mode` is the default, `modes = { start_sp, save, purchase, capture }` sets single checks (`checks::Modes`, `checks::Check`); an unknown key in `[server_checks]` or `modes`, an unknown check or value stops the start (before, unknown keys were ignored). Each check refuses, corrects and audits by its own mode (audit `outcome` = that mode, no row in `off`); the supply point account is kept while `start_sp`, `save` or `purchase` is not `off` (`Modes::account`), a purchase is taken off it then also with `purchase = "off"`. Example configuration of the restart: `start_sp` and `purchase` `enforce`, `save` (mission pay, awards, trades) and `capture` `observe`. No migration (beta, wiped). **Reset with the accounts:** `deploy/server/reset_campaign.sh` fills a new database (full schema, pre-season seed) and copies only the core account tables from the old one (`pg_dump --data-only`, sequences, checks), the old database is only read. See "Modes per check (W919)" and deploy/README.md "Campaign restart with a new database" | `src/campaign_core/checks.rs`, `src/campaign_core/w919_tests.rs`, `src/campaign_core/checks_tests.rs` (W916 test `db_capture_once_through_the_hangar`), tests adjusted (`battle_tests`, `integration_tests`, `w845_swap_tests`, `w865_tests`), `deploy/config/steelbound-rules.toml.example`, `deploy/server/reset_campaign.sh`, `deploy/README.md`, `tools/timelapse.py` (`--checks-mode restart`, `--pgdata`) | no (Steelbound rules) |
+| W935 (18.12.2026, finding of the W934 test): **a refused trade keeps the session.** The game ends the campaign connection on any status other than 0 (and the delay status 4) of TradeUserInfo and TradeVT (`FUN_0011FAA0`); only a failed TradeToken ends cleanly. A trade refused for its **content** (items across the sides, after a side change, over the account; VTs not owned, VT for nothing, values apart, hangar full, unknown value; a partner that left or never answered within 10 s) is now answered in-band with status 1 (`command::TRADE_REFUSED`) on both sides instead of `Reject`; nothing is stored (as before), the item audit stays, the gateway audit says `refused`. The Steelbound client (W935, `loc_trade.c`) turns status 1 into the game's own failure path ("Trade failed.", both stay in the chat room / debriefing); older clients end the session as before. Protocol violations an honest client cannot cause (unknown or spent token, a party that is not the issuer or the named partner, the same identity twice, sides that name others, different swaps, a VT twice, more than 16 VTs, no pilot, a database error) still reject and end the session. See "Trades" → "Refused trades (W935)" | `src/command.rs` (`TRADE_REFUSED`, `trade_refusal_in_band`, `trade_run`, `trade_status`, `trade_user_info`, `trade_vt`), `src/gateway_steelbound/session.rs` (audit `refused`), `src/campaign_core/trade_tests.rs` (`db_w935_partner_timeout_is_answered_in_band`, theft in-band), `command::trade_tests::w935_refusals_in_band_or_reject` | no (needs the Steelbound client) |
 
 ## Players, identities and the core boundary
 
@@ -1409,6 +1410,34 @@ first token was 0. The fork keeps the protocol and adds the checks:
   ("Trade failed." in the game).
 - TradeUserInfo: paired the same way; both pilot records are written in one
   transaction.
+
+### Refused trades (W935)
+
+The game's answer handling (LoC `FUN_0005B920`, RE in the Steelbound repo,
+`docs/loc/LOC_CAMPAIGN.md` "Abgelehnter Handel (W935)"): TradeToken status
+!= 0 is a clean failure (both players see "Trade failed.", the partner gets
+token 0 over the peer link). TradeUserInfo: 0 booked, 4 = wait the `delay`
+and confirm with `0x304B`; TradeVT: 0 booked, 4 treated as booked; **any other
+status of these write commands ends the campaign connection** ("The Campaign
+mode cannot be played at this point."), like `Reject` did. The game's own
+failure path behind them (TradeUserInfo: the pilot is not taken over, "Trade
+failed."; TradeVT: VT part failed, the VT list is fetched again) is reached
+only by the Steelbound client, which maps status 1 there.
+
+The server therefore answers a refusal by **content** with status 1
+(`TRADE_REFUSED`) on both sides and keeps the connection:
+
+| Reason | Command | Answer |
+|---|---|---|
+| `item_other_side`, `item_side_change`, `item_not_owned` | TradeUserInfo | status 1, nothing stored, audit `item_trade_refused` |
+| `vt_not_owned`, `vt_for_vt_only`, `values_apart`, `hangar_full`, `value_unknown` | TradeVT | status 1, no VT moves (the pilot part of TradeUserInfo is already booked, as in the game's two steps) |
+| `partner_gone`, `partner_timeout` (10 s) | both | status 1 to the waiting side |
+| `unknown_token`, `token_used`, `not_a_party`, `same_identity`, `no_faction`, `partner_mismatch`, `swap_mismatch`, `duplicate_vt`, `too_many_vts`, `no_pilot`, `database` | both | `Reject`, session ends (an honest client never sends these; the database error is the server's) |
+
+Status 1 is not 0 and not 4 (the game's delay); the TradeVT answer of a
+refusal carries an empty VT list. The gateway audits the command as
+`refused`. Older clients still end the session on status 1 (no change for
+them; the campaign server only admits the current client).
 
 Tests: `command::trade_tests` (token, names, pairing, swap check, rendezvous)
 and `campaign_core::trade_tests::db_trade_swaps_owned_vts_and_refuses_theft`
