@@ -41,10 +41,6 @@ fn owners(s: &str) -> Vec<Owner> {
     s.chars().map(|c| match c { 'H' => Some(HSD), 'P' => Some(PRF), 'R' => Some(RB), _ => None }).collect()
 }
 
-fn sides(s: &str) -> Vec<usize> {
-    s.split_whitespace().map(|x| SIDES.iter().position(|y| *y == x).unwrap()).collect()
-}
-
 fn score(turn: i16, won: [i16; 3], points: [i64; 3]) -> TurnScore {
     TurnScore::new(turn, won, points).unwrap()
 }

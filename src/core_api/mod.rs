@@ -20,7 +20,6 @@
 //! It never reads from or writes to the client's connection. Over a network
 //! API this handle becomes a session token carrying the same fields.
 
-#![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
 pub mod admin;
 pub mod dispatch;

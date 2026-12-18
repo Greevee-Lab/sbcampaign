@@ -6,7 +6,6 @@
 //! operations are new ([`identity`]). This is the one fork module that may
 //! access the database.
 
-#![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
 pub mod admin_view;
 pub mod battle;
