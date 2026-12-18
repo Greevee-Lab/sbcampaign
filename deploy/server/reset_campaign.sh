@@ -31,7 +31,8 @@
 #    a difference stops the copy unless --accept-seed-diff.
 # 4. Checks: per account table the row count and content hash equal to the
 #    old database (0 rows with --no-accounts); every campaign table empty
-#    except settings (1 row) and shop (the catalog); exit 1 if any fails.
+#    except settings (1 row), shop (the catalog) and campaign_option (the
+#    defaults); exit 1 if any fails.
 # 5. Only then reset_state.completed_at is set. Any stop after step 1 says
 #    so ("<new-db> is incomplete: drop it") and leaves the row open.
 #
@@ -89,8 +90,10 @@ declare -A SEED_COLS=(
 )
 # Core tables that are campaign data or rebuilt at start: must stay empty.
 CORE_EMPTY=(core.rating core.rating_event core.vt_rating core.vt_rating_event core.api_access core.api_idempotency)
-# Public tables the pre-season migration fills, and the marker of this script.
-PUBLIC_SEEDED="'fork_migrations', 'settings', 'shop', 'reset_state'"
+# Public tables the migrations fill (settings by the pre-season seed, the
+# shop catalog, the campaign options of w923_admin.sql), and the marker of
+# this script.
+PUBLIC_SEEDED="'fork_migrations', 'settings', 'shop', 'campaign_option', 'reset_state'"
 # ACCOUNT_TABLES as an SQL list: 'core.player', 'core.identity', ...
 account_list=$(printf "'%s', " "${ACCOUNT_TABLES[@]}")
 account_list=${account_list%, }
@@ -261,6 +264,9 @@ settings=$(psql_new -At -c "SELECT count(*) FROM settings")
 [ "$settings" = 1 ] && check ok "settings: one pre-season row" || check fail "settings: $settings rows"
 shop=$(psql_new -At -c "SELECT count(*) FROM shop")
 [ "$shop" -gt 0 ] && check ok "shop: catalog with $shop rows" || check fail "shop: empty"
+# W937: the options start at their defaults (W923: bot fill on), not copied.
+options=$(psql_new -At -c "SELECT count(*) || ' ' || bool_and(bot_fill) FROM campaign_option")
+[ "$options" = "1 true" ] && check ok "campaign_option: defaults (bot fill on)" || check fail "campaign_option: $options"
 players=$(psql_new -At -c "SELECT count(*) FROM core.player")
 names=$(psql_new -At -c "SELECT count(*) FROM core.display_name")
 
