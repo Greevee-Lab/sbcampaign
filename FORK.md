@@ -469,7 +469,8 @@ with pin, ticket, identity known), never mixed into the original protocol:
   knows it talks to an older server and uses its fallback. Other flag bits
   are still refused.
 - **Frames** (both directions, big-endian): `"SBXF"`, version `1` or `2`
-  (W852; the server answers in the version of the request), `u8`
+  (W852; the server answers in the version of the request; the bot plan only
+  in version 2 since W937, a version 1 `bot_plan_req` is refused), `u8`
   type, `u32` request id (echoed), `u16` payload length (at most 256), payload.
   The header is checked before any payload byte is read; nothing is allocated
   from a length above the limit. Every payload has a fixed layout, is parsed
@@ -481,7 +482,7 @@ with pin, ticket, identity known), never mixed into the original protocol:
 | Type | Direction | Payload |
 |---|---|---|
 | `0x01` bot_plan_req | C→S | `u16 turn, u8 map, u8 0`, 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u8 bot_slots, u8 n_humans, n x (u32 account, u16 vt_type)`; side 0 = host's side |
-| `0x81` bot_plan_resp | S→C | `u64 plan_id (≠ 0), u16 table_version`, 2 x side: `u16 power 0..300, u8 n, n x u16 vt_type` (n = bot_slots); version 2 (W852): 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u16 power, u8 n, n x u16 vt_type` |
+| `0x81` bot_plan_resp | S→C | version 2 (W852): `u64 plan_id (≠ 0), u16 table_version`, 2 x side: `u8 faction (1 HSD, 2 PRF, 3 RB), u16 power 0..300, u8 n, n x u16 vt_type` (n = bot_slots); the layout of W824 without the faction (version 1) is gone since W937 |
 | `0x02` bot_result | C→S | `u64 plan_id, u8 flags (bit 0 fallback ⇔ plan_id 0), u8 winner (0 draw, 1 side 0, 2 side 1), u16 turn, u8 map, u8 faction side 0, u8 faction side 1, u8 n ≤ 9`, n x `u8 side, u16 vt_type, u16 kills ≤ 200, u16 losses ≤ 200, u8 bases ≤ 16` |
 | `0x82` bot_result_ack | S→C | `u8` 0 recorded, 1 not counted |
 | `0x03` side_counts_req | C→S | empty |
@@ -1612,8 +1613,8 @@ three players at 1 550 got a Quasar because two Prominence M2 stayed at
 - **Faction per side**: the plan names each side's faction (side 0 the
   host's, side 1 its opponent, as paired in the request and checked by the
   gateway); frame version 2 carries it (`bot_plan_resp`), the gateway refuses
-  a core answer whose factions differ from the request. Version 1 clients
-  get the layout of W824.
+  a core answer whose factions differ from the request. A version 1 request
+  (the layout of W824, clients before W863) is refused since W937.
 - **Claims** (§3.3): `supply::credit_claims` counts the battles of
   `battle_counted_pilot` (`economy::claim_battles_by_pilot`): scored battles
   plus battles against a bot party up to the cap (6 per host and turn, at

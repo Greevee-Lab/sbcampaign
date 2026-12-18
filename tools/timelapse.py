@@ -672,7 +672,9 @@ class Net:
             if st != 0:
                 raise ProtoError("ext prelude status %d" % st)
             for i, (kind, payload) in enumerate(frames, 1):
-                s.sendall(b"SBXF" + bytes([1, kind]) + struct.pack(">IH", i, len(payload)) + payload)
+                # As the client: the bot plan (0x01) in frame version 2, every other frame in version 1.
+                version = 2 if kind == 0x01 else 1
+                s.sendall(b"SBXF" + bytes([version, kind]) + struct.pack(">IH", i, len(payload)) + payload)
                 h = self.recv_exact(s, 12)
                 if h[:4] != b"SBXF":
                     raise ProtoError("bad ext frame")
@@ -1233,8 +1235,8 @@ class Run:
         off = 10
         sides = []
         for _ in range(2):
-            power, n = struct.unpack_from(">HB", pl, off)
-            off += 3
+            _faction, power, n = struct.unpack_from(">BHB", pl, off)
+            off += 4
             vts = list(struct.unpack_from(">%dH" % n, pl, off)) if n else []
             off += 2 * n
             sides.append((power, vts))

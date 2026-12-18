@@ -51,7 +51,9 @@ pub const PRELUDE_FLAG_EXT: u8 = 0x01;
 pub const MAGIC: &[u8; 4] = b"SBXF";
 /// Frame version 1 (W824).
 pub const VERSION: u8 = 1;
-/// Frame version 2 (W852): `bot_plan_resp` with the faction per side.
+/// Frame version 2 (W852): `bot_plan_resp` with the faction per side. Since
+/// W937 the bot plan is asked and answered in version 2 only (every client
+/// from 0.10.0 asks so); the other frames stay in either version.
 pub const VERSION_2: u8 = 2;
 /// Highest frame version the server reads.
 pub const VERSION_MAX: u8 = VERSION_2;
@@ -340,21 +342,19 @@ pub fn plan_matches(plan: &BotPlan, req: &BotPlanRequest) -> bool {
             s.power <= MAX_POWER
                 && s.bot_vts.len() == r.bot_slots as usize
                 && s.bot_vts.iter().all(|&v| vt_playable(v))
-                && s.faction == Some(r.faction)
+                && s.faction == r.faction
         })
 }
 
-/// `bot_plan_resp` payload: `u64 plan_id, u16 table_version`, then two sides,
-/// each (version 2: `u8 faction`,) `u16 power (0..300), u8 n_bots, n_bots x
-/// u16 vt_type`. Version 2 needs the faction of both sides.
-pub fn encode_bot_plan_resp(plan: &BotPlan, version: u8) -> Vec<u8> {
+/// `bot_plan_resp` payload (frame version 2): `u64 plan_id, u16
+/// table_version`, then two sides, each `u8 faction, u16 power (0..300), u8
+/// n_bots, n_bots x u16 vt_type`.
+pub fn encode_bot_plan_resp(plan: &BotPlan) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&plan.plan_id.to_be_bytes());
     p.extend_from_slice(&plan.table_version.to_be_bytes());
     for s in &plan.sides {
-        if version >= VERSION_2 {
-            p.push(s.faction.expect("version 2 plan answer without a faction") as u8);
-        }
+        p.push(s.faction as u8);
         p.extend_from_slice(&s.power.to_be_bytes());
         p.push(s.bot_vts.len() as u8);
         for v in &s.bot_vts {
@@ -364,13 +364,13 @@ pub fn encode_bot_plan_resp(plan: &BotPlan, version: u8) -> Vec<u8> {
     p
 }
 
-/// Read a `bot_plan_resp` of the given frame version (version 1: no faction).
-pub fn parse_bot_plan_resp(p: &[u8], version: u8) -> Option<BotPlan> {
+/// Read a `bot_plan_resp` (frame version 2).
+pub fn parse_bot_plan_resp(p: &[u8]) -> Option<BotPlan> {
     let mut c = Cursor { b: p };
     let plan_id = c.u64()?;
     let table_version = c.u16()?;
     let mut side = || -> Option<PlanSide> {
-        let faction = if version >= VERSION_2 { Some(SideFaction::from_u8(c.u8()?)?) } else { None };
+        let faction = SideFaction::from_u8(c.u8()?)?;
         let power = c.u16()?;
         let n = c.u8()? as usize;
         if power > MAX_POWER || n > SIDE_CAP {

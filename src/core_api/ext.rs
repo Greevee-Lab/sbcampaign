@@ -97,9 +97,8 @@ pub struct BotPlanRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanSide {
     /// W852: the faction of this side as the server paired them (side 0 the
-    /// host's side, side 1 its opponent). Carried by frame version 2 only;
-    /// None when a version 1 answer was read.
-    pub faction: Option<SideFaction>,
+    /// host's side, side 1 its opponent).
+    pub faction: SideFaction,
     /// 0..=300 (Recruit 0, Veteran 100, Ace 200, Godlike 300).
     pub power: u16,
     pub bot_vts: Vec<u16>,

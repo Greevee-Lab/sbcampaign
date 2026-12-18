@@ -494,7 +494,7 @@ fn plan_names_the_faction_of_each_side() {
             Prf => crate::core_api::ext::SideFaction::Prf,
             Rb => crate::core_api::ext::SideFaction::Rb,
         };
-        assert_eq!([w.sides[0].faction, w.sides[1].faction], [Some(f(a)), Some(f(b))]);
+        assert_eq!([w.sides[0].faction, w.sides[1].faction], [f(a), f(b)]);
     }
     // The stored input keeps the combat values of the plan, so it is recomputed exactly.
     let mut inp = input(8, side(Hsd, &[("Vitzh", 1379.0)], 2, 1), side(Prf, &[("Quasar", 1379.0)], 2, 10));

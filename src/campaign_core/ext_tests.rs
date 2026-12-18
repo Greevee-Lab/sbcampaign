@@ -34,8 +34,11 @@ async fn ext_connect(gw: &Arc<Gateway<super::SbCampaignCore>>, ticket: &[u8]) ->
     (c, task)
 }
 
+/// A request as the client sends it: the bot plan in frame version 2, every
+/// other frame in version 1.
 async fn ask(c: &mut DuplexStream, kind: FrameType, id: u32, payload: &[u8]) -> Option<Frame> {
-    ask_version(c, ext::VERSION, kind, id, payload).await
+    let version = if kind == FrameType::BotPlanReq { ext::VERSION_2 } else { ext::VERSION };
+    ask_version(c, version, kind, id, payload).await
 }
 
 /// W852: a request in frame version `version` (1 or 2).
@@ -365,17 +368,17 @@ fn db_ext_k17_plan_result_battle_elo() {
         // W852: a version 2 request gets the faction of each side in the plan.
         let f = ask_version(&mut c, ext::VERSION_2, FrameType::BotPlanReq, 1, &ext::encode_bot_plan_req(&req)).await.unwrap();
         assert_eq!((f.kind, f.version), (FrameType::BotPlanResp, ext::VERSION_2), "{f:?}");
-        let plan2 = ext::parse_bot_plan_resp(&f.payload, f.version).unwrap();
+        let plan2 = ext::parse_bot_plan_resp(&f.payload).unwrap();
         assert!(ext::plan_matches(&plan2, &req));
-        assert_eq!([0, 1].map(|i| plan2.sides[i].faction), [Some(SideFaction::Hsd), Some(SideFaction::Prf)]);
-        // Review M2: the same request again within minutes -> the same plan, no new row;
-        // W852: a version 1 client gets it in the layout of W824 (no faction).
+        assert_eq!([0, 1].map(|i| plan2.sides[i].faction), [SideFaction::Hsd, SideFaction::Prf]);
+        // Review M2: the same request again within minutes -> the same plan, no new row.
         let f = ask(&mut c, FrameType::BotPlanReq, 2, &ext::encode_bot_plan_req(&req)).await.unwrap();
-        assert_eq!(f.version, ext::VERSION);
-        let plan = ext::parse_bot_plan_resp(&f.payload, f.version).unwrap();
-        let mut stripped = plan2.clone();
-        stripped.sides.iter_mut().for_each(|s| s.faction = None);
-        assert_eq!(plan, stripped);
+        assert_eq!(f.version, ext::VERSION_2);
+        let plan = ext::parse_bot_plan_resp(&f.payload).unwrap();
+        assert_eq!(plan, plan2);
+        // W937: a version 1 request (clients before W863) is refused, the session stays.
+        let f = ask_version(&mut c, ext::VERSION, FrameType::BotPlanReq, 9, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        assert_eq!((f.version, error_of(&f)), (ext::VERSION, Some(ErrorCode::Refused as u8)));
         let (plan_uuid, stored_host, rows): (Uuid, Option<Uuid>, i64) = sqlx::query_as(
             "SELECT plan_id, host_player_id, (SELECT count(*) FROM battle_plan WHERE host_player_id = $2)
              FROM battle_plan WHERE wire_id = $1",
@@ -398,9 +401,9 @@ fn db_ext_k17_plan_result_battle_elo() {
             r
         };
         let f = ask(&mut c, FrameType::BotPlanReq, 3, &ext::encode_bot_plan_req(&with(rival))).await.unwrap();
-        let a = ext::parse_bot_plan_resp(&f.payload, f.version).unwrap();
+        let a = ext::parse_bot_plan_resp(&f.payload).unwrap();
         let f = ask(&mut c, FrameType::BotPlanReq, 4, &ext::encode_bot_plan_req(&with(synthetic_account(46)))).await.unwrap();
-        let b = ext::parse_bot_plan_resp(&f.payload, f.version).unwrap();
+        let b = ext::parse_bot_plan_resp(&f.payload).unwrap();
         assert_eq!(a, b);
         assert_ne!(a.plan_id, plan.plan_id);
         let input: String = sqlx::query_scalar("SELECT input::text FROM battle_plan WHERE wire_id = $1")
@@ -421,7 +424,7 @@ fn db_ext_k17_plan_result_battle_elo() {
         task.await.unwrap();
         let (mut c, task) = ext_connect(&gw, &ticket).await;
         let f = ask(&mut c, FrameType::BotPlanReq, 5, &ext::encode_bot_plan_req(&req)).await.unwrap();
-        assert_eq!(ext::parse_bot_plan_resp(&f.payload, f.version).unwrap(), plan);
+        assert_eq!(ext::parse_bot_plan_resp(&f.payload).unwrap(), plan);
         let open: Vec<i64> = sqlx::query_scalar("SELECT wire_id FROM battle_plan WHERE host_player_id = $1 AND superseded_at IS NULL")
             .bind(player)
             .fetch_all(&pool)
@@ -549,9 +552,9 @@ fn db_ext_plan_map_change_supersedes() {
         let (mut c, task) = ext_connect(&gw, &ticket).await;
         let on_map = |map: u8| BotPlanRequest { map, ..lobby(host, turn) };
         let f = ask(&mut c, FrameType::BotPlanReq, 1, &ext::encode_bot_plan_req(&on_map(1))).await.unwrap();
-        let first = ext::parse_bot_plan_resp(&f.payload, f.version).unwrap();
+        let first = ext::parse_bot_plan_resp(&f.payload).unwrap();
         let f = ask(&mut c, FrameType::BotPlanReq, 2, &ext::encode_bot_plan_req(&on_map(2))).await.unwrap();
-        let second = ext::parse_bot_plan_resp(&f.payload, f.version).unwrap();
+        let second = ext::parse_bot_plan_resp(&f.payload).unwrap();
         drop(c);
         task.await.unwrap();
         assert_ne!(first.plan_id, second.plan_id, "another map is a new plan");
@@ -843,7 +846,7 @@ fn db_w923_bot_fill_off_answers_no_bots() {
         task.await.unwrap();
         assert_eq!((off.kind, error_of(&off)), (FrameType::Error, Some(ErrorCode::NoBots as u8)));
         assert_eq!(after_off, before, "no plan stored while bot fill is off");
-        let plan = ext::parse_bot_plan_resp(&on.payload, on.version).expect("a plan when bot fill is on again");
+        let plan = ext::parse_bot_plan_resp(&on.payload).expect("a plan when bot fill is on again");
         assert_eq!(plans().await, before + 1);
 
         // Switched off after the plan: its result still counts (battles

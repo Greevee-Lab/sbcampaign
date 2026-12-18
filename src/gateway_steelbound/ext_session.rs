@@ -159,6 +159,12 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
     let sid = client.session_id;
     match frame.kind {
         FrameType::BotPlanReq => {
+            // W937: the plan only in version 2 (with the factions); version 1
+            // was the layout of clients before W863.
+            if frame.version != ext::VERSION_2 {
+                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused (version {})", sid, ticket.account, frame.version);
+                return (Answer::Error(ErrorCode::Refused), "implausible");
+            }
             let Some(req) = ext::parse_bot_plan_req(&frame.payload) else {
                 return (Answer::Error(ErrorCode::Malformed), "implausible");
             };
@@ -168,7 +174,7 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
             }
             match core.bot_plan(identity, &req).await {
                 Ok(PlanAnswer::Plan(plan)) if ext::plan_matches(&plan, &req) => {
-                    (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan, frame.version)), "ok")
+                    (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), "ok")
                 }
                 Ok(PlanAnswer::Plan(_)) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);

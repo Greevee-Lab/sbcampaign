@@ -153,7 +153,7 @@ pub fn wire_plan(p: &bot_plan::BotPlan) -> Option<BotPlan> {
         plan_id,
         table_version: wire_table_version(&p.table_version),
         sides: [0, 1].map(|i| PlanSide {
-            faction: Some(side_faction(p.sides[i].side)),
+            faction: side_faction(p.sides[i].side),
             power: p.sides[i].bot_strength.unwrap_or(FALLBACK_POWER),
             bot_vts: p.sides[i].bot_vts.clone(),
         }),
