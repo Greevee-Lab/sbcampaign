@@ -26,7 +26,9 @@
 
 use super::supply;
 use crate::client::Faction;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+#[cfg(test)]
+use chrono::Duration as ChronoDuration;
+use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -41,6 +43,7 @@ pub const CAPACITY: u32 = 600;
 /// purchase, capture, award, trade; `VtOwned` never lists more.
 pub const VT_SLOTS: u32 = 60;
 /// How long a trade offer stays open (the round's end closes it earlier).
+#[cfg(test)]
 pub const OFFER_DAYS: i64 = 7;
 
 // ---------------------------------------------------------------------------
@@ -285,8 +288,10 @@ pub enum TradeRefusal {
     /// A VT list would be over [`VT_SLOTS`] after the trade (W935 Nachtrag 2).
     Slots,
     /// Offer unknown, not for this pilot, or no longer open.
+    #[cfg(test)]
     NoOffer,
     /// Offer expired (time or round over).
+    #[cfg(test)]
     Expired,
 }
 
@@ -299,7 +304,9 @@ impl TradeRefusal {
             Self::Values => "values_apart",
             Self::Hangar => "hangar_full",
             Self::Slots => "garage_full",
+            #[cfg(test)]
             Self::NoOffer => "no_offer",
+            #[cfg(test)]
             Self::Expired => "offer_expired",
         }
     }
@@ -375,6 +382,7 @@ pub async fn trade_allowed(
 }
 
 /// An open trade offer.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Offer {
     pub offer_id: i64,
@@ -389,6 +397,7 @@ pub struct Offer {
     pub expires_at: DateTime<Utc>,
 }
 
+#[cfg(test)]
 async fn current_round(c: &mut PgConnection) -> Result<Option<i16>, sqlx::Error> {
     Ok(super::takt::latest_period(c).await?.map(|p| p.round))
 }
@@ -396,6 +405,7 @@ async fn current_round(c: &mut PgConnection) -> Result<Option<i16>, sqlx::Error>
 /// Offer `give` (own VT) for `want` (the other pilot's VT). Checked now
 /// (ownership, values, hangars) and again at the acceptance. Returns the
 /// offer id.
+#[cfg(test)]
 pub async fn offer(
     c: &mut PgConnection,
     from: Uuid,
@@ -438,6 +448,7 @@ pub async fn offer(
     Ok(id.ok_or(TradeRefusal::NoOffer))
 }
 
+#[cfg(test)]
 async fn close_offer(c: &mut PgConnection, id: i64, state: &str, reason: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE trade_offer SET state = $2, reason = $3, closed_at = $4 WHERE offer_id = $1")
         .bind(id)
@@ -452,6 +463,7 @@ async fn close_offer(c: &mut PgConnection, id: i64, state: &str, reason: Option<
 /// Accept an offer made to `player`: everything is checked again; if it
 /// holds, the two VTs change owner (each lands on the side of the VT its new
 /// owner gave), else the offer fails with the reason.
+#[cfg(test)]
 pub async fn accept(c: &mut PgConnection, offer_id: i64, player: Uuid, now: DateTime<Utc>) -> Result<Result<(), TradeRefusal>, sqlx::Error> {
     let round = current_round(c).await?;
     let mut tx = sqlx::Connection::begin(c).await?;
@@ -516,6 +528,7 @@ pub async fn accept(c: &mut PgConnection, offer_id: i64, player: Uuid, now: Date
 }
 
 /// Decline (by the receiver) or cancel (by the sender) an open offer.
+#[cfg(test)]
 pub async fn withdraw(c: &mut PgConnection, offer_id: i64, player: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     let r = sqlx::query(
         "UPDATE trade_offer SET state = CASE WHEN to_player = $2 THEN 'declined' ELSE 'cancelled' END, closed_at = $3

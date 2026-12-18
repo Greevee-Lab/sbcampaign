@@ -163,6 +163,7 @@ impl<S: CoreStore> CoreApi<S> {
         Self { store, policy, limiter: RateLimiter::default(), clock }
     }
 
+    #[cfg(test)]
     pub fn store(&self) -> &Arc<S> {
         &self.store
     }

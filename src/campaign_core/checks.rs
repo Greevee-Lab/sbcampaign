@@ -146,6 +146,7 @@ impl Modes {
         Modes { start_sp: m, save: m, purchase: m, capture: m }
     }
 
+    #[cfg(test)]
     pub fn of(&self, c: Check) -> Mode {
         match c {
             Check::StartSp => self.start_sp,
@@ -1046,6 +1047,7 @@ pub enum PurchaseCheck {
 
 /// VtAdd: catalog, campaign rules (W821), price against the account. Run
 /// before the purchase; [`purchase_done`] books it afterwards.
+#[cfg(test)]
 pub async fn check_purchase(pool: &PgPool, c: &ServerChecks, player: Uuid, faction: Faction, types: &[u16], now: DateTime<Utc>) -> Result<PurchaseCheck, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     check_purchase_in(&mut conn, c, player, faction, types, now).await
@@ -1199,6 +1201,7 @@ pub async fn add_vts(conn: &mut PgConnection, c: &ServerChecks, client: &mut Cli
 }
 
 /// Book a purchase that went through.
+#[cfg(test)]
 pub async fn purchase_done(pool: &PgPool, c: &ServerChecks, player: Uuid, price: i64) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await?;
     purchase_done_in(&mut conn, c, player, price).await

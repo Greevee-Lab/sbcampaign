@@ -498,6 +498,7 @@ pub struct TurnOutcome {
 }
 
 /// Apply placement `rank` with `k` fields (no check of quotas, no orders; the tool's loop).
+#[cfg(test)]
 pub fn apply_rank(map: &MetaMap, board: &Board, rank: Vec<usize>, k: i16) -> TurnOutcome {
     apply_rank_pref(map, board, rank, k, None)
 }
@@ -669,6 +670,7 @@ pub fn stakes(orders: &[Order], board: &Board, turn: i16) -> Vec<Stake> {
 }
 
 /// Round and turn after (round, turn).
+#[cfg(test)]
 pub fn next_turn(round: i16, turn: i16) -> (i16, i16) {
     if turn < TURNS_PER_ROUND { (round, turn + 1) } else { (round + 1, 1) }
 }

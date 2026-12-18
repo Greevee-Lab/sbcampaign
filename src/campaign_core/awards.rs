@@ -184,6 +184,7 @@ pub async fn turn_awards(c: &mut PgConnection, round: i16, turn: i16) -> Result<
 // Round rank
 
 /// Points of one turn placement for the round score.
+#[cfg(test)]
 pub fn placement_points(place: u32) -> i64 {
     match place {
         1 => 4,

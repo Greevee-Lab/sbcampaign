@@ -915,6 +915,7 @@ impl Placeholders {
         }
     }
 
+    #[cfg(test)]
     pub fn name(&mut self, player: &Uuid) -> String {
         if !self.taken.contains_key(player) {
             self.assign(&[*player]);
@@ -1219,6 +1220,7 @@ pub fn fit_list(doc: &mut Value, key: &str, limit: usize, keep: usize) {
     }
 }
 
+#[cfg(test)]
 pub fn build(cfg: &PublicConfig, snap: &Snapshot, names: &mut Placeholders) -> Value {
     build_all(cfg, snap, names).0
 }

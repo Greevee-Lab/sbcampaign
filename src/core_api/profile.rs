@@ -9,7 +9,7 @@
 
 use super::{
     Provider,
-    names::{NamePolicy, NameStatus, Verdict},
+    names::{NamePolicy, Verdict},
 };
 use std::future::Future;
 use thiserror::Error;
@@ -67,8 +67,9 @@ pub struct SetNameOutcome {
 }
 
 impl SetNameOutcome {
+    #[cfg(test)]
     pub fn changed(&self) -> bool {
-        self.verdict.status == NameStatus::Ok
+        self.verdict.status == super::names::NameStatus::Ok
     }
 }
 

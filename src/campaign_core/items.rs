@@ -777,6 +777,7 @@ pub async fn pilot_deleted_in(conn: &mut PgConnection, c: &ItemDrops, player: Uu
 }
 
 /// [`pilot_deleted_in`] in its own transaction (tests).
+#[cfg(test)]
 pub async fn pilot_deleted(pool: &PgPool, c: &ItemDrops, player: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     pilot_deleted_in(&mut tx, c, player, now).await?;

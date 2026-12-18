@@ -91,6 +91,7 @@ pub struct WarRow {
 
 impl WarRow {
     /// A new war.
+    #[cfg(test)]
     pub fn new(war: i32, started_at: DateTime<Utc>) -> Self {
         Self { war, started_at, ended_at: None, winner: None, decided: None }
     }

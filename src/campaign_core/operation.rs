@@ -99,6 +99,7 @@ impl Operations {
     }
 
     /// Operations so far (the landing counter once the running round is in).
+    #[cfg(test)]
     pub fn count(&self) -> i32 {
         self.keys.len() as i32
     }

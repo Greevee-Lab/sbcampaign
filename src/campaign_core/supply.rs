@@ -637,6 +637,7 @@ pub async fn ensure_schedule(
 /// Convoys of a turn that have arrived: (number, arrival, vouchers issued).
 /// The only reading of convoys for anything that leaves the server (public
 /// export, Discord, launcher): a convoy that has not arrived is not listed.
+#[cfg(test)]
 pub async fn arrived_convoys(c: &mut PgConnection, round: i16, turn: i16) -> Result<Vec<(i16, DateTime<Utc>, i32)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n, arrived_at, issued FROM convoy WHERE round = $1 AND turn = $2 AND arrived_at IS NOT NULL ORDER BY n",

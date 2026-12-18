@@ -142,6 +142,7 @@ impl AdminConfig {
 /// only read (0600, 0640, 0400, 0440). The group read is the layout of
 /// `/etc/steelcore` (setgid group `steelcore`, written by the deploy user,
 /// read by the service), as for the TLS keys there.
+#[cfg(any(unix, test))]
 pub fn check_token_mode(mode: u32) -> Result<(), String> {
     if mode & 0o037 != 0 {
         return Err(format!("admin: token file is too open (mode {:o}); use chmod 640 or 600", mode & 0o777));

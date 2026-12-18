@@ -168,6 +168,7 @@ pub fn vt_term(vt_factor: f64, vt_diff_cap: f64, vt_sums: [i32; 2], team_size: f
 /// Expectation of side 0 (§12.1): D = team 0 - team 1 + c x (VT sum 0 - VT
 /// sum 1) / team size; team size = mean size of the two sides; the VT
 /// difference per member is limited to +-`vt_diff_cap` ([`vt_term`]).
+#[cfg(test)]
 pub fn expectation(team0: f64, team1: f64, vt_factor: f64, vt_diff_cap: f64, vt_sums: [i32; 2], team_size: f64) -> f64 {
     win_chance(team0 - team1 + vt_term(vt_factor, vt_diff_cap, vt_sums, team_size))
 }
@@ -392,6 +393,7 @@ pub async fn apply_rated_battle(core: &PgPool, table: &StrengthTable, battle: &R
 }
 
 /// Apply rated battles in time order (then by battle id), each once.
+#[cfg(test)]
 pub async fn apply_rated_battles(
     core: &PgPool,
     table: &StrengthTable,

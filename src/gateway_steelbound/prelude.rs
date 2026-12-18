@@ -59,6 +59,7 @@ pub fn reply(status: Status) -> [u8; REPLY_LEN] {
 }
 
 /// Build a prelude (used by tests and documented for clients).
+#[cfg(test)]
 pub fn encode(ticket: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + ticket.len());
     out.extend_from_slice(MAGIC);

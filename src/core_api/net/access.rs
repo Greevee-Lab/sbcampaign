@@ -131,6 +131,7 @@ impl AccessList {
         self.by_fingerprint.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.by_fingerprint.is_empty()
     }

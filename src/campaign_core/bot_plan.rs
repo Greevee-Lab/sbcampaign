@@ -257,8 +257,10 @@ pub enum BotPlanError {
     #[error("bot plan: turn {0} is not the campaign turn {1}")]
     TurnMismatch(u16, u16),
     #[error("bot plan: strength table {0} is not the loaded table {1}")]
+    #[cfg(test)]
     TableVersion(String, String),
     #[error("bot plan: no such plan")]
+    #[cfg(test)]
     NotFound,
     /// W923: bot fill is switched off for this campaign (admin page): no
     /// plan, and no bots in the battle.
@@ -815,6 +817,7 @@ pub fn weight_since(now: DateTime<Utc>, turn_start: Option<DateTime<Utc>>) -> Da
 /// players' Elo), compute the plan with a new plan id and store it in
 /// `battle_plan`. `host` is the player who asked (by value, may be None in
 /// tests).
+#[cfg(test)]
 pub async fn bot_plan(
     campaign: &PgPool,
     core: &PgPool,
@@ -974,6 +977,7 @@ async fn only_open_plan(campaign: &PgPool, host: Uuid, round: i16, turn: i16, pl
 
 /// Recompute a stored plan from its stored input and plan id (needs the
 /// strength table of the same version) and return (stored, recomputed).
+#[cfg(test)]
 pub async fn recompute_stored_plan(
     campaign: &PgPool,
     table: &StrengthTable,

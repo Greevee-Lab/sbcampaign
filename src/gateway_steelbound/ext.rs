@@ -198,6 +198,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Frame, ReadEr
 
 /// Decode one frame from a byte slice (for clients and tests): `Ok(None)` =
 /// incomplete, otherwise the frame and the bytes it used.
+#[cfg(test)]
 pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
     let Some(h) = buf.get(..HEADER_LEN) else { return Ok(None) };
     let (version, kind, request_id, len) = parse_header(h.try_into().expect("12 bytes"))?;
@@ -206,6 +207,7 @@ pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
 }
 
 /// A version 1 frame.
+#[cfg(test)]
 pub fn encode(kind: FrameType, request_id: u32, payload: &[u8]) -> Vec<u8> {
     encode_version(VERSION, kind, request_id, payload)
 }
@@ -225,6 +227,7 @@ pub fn encode_version(version: u8, kind: FrameType, request_id: u32, payload: &[
 }
 
 /// Build the gateway prelude for an extension connection.
+#[cfg(test)]
 pub fn prelude(ticket: &[u8]) -> Vec<u8> {
     let mut p = super::prelude::encode(ticket);
     p[5] = PRELUDE_FLAG_EXT;
