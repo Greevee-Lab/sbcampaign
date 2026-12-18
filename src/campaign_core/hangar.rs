@@ -111,6 +111,20 @@ pub async fn lock_pilot(c: &mut PgConnection, player: Uuid) -> Result<(), sqlx::
     Ok(())
 }
 
+/// [`lock_pilot`] for several pilots in one order (sorted, each once), so
+/// two transactions that lock the same pilots cannot wait for each other
+/// (trade, settlement, item hand-over; W937: one helper instead of a copy at
+/// every such place).
+pub async fn lock_pilots(c: &mut PgConnection, players: &[Uuid]) -> Result<(), sqlx::Error> {
+    let mut sorted = players.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    for p in sorted {
+        lock_pilot(&mut *c, p).await?;
+    }
+    Ok(())
+}
+
 /// [`lock_pilot`] only if it is free now (W932 S2: a lock out of the sorted
 /// order is never waited for). `true`: held (also when this transaction
 /// held it already).
@@ -249,11 +263,7 @@ pub async fn swap_check(
     if a.2.is_empty() || b.2.is_empty() {
         return Ok(Err(TradeRefusal::Empty));
     }
-    let mut first = [a.0, b.0];
-    first.sort_unstable();
-    for p in first {
-        lock_pilot(c, p).await?;
-    }
+    lock_pilots(c, &[a.0, b.0]).await?;
     // Rows of the giver; the place they free on the receiving side.
     let mut freed = [0u32; 2];
     for (i, (giver, side, list)) in [a, b].into_iter().enumerate() {

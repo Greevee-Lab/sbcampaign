@@ -82,6 +82,7 @@
 //! Only under `[campaign] steelbound_rules`; without them the extension core
 //! answers "not counted" and stores nothing (upstream has no bots).
 
+use super::audit::Audit;
 use super::{
     battle::{Decision, Outcome, Report, WAR_SIDES, decide},
     bot_plan,
@@ -281,16 +282,8 @@ pub fn check_report(plan: &PlanFacts, report: &BotResultReport, now: DateTime<Ut
     Ok(())
 }
 
-async fn audit(c: &mut PgConnection, action: &str, identity: Option<Uuid>, player: Option<Uuid>, detail: String) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO audit_log (source, action, identity_id, player_id, detail) VALUES ('bot-result', $1, $2, $3, $4)")
-        .bind(action)
-        .bind(identity)
-        .bind(player)
-        .bind(detail)
-        .execute(&mut *c)
-        .await?;
-    Ok(())
-}
+/// Source of the audit rows of bot results.
+const BOT_RESULT: &str = "bot-result";
 
 /// The plan of the host with this wire id (never another host's plan).
 pub async fn load_plan(c: &mut PgConnection, wire_id: u64, host: Uuid) -> Result<Option<PlanFacts>, sqlx::Error> {
@@ -387,7 +380,10 @@ pub async fn take(pool: &PgPool, host: &ResolvedIdentity, report: &BotResultRepo
 pub async fn take_on(c: &mut PgConnection, host: &ResolvedIdentity, report: &BotResultReport, now: DateTime<Utc>, rules: &BotRules) -> Result<Result<i64, Reason>, sqlx::Error> {
     let out = take_in(c, host, report, now, rules).await?;
     if let Err(reason) = out {
-        audit(c, "bot_result_refused", Some(host.identity_id), Some(host.player_id), format!("plan {:016x} {reason}", report.plan_id)).await?;
+        Audit::new(BOT_RESULT, "bot_result_refused", format!("plan {:016x} {reason}", report.plan_id))
+            .identity(host.identity_id)
+            .player(host.player_id)
+            .write(c).await?;
     }
     Ok(out)
 }
@@ -667,7 +663,9 @@ pub async fn mark_rejected(c: &mut PgConnection, bots: &PendingBots, battle_id: 
         .bind(now)
         .execute(&mut *c)
         .await?;
-    audit(c, "bot_result_rejected", None, Some(bots.host), format!("battle {battle_id} plan {} {reason}", bots.plan_id)).await
+    Audit::new(BOT_RESULT, "bot_result_rejected", format!("battle {battle_id} plan {} {reason}", bots.plan_id))
+        .player(bots.host)
+        .write(c).await
 }
 
 /// Note the war points applied for one bot.
@@ -698,7 +696,7 @@ pub async fn sweep(c: &mut PgConnection, now: DateTime<Utc>) -> Result<(), sqlx:
     .fetch_all(&mut *c)
     .await?;
     for (_, plan, host) in stale {
-        audit(c, "bot_result_rejected", None, Some(host), format!("plan {plan} no_battle")).await?;
+        Audit::new(BOT_RESULT, "bot_result_rejected", format!("plan {plan} no_battle")).player(host).write(c).await?;
     }
     sqlx::query(
         "DELETE FROM battle_plan p WHERE p.created_at < $1

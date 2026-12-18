@@ -49,7 +49,13 @@
 //! while one of `start_sp`, `save`, `purchase` is not `off`; a check in `off`
 //! then neither audits nor corrects nor refuses.
 
+use super::audit::{Audit, SERVER_CHECKS};
 use super::battle::SettledPilot;
+// Nachtrag 3 S1: every change of a pilot's account runs under his lock until
+// the end of the transaction, the same lock as his hangar (purchase,
+// capture, trade), so check, purchase and booking cannot interleave with a
+// second session.
+use super::hangar::{lock_pilot, lock_pilots};
 use super::economy::{self, SteelboundRules};
 use crate::client::{Client, Faction};
 use crate::command::{VTEntry, VTEntryList, VTIDList, tx::TxCommand};
@@ -494,14 +500,7 @@ pub(super) async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, pla
     if mode == Mode::Off {
         return Ok(());
     }
-    sqlx::query("INSERT INTO audit_log (source, action, player_id, detail, outcome) VALUES ('server-checks', $1, $2, $3, $4)")
-        .bind(action)
-        .bind(player)
-        .bind(detail)
-        .bind(mode.outcome())
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
+    Audit::new(SERVER_CHECKS, action, detail).player(player).outcome(mode.outcome()).write(conn).await
 }
 
 /// Nachtrag 3 K2: [`audit`] for checks a client can repeat at will (a
@@ -510,7 +509,7 @@ pub(super) async fn audit(conn: &mut PgConnection, mode: Mode, action: &str, pla
 /// the last turn that has ended, `settings.period`). Nachtrag 4: the key holds no value
 /// from the client (`detail` = `reason` and the values of the first case
 /// only), so changing values do not write new rows. Runs under the pilot's
-/// lock ([`lock`]).
+/// lock ([`lock_pilot`]).
 pub(super) async fn audit_once(conn: &mut PgConnection, mode: Mode, action: &str, player: Uuid, reason: &str, values: String) -> Result<(), sqlx::Error> {
     if mode == Mode::Off {
         return Ok(());
@@ -533,13 +532,6 @@ pub(super) async fn audit_once(conn: &mut PgConnection, mode: Mode, action: &str
     Ok(())
 }
 
-/// Nachtrag 3 S1: every change of a pilot's account runs under his lock
-/// until the end of the transaction, the same lock as his hangar
-/// ([`super::hangar::lock_pilot`]: purchase, capture, trade), so check,
-/// purchase and booking cannot interleave with a second session.
-async fn lock(conn: &mut PgConnection, player: Uuid) -> Result<(), sqlx::Error> {
-    super::hangar::lock_pilot(conn, player).await
-}
 
 #[derive(sqlx::FromRow, Debug, Clone)]
 struct Account {
@@ -754,7 +746,7 @@ pub async fn check_save(pool: &PgPool, c: &ServerChecks, player: Uuid, pilot: &[
     }
     let Some(reported) = sp_of(pilot) else { return Ok(SaveCheck::Off) };
     let mut tx = pool.begin().await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     // The value the save check compares (the start value after a correction).
     let mut checked = reported;
     let mut start = None;
@@ -804,7 +796,7 @@ pub async fn check_new_pilot_in(conn: &mut PgConnection, c: &ServerChecks, playe
     let mode = c.modes.start_sp;
     let reported = sp_of(&pilot).unwrap_or(0);
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     let start = start_value(&mut tx, player).await?;
     if reported != start {
         // `sp_new_pilot_garage`: a new pilot next to VTs that stayed
@@ -880,11 +872,8 @@ pub async fn credit_trade(conn: &mut PgConnection, c: &ServerChecks, sides: [(Uu
         (r, g) if g < 0 && r > 0 => (1, 0, (-g).min(r)),
         _ => return Ok(0),
     };
-    // Both pilots' locks, sorted (like trade_market::lock_pilots).
-    let mut both = [sides[0].0, sides[1].0];
-    both.sort();
-    lock(conn, both[0]).await?;
-    lock(conn, both[1]).await?;
+    // Both pilots' locks, sorted.
+    lock_pilots(conn, &[sides[0].0, sides[1].0]).await?;
     let (Some(mut ag), Some(mut ar)) = (account(conn, sides[giver].0).await?, account(conn, sides[receiver].0).await?) else {
         return Ok(0);
     };
@@ -923,7 +912,7 @@ pub async fn credit_award(pool: &PgPool, c: &ServerChecks, player: Uuid, ranked_
     let list = if is_turn { &cfg.turn_points } else { &cfg.round_points };
     let amount = ranked_categories * i64::from(list.iter().copied().max().unwrap_or(0));
     let mut tx = pool.begin().await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     credit(&mut tx, player, amount).await?;
     tx.commit().await
 }
@@ -937,7 +926,7 @@ pub async fn raise_to_floor(pool: &PgPool, c: &ServerChecks, player: Uuid) -> Re
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     if let Some(mut a) = account(&mut tx, player).await? {
         let floor = floor(&mut tx, player).await?;
         if floor > 0 && a.bound < floor {
@@ -980,7 +969,7 @@ pub async fn credit_round_bonus_in(conn: &mut PgConnection, c: &ServerChecks, pl
         return Ok(true);
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     let current: Option<i16> = sqlx::query_scalar("SELECT max(round) FROM settings").fetch_one(&mut *tx).await?;
     // Nachtrag 4 KANN 1: there is no round 0 (no bonus in round 1).
     let closed = round >= 1 && current.is_some_and(|cur| round == cur - 1);
@@ -1013,12 +1002,8 @@ pub async fn credit_battle(conn: &mut PgConnection, c: &ServerChecks, battle_id:
         return Ok(());
     }
     // Every pilot's lock, sorted (no cycle with a trade or a purchase).
-    let mut ids: Vec<Uuid> = pilots.iter().map(|p| p.player_id).collect();
-    ids.sort();
-    ids.dedup();
-    for id in ids {
-        lock(conn, id).await?;
-    }
+    let ids: Vec<Uuid> = pilots.iter().map(|p| p.player_id).collect();
+    lock_pilots(conn, &ids).await?;
     for p in pilots {
         let Some(mut a) = account(conn, p.player_id).await? else { continue };
         // Nachtrag 3 S3: the floor only without any VT ([`floor`]); an HQ
@@ -1095,7 +1080,7 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
         return Ok(PurchaseCheck::Off);
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     // The account the purchase is booked from, also with `purchase = "off"`
     // while the account is kept for another check.
     let (a, floor) = purchase_account(&mut tx, c, player).await?;
@@ -1185,7 +1170,7 @@ pub async fn check_purchase_in(conn: &mut PgConnection, c: &ServerChecks, player
 /// other purchase of the pilot.
 pub async fn add_vts(conn: &mut PgConnection, c: &ServerChecks, client: &mut Client, vt_list: VTIDList, now: DateTime<Utc>) -> CommandResult {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    lock(&mut tx, client.xuid).await?;
+    lock_pilot(&mut tx, client.xuid).await?;
     let check = check_purchase_in(&mut tx, c, client.xuid, client.faction, &vt_list, now).await?;
     if let PurchaseCheck::Refused { refuse: true, .. } = check {
         tx.commit().await?;
@@ -1223,7 +1208,7 @@ pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player:
         return Ok(());
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    lock(&mut tx, player).await?;
+    lock_pilot(&mut tx, player).await?;
     // W919: opened and raised to the floor by the check before the purchase
     // ([`purchase_account`]); a missing one starts with the start value.
     let base = start_value(&mut tx, player).await?;

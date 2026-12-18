@@ -38,6 +38,7 @@
 //! The scored battles are the views `battle_scored` and `battle_scored_pilot`
 //! (W822 meta map, W823 Elo).
 
+use super::audit::{Audit, SERVER_CHECKS};
 use super::{checks::{self, ServerChecks}, economy, public::MATCH_WINDOW_SECS};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -544,7 +545,7 @@ pub async fn rate_due_on(
             },
         };
         if let Some(why) = skip {
-            audit(&mut *campaign, "elo_skipped", None, None, format!("battle {battle_id} {why}")).await?;
+            Audit::new(SERVER_CHECKS, "elo_skipped", format!("battle {battle_id} {why}")).write(&mut *campaign).await?;
         } else {
             rated += 1;
         }
@@ -605,17 +606,6 @@ pub struct Enemy {
     /// VTs the opponent can have fought in: a human's sortied VTs (at least
     /// his reported losses), a bot's losses + 1.
     pub lives: i64,
-}
-
-async fn audit(conn: &mut PgConnection, action: &str, player: Option<Uuid>, identity: Option<Uuid>, detail: String) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO audit_log (source, action, identity_id, player_id, detail) VALUES ('server-checks', $1, $2, $3, $4)")
-        .bind(action)
-        .bind(identity)
-        .bind(player)
-        .bind(detail)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
 }
 
 /// W862: the map is one of a turn's maps, `map_base ..= map_base + 2`
@@ -755,7 +745,9 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                     super::bot_result::mark_counted(&mut tx, b.result_id, battle_id, now, bot_only, ranked).await?;
                     if !ranked {
                         sqlx::query("UPDATE battle SET ranked = false WHERE battle_id = $1").bind(battle_id).execute(&mut *tx).await?;
-                        audit(&mut tx, "battle_unranked", Some(b.host), None, format!("battle {battle_id} bot_cap")).await?;
+                        Audit::new(SERVER_CHECKS, "battle_unranked", format!("battle {battle_id} bot_cap"))
+                            .player(b.host)
+                            .write(&mut tx).await?;
                     }
                     (bd.decision, Some(b))
                 }
@@ -790,9 +782,10 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     }
     let support = d.support.iter().map(|(p, n)| format!("{p}:{n}")).collect::<Vec<_>>().join(" ");
     match (d.outcome, d.note) {
-        (Outcome::Annulled, _) => audit(&mut tx, "battle_annulled", None, None, format!("battle {battle_id} tie {support}")).await?,
+        (Outcome::Annulled, _) => Audit::new(SERVER_CHECKS, "battle_annulled", format!("battle {battle_id} tie {support}"))
+            .write(&mut tx).await?,
         (Outcome::Scored, "majority") => {
-            audit(&mut tx, "battle_conflict", None, None, format!("battle {battle_id} majority {support}")).await?
+            Audit::new(SERVER_CHECKS, "battle_conflict", format!("battle {battle_id} majority {support}")).write(&mut tx).await?
         }
         _ => {}
     }
@@ -838,7 +831,8 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
     let closed = if d.outcome == Outcome::Scored && ranked {
         let closed = war_tide_closed(&mut tx, round, turn, map).await?;
         if let Some(why) = closed {
-            audit(&mut tx, "war_tide_closed", None, None, format!("battle {battle_id} round {round} turn {turn} map {map} {why}")).await?;
+            Audit::new(SERVER_CHECKS, "war_tide_closed", format!("battle {battle_id} round {round} turn {turn} map {map} {why}"))
+                .write(&mut tx).await?;
         }
         closed
     } else {
@@ -850,7 +844,10 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         }
         let reporter = users.iter().position(|u| u.player_id == m.player_id);
         if !ranked {
-            audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} bot_cap")).await?;
+            Audit::new(SERVER_CHECKS, "war_points_dropped", format!("battle {battle_id} bot_cap"))
+                .identity(m.identity_id)
+                .player(m.player_id)
+                .write(&mut tx).await?;
             continue;
         }
         let agrees = d.outcome == Outcome::Scored && reporter.is_some_and(|i| d.agrees[i]);
@@ -877,18 +874,27 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
         };
         if agrees && points > 0 && !won {
             // W849: the game sends war points only with a win.
-            audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} not_won")).await?;
+            Audit::new(SERVER_CHECKS, "war_points_dropped", format!("battle {battle_id} not_won"))
+                .identity(m.identity_id)
+                .player(m.player_id)
+                .write(&mut tx).await?;
             continue;
         }
         match (agrees, side) {
             (true, Some(_)) if closed.is_some() => {
                 let why = closed.unwrap_or_default();
-                audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} {why}")).await?
+                Audit::new(SERVER_CHECKS, "war_points_dropped", format!("battle {battle_id} {why}"))
+                    .identity(m.identity_id)
+                    .player(m.player_id)
+                    .write(&mut tx).await?
             }
             (true, Some(side)) => {
                 let capped = side_budget(side, points);
                 if capped < points {
-                    audit(&mut tx, "war_points_capped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} {points} -> {capped}")).await?;
+                    Audit::new(SERVER_CHECKS, "war_points_capped", format!("battle {battle_id} {points} -> {capped}"))
+                        .identity(m.identity_id)
+                        .player(m.player_id)
+                        .write(&mut tx).await?;
                 }
                 let points = capped;
                 // W832 (K13): farm brake under the campaign rules, with the
@@ -909,10 +915,16 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                 super::scoring::mark_war_points(&mut tx, m.result_id, points, n, now).await?;
             }
             (true, None) => {
-                audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} jar_side_unknown")).await?
+                Audit::new(SERVER_CHECKS, "war_points_dropped", format!("battle {battle_id} jar_side_unknown"))
+                    .identity(m.identity_id)
+                    .player(m.player_id)
+                    .write(&mut tx).await?
             }
             (false, _) if d.outcome == Outcome::Scored => {
-                audit(&mut tx, "war_points_dropped", Some(m.player_id), Some(m.identity_id), format!("battle {battle_id} disagrees")).await?
+                Audit::new(SERVER_CHECKS, "war_points_dropped", format!("battle {battle_id} disagrees"))
+                    .identity(m.identity_id)
+                    .player(m.player_id)
+                    .write(&mut tx).await?
             }
             (false, _) => {}
         }

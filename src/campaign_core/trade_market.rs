@@ -196,16 +196,6 @@ async fn hangar_after(c: &mut PgConnection, player: Uuid, side: &str, gives: u32
     Ok(hangar::fits(used.saturating_sub(gives), takes))
 }
 
-async fn lock_pilots(c: &mut PgConnection, a: Uuid, b: Uuid) -> Result<(), sqlx::Error> {
-    let mut both = [a, b];
-    both.sort_unstable();
-    hangar::lock_pilot(c, both[0]).await?;
-    if both[1] != both[0] {
-        hangar::lock_pilot(c, both[1]).await?;
-    }
-    Ok(())
-}
-
 /// Offer the own VT `give` for a VT of type `want_type`. Returns the handle.
 pub async fn create(
     c: &mut PgConnection,
@@ -368,7 +358,7 @@ pub async fn accept_in(
     if from == player {
         return Ok(Err(MarketRefusal::OwnOffer));
     }
-    lock_pilots(&mut tx, from, player).await?;
+    hangar::lock_pilots(&mut tx, &[from, player]).await?;
     // The row, locked; a parallel acceptance that won finds it closed here.
     let o: Option<OpenOffer> = sqlx::query_as(
         "SELECT offer_id, round, side::text AS side, from_player, give_type, give_serial, want_type, expires_at, state

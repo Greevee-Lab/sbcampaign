@@ -16,6 +16,7 @@ use crate::{
     client::{Client, ClientError, Faction, Language},
     core_api::{IdentityError, Provider, ResolvedIdentity, STEELBOUND_XUID_PREFIX, VerifiedBy},
 };
+use super::audit::Audit;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -123,16 +124,12 @@ pub async fn resolve_identity(
 
     let result = match inserted {
         Some((identity_id, player_id)) => {
-            sqlx::query(
-                "INSERT INTO audit_log (source, action, identity_id, player_id, detail)
-                 VALUES ($1, 'identity_created', $2, $3, $4)",
-            )
-            .bind(clip(source, 64))
-            .bind(identity_id)
-            .bind(player_id)
-            .bind(format!("{} verified_by={}", provider.id(), verified_by.as_str()))
-            .execute(&mut *tx)
-            .await?;
+            let detail = format!("{} verified_by={}", provider.id(), verified_by.as_str());
+            Audit::new(&clip(source, 64), "identity_created", detail)
+                .identity(identity_id)
+                .player(player_id)
+                .write(&mut tx)
+                .await?;
             resolved(identity_id, player_id, true)
         }
         // Created concurrently by another session: use that row.

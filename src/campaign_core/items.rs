@@ -472,12 +472,8 @@ pub async fn settle_battle(
     };
     // Every reporter's lock, sorted (no cycle with a trade; the pay booking
     // took them already when the supply point account is kept).
-    let mut ids: Vec<Uuid> = reports.iter().map(|r| r.player_id).collect();
-    ids.sort();
-    ids.dedup();
-    for id in &ids {
-        super::hangar::lock_pilot(conn, *id).await?;
-    }
+    let ids: Vec<Uuid> = reports.iter().map(|r| r.player_id).collect();
+    super::hangar::lock_pilots(conn, &ids).await?;
     // W933 N3: a key carries the drops of one battle only. The settlement of
     // the first battle closes every roll of the key and roll_at refuses a
     // settled key; this closes the race of a roll with that settlement.
@@ -1066,13 +1062,10 @@ async fn resolve_trades_of_giver(conn: &mut PgConnection, c: &ItemDrops, giver: 
 /// sorted like a trade, and check both stored records.
 async fn resolve_pair(conn: &mut PgConnection, c: &ItemDrops, giver: Uuid, receiver: Uuid, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let mut both = [giver, receiver];
-    both.sort();
-    super::hangar::lock_pilot(&mut tx, both[0]).await?;
-    super::hangar::lock_pilot(&mut tx, both[1]).await?;
+    super::hangar::lock_pilots(&mut tx, &[giver, receiver]).await?;
     let n = resolve_trades_of_giver(&mut tx, c, giver, now).await?;
     if c.mode != Mode::Off {
-        for p in both {
+        for p in [giver, receiver] {
             recheck(&mut tx, c, p, now, true).await?;
         }
     }

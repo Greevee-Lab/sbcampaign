@@ -8,6 +8,7 @@
 
 
 pub mod admin_view;
+mod audit;
 pub mod battle;
 pub mod bot_plan;
 pub mod bot_result;

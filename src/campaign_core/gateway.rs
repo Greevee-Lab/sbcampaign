@@ -7,6 +7,7 @@
 //! explain. The annulment function looks the identity up in the core itself.
 
 use super::SbCampaignCore;
+use super::audit::{Audit, SERVER_CHECKS};
 use crate::core_api::{
     Provider,
     ext::LOBBY_KEY_LEN,
@@ -40,15 +41,12 @@ impl GatewayCore for SbCampaignCore {
         // stores `map + (turn - 1) x 3`, so map 0 (base 1) would land in the
         // last sector of the turn before, which is decided already.
         if !super::battle::map_of_turn(i16::from(r.map), super::meta_store::map_base()) {
-            sqlx::query(
-                "INSERT INTO audit_log (source, action, identity_id, player_id, detail)
-                 VALUES ('server-checks', 'result_refused', $1, $2, $3)",
-            )
-            .bind(r.identity_id)
-            .bind(r.player_id)
-            .bind(format!("{} bad_map {} round {} turn {}", r.kind.as_str(), r.map, r.round, r.turn))
-            .execute(&mut *tx)
-            .await?;
+            let detail = format!("{} bad_map {} round {} turn {}", r.kind.as_str(), r.map, r.round, r.turn);
+            Audit::new(SERVER_CHECKS, "result_refused", detail)
+                .identity(r.identity_id)
+                .player(r.player_id)
+                .write(&mut tx)
+                .await?;
             tx.commit().await?;
             return Ok(());
         }

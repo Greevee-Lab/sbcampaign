@@ -9,6 +9,7 @@
 //! read only for the pilot name and the saved supply points.
 
 use super::SbCampaignCore;
+use super::audit::Audit;
 use crate::core_api::{
     admin::{
         AdminOverview, AdminStore, AuditRow, BattleRow, BotFillChange, DETAIL_ROWS, GarageVt, HeldVoucher, PILOT_LIST_MAX,
@@ -63,13 +64,10 @@ pub async fn set_bot_fill(campaign: &PgPool, on: bool, who: &str) -> Result<BotF
     let old: bool = sqlx::query_scalar("SELECT bot_fill FROM campaign_option WHERE one FOR UPDATE").fetch_one(&mut *tx).await?;
     sqlx::query("UPDATE campaign_option SET bot_fill = $1, updated_at = now() WHERE one").bind(on).execute(&mut *tx).await?;
     let word = |b: bool| if b { "on" } else { "off" };
-    sqlx::query(
-        "INSERT INTO audit_log (source, action, outcome, detail) VALUES ('admin-page', 'admin_bot_fill', $1, $2)",
-    )
-    .bind(if old == on { "unchanged" } else { "ok" })
-    .bind(format!("{who}: bot fill {} -> {}", word(old), word(on)))
-    .execute(&mut *tx)
-    .await?;
+    Audit::new("admin-page", "admin_bot_fill", format!("{who}: bot fill {} -> {}", word(old), word(on)))
+        .outcome(if old == on { "unchanged" } else { "ok" })
+        .write(&mut tx)
+        .await?;
     tx.commit().await?;
     Ok(BotFillChange { old, new: on })
 }
