@@ -109,7 +109,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | W920 (16.12.2026, review of W911 before the deploy): lobby keys get their own slow limit per identity (`identity_key_rate`/`identity_key_burst`, 1/min, burst 4; honest use is one to three per mission, retries included), `lobby_key_claim` holds one row per pilot and key (`UNIQUE (player_id, lobby_key)`, a repeat only renews `at` and stays the newest claim, `LobbyKeyOutcome::Repeated`, answered as 0 recorded, **no audit row**), `LobbyKeyClaim` prints only a 32-bit tag in `Debug`, never the key; `gateway_result.lobby_key` is `NOT NULL` from the start (the W911 transition `UPDATE ... md5(...)` / `SET NOT NULL` removed, the schema needs a new database anyway). Tests in `w911_tests` (repeat writes no row, limit and honest use) | `sql/fork/w820_fundament.sql`, `src/campaign_core/ext.rs` (`record_lobby_key`), `src/core_api/ext.rs`, `src/gateway_steelbound/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `src/gateway_steelbound/limits.rs`, `src/gateway_steelbound/mod.rs`, `src/campaign_core/w911_tests.rs` | no (Steelbound rules) |
 | W920 addendum 1 (16.12.2026, review of W920): (1) only a repeat of the pilot's **newest** claim is silent (`record_lobby_key` reads the newest claim under a per-pilot advisory lock); a switch back to an older key (A, B, A) changes the battle of his next result, so it is recorded with an audit row and its row becomes the newest again (fresh `claim_id`). (2) A plan or lobby key frame that the general extension limit refuses gives its token of the own limit back (`KeyedLimiter::refund`), so a refusal costs no token. (3) Every `*_burst` of `[gateway_steelbound.limits]` must be at least 1 (`Limits::check_bursts`, config error at start; a smaller burst never lets a request through) | `src/campaign_core/ext.rs`, `src/gateway_steelbound/ext_session.rs`, `limits.rs`, `tests.rs`, `src/campaign_core/ext_tests.rs`, `w911_tests.rs` | no (Steelbound rules) |
 | W919 (16.12.2026, campaign restart with 0.10.0, #207): **mode per server check**. `[server_checks] mode` is the default, `modes = { start_sp, save, purchase, capture }` sets single checks (`checks::Modes`, `checks::Check`); an unknown key in `[server_checks]` or `modes`, an unknown check or value stops the start (before, unknown keys were ignored). Each check refuses, corrects and audits by its own mode (audit `outcome` = that mode, no row in `off`); the supply point account is kept while `start_sp`, `save` or `purchase` is not `off` (`Modes::account`), a purchase is taken off it then also with `purchase = "off"`. Example configuration of the restart: `start_sp` and `purchase` `enforce`, `save` (mission pay, awards, trades) and `capture` `observe`. No migration (beta, wiped). **Reset with the accounts:** `deploy/server/reset_campaign.sh` fills a new database (full schema, pre-season seed) and copies only the core account tables from the old one (`pg_dump --data-only`, sequences, checks), the old database is only read. See "Modes per check (W919)" and deploy/README.md "Campaign restart with a new database" | `src/campaign_core/checks.rs`, `src/campaign_core/w919_tests.rs`, `src/campaign_core/checks_tests.rs` (W916 test `db_capture_once_through_the_hangar`), tests adjusted (`battle_tests`, `integration_tests`, `w845_swap_tests`, `w865_tests`), `deploy/config/steelbound-rules.toml.example`, `deploy/server/reset_campaign.sh`, `deploy/README.md`, `tools/timelapse.py` (`--checks-mode restart`, `--pgdata`) | no (Steelbound rules) |
-| W935 (18.12.2026, finding of the W934 test): **a refused trade keeps the session.** The game ends the campaign connection on any status other than 0 (and the delay status 4) of TradeUserInfo and TradeVT (`FUN_0011FAA0`); only a failed TradeToken ends cleanly. A trade refused for its **content** (items across the sides, after a side change, over the account; VTs not owned, VT for nothing, values apart, hangar full, unknown value; a partner that left or never answered within 10 s) is now answered in-band with status 1 (`command::TRADE_REFUSED`) on both sides instead of `Reject`; nothing is stored (as before), the item audit stays, the gateway audit says `refused`. The Steelbound client (W935, `loc_trade.c`) turns status 1 into the game's own failure path ("Trade failed.", both stay in the chat room / debriefing); older clients end the session as before. Protocol violations an honest client cannot cause (unknown or spent token, a party that is not the issuer or the named partner, the same identity twice, sides that name others, different swaps, a VT twice, more than 16 VTs, no pilot, a database error) still reject and end the session. W941 (review): both sides always get the same result (timeout vs. booking decided under the pending lock, booking in its own task), a protocol violation rejects only its author (the other side gets status 1), and a trade is booked whole or not at all (the VT part is seen in the traded pilot records at TradeUserInfo: refused whole at once, or the pilot part is held and booked with TradeVT); audit `refused:<reason>`. See "Trades" → "Refused trades (W935)" | `src/command.rs` (`TRADE_REFUSED`, `trade_refusal_in_band`, `trade_run`, `trade_status`, `trade_user_info`, `trade_vt`), `src/gateway_steelbound/session.rs` (audit `refused`), `src/campaign_core/trade_tests.rs` (`db_w935_partner_timeout_is_answered_in_band`, theft in-band), `command::trade_tests::w935_refusals_in_band_or_reject` | no (needs the Steelbound client) |
+| W935 (18.12.2026, finding of the W934 test): **a refused trade keeps the session.** The game ends the campaign connection on any status other than 0 (and the delay status 4) of TradeUserInfo and TradeVT (`FUN_0011FAA0`); only a failed TradeToken ends cleanly. A trade refused for its **content** (items across the sides, after a side change, over the account; VTs not owned, VT for nothing, values apart, hangar full, unknown value; a partner that left or never answered within 10 s) is now answered in-band with status 1 (`command::TRADE_REFUSED`) on both sides instead of `Reject`; nothing is stored (as before), the item audit stays, the gateway audit says `refused`. The Steelbound client (W935, `loc_trade.c`) turns status 1 into the game's own failure path ("Trade failed.", both stay in the chat room / debriefing); older clients end the session as before. Protocol violations an honest client cannot cause (unknown or spent token, a party that is not the issuer or the named partner, the same identity twice, sides that name others, different swaps, a VT twice, more than 16 VTs, no pilot, a database error) still reject and end the session. W941 (review): both sides always get the same result (timeout vs. booking decided under the pending lock, booking in its own task), a protocol violation rejects only its author (the other side gets status 1), and a trade is booked whole or not at all (the VT part is seen in the traded pilot records at TradeUserInfo: refused whole at once, or the pilot part is held and booked with TradeVT); audit `refused:<reason>`. W935 Nachtrag 4: the client announces the VT part with TradeUserInfo (`rx::TRADE_ANNOUNCE_MAGIC`); none or contradicting announcements refuse the trade, an announced VT part holds the pilot part for TradeVT, otherwise it is booked at once (no waiting time). See "Trades" → "Refused trades (W935)" | `src/command.rs` (`TRADE_REFUSED`, `trade_refusal_in_band`, `trade_run`, `trade_status`, `trade_user_info`, `trade_vt_part_announced`, `trade_vt`), `src/command/rx.rs` (`decode_trade_announce`), `src/gateway_steelbound/session.rs` (audit `refused`), `src/campaign_core/trade_tests.rs` (`db_w935_partner_timeout_is_answered_in_band`, theft in-band), `command::trade_tests::w935_refusals_in_band_or_reject` | no (needs the Steelbound client) |
 
 ## Players, identities and the core boundary
 
@@ -1431,7 +1431,7 @@ The server therefore answers a refusal by **content** with status 1
 |---|---|---|
 | `item_other_side`, `item_side_change`, `item_not_owned` | TradeUserInfo | status 1, nothing stored, audit `item_trade_refused` |
 | `vt_not_owned`, `vt_for_vt_only`, `values_apart`, `hangar_full`, `value_unknown` | TradeUserInfo (VT part seen in the records, W941) or TradeVT | status 1, nothing stored: neither the pilot part nor a VT moves |
-| `vt_list_full` (W941) | TradeUserInfo | status 1: a side gives items or supply points while its VT list has no free slot, so a VT in return could not be seen |
+| `vt_announce_missing`, `vt_announce_mismatch` (W935 Nachtrag 4) | TradeUserInfo | status 1, nothing stored: a side sent no announcement of the VT part (a game without the Steelbound client), the two announcements differ, or both announced none while a traded record received a VT |
 | `vt_part_mismatch`, `vt_after_pilot_part` (W941) | TradeVT | status 1: the VT lists do not contain the VTs seen in the traded records, or a VT part follows a pilot part already booked on its own |
 | `partner_gone`, `partner_timeout` (10 s) | both | status 1 to the waiting side (only while nothing was booked, W941) |
 | `partner_refused` (W941) | both | status 1 to the side whose partner broke the protocol (that partner gets `Reject`) |
@@ -1471,22 +1471,36 @@ for them; the campaign server only admits the current client).
   stored; otherwise the pilot part is **held** with the token and booked in
   TradeVT's transaction together with the VTs. If TradeVT is refused or does
   not come (the partner stays away), nothing is stored. Without a VT part the
-  pilot part is booked at once when no side gives items or supply points.
-  When a side gives some, it is **deferred** (W935 Nachtrag 3, N1): a VT
-  part can stay unseen when the giving side also gives a VT and "receives"
-  one with the same id while the other side hides the VT it receives (the
-  giving side's list is unchanged). The game sends TradeVT right after the
-  answer to TradeUserInfo, so the pilot part waits 5 s (`TRADE_DEFER`): a
-  TradeVT of a party in that time decides it like a held part (booked whole
-  with the VTs, or nothing); without one it is booked on its own. Every
-  other command of the two parties waits for that decision
-  (`trade_deferred_wait`, at most the 5 s plus the booking). A TradeVT moving
-  VTs after a pilot part booked on its own is refused
+  pilot part is booked at once only when both sides announced no VT part.
+- *Announced VT part (W935 Nachtrag 4).* A VT part can stay unseen in the
+  records: the giving side also gives a VT and "receives" one with the same
+  id while the other side hides the VT it receives (the giving side's list
+  is unchanged), or a receiver's VT list has no free slot. The Steelbound
+  client therefore appends an announcement to TradeUserInfo, behind the
+  pilot data (`rx::TRADE_ANNOUNCE_MAGIC`: `SBVA`, version 1, flags; bit 0 =
+  VTs are among the trade objects of either side, exactly the condition on
+  which the game sends TradeVT). It travels in the frame that carries the
+  token, so it is bound to this trade and sent once; anything else behind
+  the pilot data is a broken frame. Both games list the same trade objects
+  (the offers are exchanged before TradeUserInfo), so honest clients announce
+  the same, and a cheater cannot suppress his victim's announcement:
+  - no announcement on a side, or two different ones: refused whole
+    (`vt_announce_missing` / `vt_announce_mismatch`, status 1 on both
+    sides, nothing stored);
+  - both announce a VT part: the pilot part is held (checked at once when
+    the VT part is seen in the records) and booked with TradeVT, whole or
+    not at all; a VT part not seen in the records is decided by TradeVT
+    alone (VT rules, ownership, garage space);
+  - both announce none: refused when a traded record received a VT
+    (`vt_announce_mismatch`; a stale VT list of an honest game lands here
+    too, the safe side), otherwise booked at once - no waiting time.
+
+  A TradeVT moving VTs after a pilot part booked on its own is refused
   (`vt_after_pilot_part`). A swap that moves one VT id both ways is refused
   (ids are unique, an honest swap never does; moved one after the other it
-  would return to its owner). Items or supply points given by a side
-  whose VT list is full are refused (`vt_list_full`; a VT in return would
-  find no slot and could not be seen).
+  would return to its owner). (W935 Nachtrag 3 held such pilot parts 5 s
+  for a TradeVT instead and refused items given with a full VT list; both
+  are replaced by the announcement.)
 - *The client.* The game takes the pilot part over after TradeUserInfo
   status 0. The Steelbound client keeps a copy of the pilot from before and
   writes it back when TradeVT is then refused (status 1), so the game's

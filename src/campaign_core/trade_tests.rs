@@ -157,7 +157,7 @@ async fn partner_timeout_is_answered_in_band() {
 
     // B never answers: TradeUserInfo and TradeVT of A wait the partner time, then status 1.
     let token = token_of(core.create_trade_token(&mut a, "W935Prf".into()).await.unwrap());
-    let ui = core.trade_pilot(&mut a, "W935Prf".into(), token, synthetic_pilot("W935Hsd")).await;
+    let ui = core.trade_pilot(&mut a, "W935Prf".into(), token, synthetic_pilot("W935Hsd"), NO_VT).await;
     assert!(matches!(ui, Ok(TxCommand::TradeUserInfo { status: TRADE_REFUSED, .. })), "TradeUserInfo not refused in-band");
     let vt = core.trade_vts(&mut a, token, "W935Prf".into(), vec![], entry(vt_a)).await;
     assert!(refused_vt(&vt), "TradeVT not refused in-band");
@@ -211,9 +211,9 @@ fn vt_status(r: &Result<TxCommand, ClientError>) -> Option<u8> {
     }
 }
 
-fn defer(token: u32, ms: u64) {
-    crate::command::TRADE_TEST_DEFER.lock().unwrap().insert(token, std::time::Duration::from_millis(ms));
-}
+/// W935 Nachtrag 4: the client's announcement in TradeUserInfo.
+const VT: Option<bool> = Some(true);
+const NO_VT: Option<bool> = Some(false);
 
 fn timing(token: u32, wait_ms: u64, delay_ms: u64) {
     use std::time::Duration;
@@ -335,8 +335,8 @@ async fn trade_whole_or_nothing() {
     let fake = (vt_b.0, vt_b.1 ^ 0x00FF_0000);
     let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W941MixB".into(), token, record("W941MixA", &[fake], 0)),
-        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, record("W941MixB", &[vt_b], 3))),
+        core.trade_pilot(&mut a, "W941MixB".into(), token, record("W941MixA", &[fake], 0), VT),
+        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, record("W941MixB", &[vt_b], 3), VT)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
     assert_eq!(stored(&pool, a.xuid).await, a0.to_vec(), "nothing stored for A");
@@ -348,8 +348,8 @@ async fn trade_whole_or_nothing() {
     let a1 = record("W941MixA", &[vt_b], 0);
     let b1 = record("W941MixB", &[], 3);
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W941MixB".into(), token, a1),
-        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b1)),
+        core.trade_pilot(&mut a, "W941MixB".into(), token, a1, VT),
+        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b1, VT)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
     assert_eq!(stored(&pool, a.xuid).await, a0.to_vec(), "pilot part held, not stored");
@@ -362,8 +362,8 @@ async fn trade_whole_or_nothing() {
     // 3. The same trade with TradeVT from both: pilot part and VT part booked together.
     let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W941MixB".into(), token, a1),
-        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b1)),
+        core.trade_pilot(&mut a, "W941MixB".into(), token, a1, VT),
+        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b1, VT)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
     let (ra, rb) = tokio::join!(
@@ -375,42 +375,20 @@ async fn trade_whole_or_nothing() {
     assert_eq!(stored(&pool, b.xuid).await, b1.to_vec());
     assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
 
-    // 4. A pure item trade (no VT in the records, B gives an item): W935
-    //    Nachtrag 3 keeps it until no TradeVT came; a TradeVT moving VTs in
-    //    that time decides it whole (here refused: A gives a VT it does not own).
-    let a2 = record("W941MixA", &[vt_b], 1); // B gives A one item back
+    // 4. W935 Nachtrag 4: a pure item trade (both announce no VT part, no
+    //    VT in the records, B gives A one item back) is booked at once - no
+    //    waiting; a TradeVT moving VTs afterwards is refused.
+    let a2 = record("W941MixA", &[vt_b], 1);
     let b2 = record("W941MixB", &[], 2);
     let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
-    defer(token, 1500);
-    let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W941MixB".into(), token, a2),
-        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b2)),
-    );
-    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
-    assert_eq!(stored(&pool, a.xuid).await, a1.to_vec(), "kept, not booked yet");
-    let (ra, rb) = tokio::join!(
-        core.trade_vts(&mut a, token, "W941MixB".into(), vec![], entry(fake)),
-        later(100, core.trade_vts(&mut b, token, "W941MixA".into(), entry(fake), vec![])),
-    );
-    assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
-    crate::command::trade_deferred_wait(a.xuid).await;
-    assert_eq!(stored(&pool, a.xuid).await, a1.to_vec(), "whole or nothing: nothing booked");
-    assert_eq!(stored(&pool, b.xuid).await, b1.to_vec());
-    assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
-
-    //    Without a TradeVT it is booked once the time is up; the parties'
-    //    next commands wait for that; a TradeVT moving VTs afterwards is refused.
-    let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
-    defer(token, 400);
-    let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W941MixB".into(), token, a2),
-        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b2)),
-    );
-    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
     let t0 = std::time::Instant::now();
-    crate::command::trade_deferred_wait(b.xuid).await;
-    assert!(t0.elapsed() >= std::time::Duration::from_millis(250), "the next command waited");
-    assert_eq!(stored(&pool, a.xuid).await, a2.to_vec(), "booked after the wait");
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W941MixB".into(), token, a2, NO_VT),
+        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b2, NO_VT)),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
+    assert!(t0.elapsed() < std::time::Duration::from_millis(2000), "booked without a waiting time");
+    assert_eq!(stored(&pool, a.xuid).await, a2.to_vec(), "booked at once");
     assert_eq!(stored(&pool, b.xuid).await, b2.to_vec());
     let (ra, rb) = tokio::join!(
         core.trade_vts(&mut a, token, "W941MixB".into(), vec![], entry(vt_b)),
@@ -419,7 +397,27 @@ async fn trade_whole_or_nothing() {
     assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
     assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
 
-    // 5. A full VT list (no slot for a VT in return) on a side giving items: refused whole.
+    //    The same item trade without an announcement on one side (a game
+    //    without the Steelbound client), or with contradicting ones, or with
+    //    both announcing no VT part while a record received a VT: refused
+    //    whole on both sides, nothing stored.
+    let a3 = record("W941MixA", &[vt_b], 2);
+    let b3 = record("W941MixB", &[], 1);
+    for (ann_a, ann_b, rec_b) in [(NO_VT, None, b3), (None, None, b3), (VT, NO_VT, b3), (NO_VT, VT, b3), (NO_VT, NO_VT, record("W941MixB", &[fake], 1))] {
+        let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
+        let (ra, rb) = tokio::join!(
+            core.trade_pilot(&mut a, "W941MixB".into(), token, a3, ann_a),
+            later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, rec_b, ann_b)),
+        );
+        assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "{ann_a:?} {ann_b:?}");
+        assert_eq!(stored(&pool, a.xuid).await, a2.to_vec(), "nothing stored for A");
+        assert_eq!(stored(&pool, b.xuid).await, b2.to_vec(), "nothing stored for B");
+    }
+
+    // 5. A full VT list on the receiving side no longer hides the VT part:
+    //    B (60 VTs) gives an item for A's VT. B's game finds no slot, so no
+    //    VT is seen in the records; both announce it, the pilot part is held
+    //    and TradeVT refuses the VT part (garage full): nothing stored.
     sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction) SELECT 4, 2034761728 + g, $1, 'hsd'::faction FROM generate_series(0, 59) g")
         .bind(b.xuid)
         .execute(&pool)
@@ -431,11 +429,18 @@ async fn trade_whole_or_nothing() {
     store(&pool, b.xuid, &b_full).await;
     let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W941MixB".into(), token, record("W941MixA", &[vt_b], 3)),
-        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, record("W941MixB", &full, 0))),
+        core.trade_pilot(&mut a, "W941MixB".into(), token, record("W941MixA", &[], 2), VT),
+        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, record("W941MixB", &full, 1), VT)),
     );
-    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)), "held for TradeVT");
+    let (ra, rb) = tokio::join!(
+        core.trade_vts(&mut a, token, "W941MixB".into(), vec![], entry(vt_b)),
+        later(100, core.trade_vts(&mut b, token, "W941MixA".into(), entry(vt_b), vec![])),
+    );
+    assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
+    assert_eq!(stored(&pool, a.xuid).await, a2.to_vec());
     assert_eq!(stored(&pool, b.xuid).await, b_full.to_vec());
+    assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
 }
 
 // ---- W935 Nachtrag 3 (review W943) -------------------------------------------
@@ -477,58 +482,69 @@ async fn vt_part_cannot_hide() {
     };
 
     // 1. W943's attack: B "gives" a VT with the id of vt_x (in A's stored
-    //    record, no longer A's): A's game lists it as received. Seen, refused
-    //    whole at TradeUserInfo (B does not own it).
-    let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
-    let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a, vt_x], 0)),
-        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
-    );
-    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
-    unchanged().await;
+    //    record, no longer A's): A's game lists it as received and announces
+    //    a VT part. Seen, refused whole at TradeUserInfo (B does not own it);
+    //    B denying the VT part contradicts A: refused as well.
+    for ann_b in [VT, NO_VT] {
+        let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+        let (ra, rb) = tokio::join!(
+            core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a, vt_x], 0), VT),
+            later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3), ann_b)),
+        );
+        assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "{ann_b:?}");
+        unchanged().await;
+    }
 
     // 2. B "gives" a VT with the id of A's own vt_a, A keeps vt_a: A's list
     //    holds it twice, the second is received. Refused whole.
     let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a, vt_a], 0)),
-        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a, vt_a], 0), VT),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3), VT)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
     unchanged().await;
 
-    // 3. A offers vt_a + items, B "gives" a VT with the id of vt_a and hides
-    //    vt_a in its own record: A's list is unchanged (given and "received"
-    //    the same id), no VT part visible. Kept; A's TradeVT decides it:
-    //    the same VT both ways is refused, nothing booked.
+    // 3. The hidden receipt (W935 Nachtrag 3): A offers vt_a + items, B
+    //    "gives" a VT with the id of vt_a and hides vt_a in its own record:
+    //    A's list is unchanged, no VT part visible. A's game announces the VT
+    //    part (VTs among the trade objects); B cannot suppress that:
+    //    - B denies it or sends no announcement: refused at TradeUserInfo;
+    //    - B announces it too: held; TradeVT moves the same VT both ways:
+    //      refused; B never sends TradeVT: A's TradeVT times out.
+    //    Nothing is booked in any case, no waiting time decides.
+    for ann_b in [NO_VT, None] {
+        let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+        let (ra, rb) = tokio::join!(
+            core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0), VT),
+            later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3), ann_b)),
+        );
+        assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "{ann_b:?}");
+        unchanged().await;
+    }
     let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
-    defer(token, 1500);
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0)),
-        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0), VT),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3), VT)),
     );
-    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)), "kept, answered");
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)), "held, answered");
+    unchanged().await;
     let (ra, rb) = tokio::join!(
         core.trade_vts(&mut a, token, "W935N1B".into(), entry(vt_a), entry(vt_a)),
         later(100, core.trade_vts(&mut b, token, "W935N1A".into(), entry(vt_a), entry(vt_a))),
     );
     assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "both stay");
-    crate::command::trade_deferred_wait(a.xuid).await;
     unchanged().await;
 
-    //    The same, B never sends TradeVT: A's TradeVT times out, the kept
-    //    pilot part is never booked (also not after the wait).
     let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
-    defer(token, 800);
     timing(token, 300, 0);
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0)),
-        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0), VT),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3), VT)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
     let ra = core.trade_vts(&mut a, token, "W935N1B".into(), entry(vt_a), entry(vt_a)).await;
     assert_eq!(vt_status(&ra), Some(TRADE_REFUSED));
-    crate::command::trade_deferred_wait(b.xuid).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     unchanged().await;
 
@@ -537,8 +553,8 @@ async fn vt_part_cannot_hide() {
     let a1 = record("W935N1A", &[vt_b], 0);
     let b1 = record("W935N1B", &[vt_a], 3);
     let (ra, rb) = tokio::join!(
-        core.trade_pilot(&mut a, "W935N1B".into(), token, a1),
-        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, b1)),
+        core.trade_pilot(&mut a, "W935N1B".into(), token, a1, VT),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, b1, VT)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
     let (ra, rb) = tokio::join!(

@@ -221,11 +221,6 @@ async fn main_inner(client: &mut Client) -> Result<(), ClientError> {
     loop {
         let rx_command = client.recv_command().await?;
         client_log!(client, 6, "Recieved command: {}", rx_command);
-        // W935 Nachtrag 3 (N1): a party of a deferred trade waits for its
-        // decision (TradeVT decides it).
-        if !matches!(rx_command, RxCommand::TradeVT { .. }) {
-            command::trade_deferred_wait(client.xuid).await;
-        }
 
         let tx_command = match rx_command {
             // War Management
@@ -339,7 +334,8 @@ async fn main_inner(client: &mut Client) -> Result<(), ClientError> {
                 pilot_name,
                 token,
                 pilot_data,
-            } => command::trade_user_info(client, pilot_name, token, pilot_data).await,
+                vt_part,
+            } => command::trade_user_info(client, pilot_name, token, pilot_data, vt_part).await,
             RxCommand::TradeVT {
                 token,
                 pilot_name,

@@ -82,8 +82,8 @@ pub async fn dispatch<C: CampaignCore>(core: &C, client: &mut Client, rx: RxComm
 
         // Trading
         RxCommand::TradeToken { pilot_name } => core.create_trade_token(client, pilot_name).await,
-        RxCommand::TradeUserInfo { pilot_name, token, pilot_data } => {
-            core.trade_pilot(client, pilot_name, token, pilot_data).await
+        RxCommand::TradeUserInfo { pilot_name, token, pilot_data, vt_part } => {
+            core.trade_pilot(client, pilot_name, token, pilot_data, vt_part).await
         }
         RxCommand::TradeVT { token, pilot_name, rx_vt_list, tx_vt_list } => {
             core.trade_vts(client, token, pilot_name, rx_vt_list, tx_vt_list).await

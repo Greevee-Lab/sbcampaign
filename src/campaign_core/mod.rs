@@ -464,8 +464,9 @@ impl CampaignCore for SbCampaignCore {
         pilot_name: String,
         token: u32,
         pilot_data: PilotData,
+        vt_part: Option<bool>,
     ) -> CommandResult {
-        command::trade_user_info(client, pilot_name, token, pilot_data).await
+        command::trade_user_info(client, pilot_name, token, pilot_data, vt_part).await
     }
     async fn trade_vts(
         &self,
