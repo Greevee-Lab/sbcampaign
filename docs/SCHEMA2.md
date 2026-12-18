@@ -60,7 +60,7 @@ Common values:
 | trio | per side as an array in the order of the sides: `[hsd, prf, rb]` |
 | time | ISO 8601 UTC, `"2026-12-14T06:00:00Z"` |
 | week | the turn of a war, 1, 2, ... (a turn is one week) |
-| change | region model only (wars and weeks before W880): `{"region": "jian-da", "from": "hsd", "to": "prf", "hq": false}` or `null`; `from` is `null` for a neutral region; `hq: true` = the HQ of `from` fell and that side is out of the war. Field model: always `null` |
+| change | key of the region model before W880, kept in the format: always `null` (since the campaign restart with 0.10.0 every war is fought on fields) |
 | zone | W880: a region of the map shown as a zone of the strategic board; the id is the region id (`"jian-da"`), name, lore line and kind come from `board.zones[]` |
 | fields | W880: `{"hsd": 3, "prf": 0, "rb": 0, "neutral": 0}`, the fields of one zone (3 in all) |
 | take | W880, verbose (live, `last_week`, archive): `{"zone": "jian-da", "from": "hsd", "to": "prf", "hq": false, "owner_change": {"from": "hsd", "to": "prf"}}`; one field that changed hands, in order. `from` is `null` for a neutral field; `hq: true` = a field of the HQ of `from`; `owner_change` = the zone changed owner with this field, else `null`. Compact in `chronicle[]`: `["jian-da", "hsd", "prf"]` |
@@ -68,7 +68,7 @@ Common values:
 | number | W880: the operation's number in that count (1, 2, ...); also the landing counter of the island memory |
 | order | W880 (KRIEG_UND_KAMPAGNE.md 8.2): `{"side": "prf", "kind": "attack", "zone": "tisho-rin", "from_turn": 1, "until_turn": 8}` or `{"side": "hsd", "kind": "consolidate", "zone": null, "from_turn": 6, "until_turn": 8}`. At the start of every round each side with fields gets one attack order on a zone at its front, from the board alone: fields of the leading opponent first (most fields; equal: order of the sides), then of the other, then neutral; within those the target rule of the front (zones where it stands first, then most of its fields there, then most neighbours it owns, then the map order). RB's order counts from turn 3. `until_turn`: 8, or the turn that decided the war; after a decision the deciding side has `consolidate` from the next turn (none when turn 8 decided). "Hold <zone>" for the owner is derived from the attacks |
 | stake | W880 (8.3): `{"sector": 9, "zone": "com-dang", "attacker": "hsd", "defender": "rb"}`. What one sector of a turn is fought for: `sector` = sector index of the round as in schema 1 `sectors[].index` (3 x (turn - 1) + slot); sector slot j of turn t -> active order (j + t) mod n of the n active orders (side still has fields, turn >= `from_turn`; order of the sides). `defender`: the other side with the most fields in the zone (equal: its owner, then the order of the sides), `null` for neutral fields only. Display only: the effect is the order of place 1 (below) |
-| move | W880 (8.7): `{"zone": "com-dang", "from": "rb", "to": "hsd", "n": 2}`: the fields of a week per (zone, from, to) in the order they fell; a region of the region model moved with `n: 3` |
+| move | W880 (8.7): `{"zone": "com-dang", "from": "rb", "to": "hsd", "n": 2}`: the fields of a week per (zone, from, to) in the order they fell |
 
 ## W880 in short: fields, rule b, operations (KRIEG_UND_KAMPAGNE.md 2.4, 7.1)
 
@@ -99,28 +99,10 @@ Common values:
   board. A balanced war has no end. Should the round counter start over
   before the decided round's turn 8 (season reset), the war ends at its last
   decided week.
-- Wars and weeks before W880 were fought on whole regions (`war.model:
-  "regions"`, `change`); the running war went on in the field model, every
-  zone with 3 fields of its owner (migration `sql/fork/w880_war_fields.sql`).
-
-## Rules in short of the region model (before W880; concept 11.4 no. 1-4 and 6, 11.5)
-
-- 11 regions of Hai Shi Dao, start 3/3/3 plus 2 neutral (`map`). Fighting
-  does not change: the sectors of the turn (3 per turn).
-- After **every turn** the sides are placed by their quota of this turn (won
-  of the possible sectors, `won` / `possible`). RB is not in the war in turns
-  1 and 2 of a round (`possible` 0) and is not compared there. Equal quotas:
-  more war points in the turn's sectors first, then the order of the sides.
-- Place 1 takes one region from the last place: on the common border; else an
-  adjacent neutral region; else one of place 2. Of the candidates the one with
-  the most neighbours of the winner, on a tie the first in the map order.
-- A turn in which no compared side won a sector changes nothing.
-- An HQ falls when its side holds nothing else, is last and the winner
-  borders it: the side is out of the war (`in_war: false`), its pilots play
-  on. With two sides left the winner takes from the loser, with one side left
-  it takes adjacent neutral regions.
-- The war ended when one side held all 11 regions (`event: "war_won"`).
-- Glory only: no money, VTs or prices (field model too).
+- Wars before W880 were fought on whole regions. Since the campaign restart
+  with 0.10.0 (new database) there are none: `war.model` is always
+  `"fields"` and `change` always `null` (both keys stay in the format).
+- Glory only: no money, VTs or prices.
 
 ## `war/index.json`
 
@@ -133,7 +115,7 @@ Common values:
            "decided": null, "path": "2/war.json"}]}
 ```
 
-W880: `model` (`"regions"` or `"fields"`), `decided` (rule b, or `null`).
+W880: `model` (always `"fields"`), `decided` (rule b, or `null`).
 
 W880 addendum 6 (links to the leaderboards, see "Leaderboards" below; a link
 is `null` until its file exists):
@@ -235,8 +217,8 @@ options.
 **Removed with W880 (no longer exported):** `live.change` and
 `options[].change` (the whole region a turn would move in the region model).
 In the field model a turn moves single fields: use `live.takes` /
-`options[].takes` (with `owner_change`) instead. `change` stays only in the
-`chronicle[]`, `last_week` and archive entries of region-model weeks.
+`options[].takes` (with `owner_change`) instead. `change` stays as a key in
+`chronicle[]`, `last_week` and archive entries, always `null`.
 
 ## `war/rounds/season-<s>-round-<r>.json` (archive)
 

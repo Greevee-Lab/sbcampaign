@@ -616,114 +616,35 @@ Core API audit rows are in `core.audit_log`, game audit rows stay in
 
 ## War on fields (W880)
 
-`sql/fork/w880_war_fields.sql` (a `once` migration) moves the open war from
-whole regions to fields: new columns in `meta.war`, `meta.region` and
-`meta.turn` (the region fields without defaults, `NOT NULL`, with a check
-that owner and fields agree), new tables `meta.turn_take` and
-`meta.turn_sector`, the running war gets 3 fields of its owner per region. It
-writes only schema `meta` (it reads `public.wartide`).
+The war is fought on fields (`sql/fork/w880_war_fields.sql`,
+`w880_leaderboards.sql`, `w880_public_files.sql`; schema `meta` only, plus
+one partial index on `public.gateway_result`). Since the campaign restart
+with 0.10.0 (new database, W919) every war is a war of the field model; the
+region model of the wars before W880, the legacy base of the war sums
+(`meta.war_pilot_legacy`, empty) and the read-only check before the W880
+deploy are gone from the code (W937). The columns and the empty table stay
+in the schema (the `once` migrations are not changed).
 
-**Not backwards compatible.** A release from before W880 cannot run on the
-migrated schema: it opens new wars without fields (refused by `NOT NULL`) and
-moves whole regions without their fields (refused by the check), so
-`deploy/deploy.sh --rollback` alone does not lead back. No defaults are added
-to make that work: they would let owners and fields drift apart.
-
-Before the deploy, on the server, back up schema `meta` of each database
-(`steelcore` and `steelcore_test`):
-
-```sh
-pg_dump --format=custom -n meta -f meta-before-w880-<db>.dump <db>
-```
-
-The daily backup contains `meta` too, but `steelcore-restore` restores only
-`public` (and `core`), so keep this dump until the W880 release has run
-for a while.
-
-**Way back** only with this dump (everything in `meta` since the deploy is
-lost; campaign and core are not affected): stop the instance, then
-
-```sh
-psql -d <db> -c 'DROP SCHEMA meta CASCADE'   -c "DELETE FROM fork_migrations WHERE name = 'fork/w880_war_fields.sql'"
-pg_restore -d <db> meta-before-w880-<db>.dump
-```
-
-and `deploy/deploy.sh --rollback <release before W880>` (starts it again).
-Deleting the `fork_migrations` row makes a later W880 deploy migrate again.
-(With addendum 6 also delete the row `fork/w880_leaderboards.sql`, with
-addendum 7 `fork/w880_public_files.sql`.)
-
-**Leaderboards (W880 addendum 6).** `sql/fork/w880_leaderboards.sql` (a
-`once` migration, schema `meta` only, additive): `meta.turn.pilots`
-(default `false`) and the tables `meta.turn_pilot`, `meta.turn_pilot_vt`,
-one row per pilot and decided turn, written at every turn change. A release
-with W880 but without addendum 6 runs on it unchanged (it ignores them). The
-turns decided before the deploy in the running season are filled in at the
-next turn change; until then they have no turn file and the war list counts
-only the known weeks (`pilot_weeks`). The public export writes new files
-below `war/`: `rounds/season-<s>-round-<r>/` (a directory per round with
-`leaderboard*.json` and `turn-<t>*.json`), `<n>/leaderboard*.json` and
-`live/`; whatever serves `war/` must serve these paths too (docs/SCHEMA2.md
-"Leaderboards", "Serving").
-
-**Rewritten files (W880 addendum 7).** `sql/fork/w880_public_files.sql` (a
-`once` migration after `w880_leaderboards.sql`; schema `meta` plus one
-partial index on `public.gateway_result`): `meta.public_file` (per written
-file below `war/`: its players, the turns it covers and their revision),
-`meta.turn.pilots_rev` (default 0) and `meta.turn_annulled` (the annulled
-ledger rows already reflected in a decided turn). Addendum 8 (same file, not
-deployed before): the war sums are derived, `meta.war_pilot` = the legacy
-base `meta.war_pilot_legacy` (turns decided before this migration whose
-pilots are not stored, i.e. earlier seasons) + the war shares of the stored
-turns (new columns `meta.turn_pilot.war_side`, `war_sums`). The migration
-fills the shares of the running season's stored turns and the legacy base
-from the leaderboard and sets `meta.war_pilot` of the running season's wars
-once again; a war that ended in an earlier season keeps its sums. It marks
-no annulled row: the next turn change stores the running season's turns and
-claims their annulled rows itself.
-
-Addendum 9 (same file): the legacy base of a war that reaches back over a
-season reset is what the old war step added beyond the running season, so
-the running season's part is taken off *as it was added*: each turn as the
-leaderboard stood at its decision (`meta.turn.decided_at`). From the results
-ledger (`gateway_result`, `applied_points`, the three sides) the migration
-adds back what was annulled after a decision and takes off what was booked
-after it (late results); the base is never below zero and a pilot with
-nothing left has no base row. **Not reconstructible**: results of an
-earlier season annulled after their turn was decided (that season's ledger
-went with the reset); they stay in the base of such a war. Before the
-deploy, with the user, run the read-only check
-`psql -X -d <db> -f deploy/check_w880_legacy.sql`: it prints only counts
-(wars reaching back over a reset, their pilots, and the running season's
-results annulled after or booked after their turn's decision in those
-wars); no names or ids. All zero: the legacy part has nothing to do.
-The check sets `statement_timeout` to 30 s for its own transaction only
-(`SET LOCAL`, W902 R1): a slow run stops with an error instead of holding a
-snapshot open on the live database; then run it again at a quieter time.
-W902 adds two counts that should be 0: `last_season_turns_before_start`
-(turns of the last season that ended at or before `public.season.started_at`;
-no turn change, final computation or turn job looks at them; not 0 only
-right after a reset before the new season's first turn change) and
-`pilots_legacy_cut_at_zero` (pilots whose legacy base would be below zero
-and is cut to 0: the leaderboard holds more for them than the old war step
-and the ledger explain, e.g. a leaderboard write without a ledger row such
-as the upstream `command::add_user_point`; meaningful before the migration).
-Old data is classified by time stamps: `applied_at` (the booking) against
-`decided_at` (the start of the turn-change transaction), so a result booked
-within the milliseconds around a turn change may count as late although the
-old war step read it, or the other way round (one result's share of the base).
-New column `meta.turn.finalized` (default `false`, see "Annul results").
-The data part runs only on the first run (when `meta.war_pilot_legacy`
-does not exist yet); a second run creates nothing and changes no row.
-Addenda 6 to 9 go out together. Back up `meta` before the
-deploy as above (`pg_dump -n meta`); the way back is the same (also delete
-the `fork_migrations` row `fork/w880_public_files.sql`). After the deploy the
-first export writes every turn and round leaderboard once more (they have no
-record yet) and records them; a round archive of an earlier season is only
-recorded, unless one of the pilots of its wars is hidden now: then its pilot
-parts are withdrawn (docs/SCHEMA2.md "Rewritten files"). **The export writes
-one table now**: `meta.public_file` (upserts after a file is written); its
-reads stay as before (read-only snapshots).
+- **Leaderboards (addendum 6):** `meta.turn_pilot`, `meta.turn_pilot_vt`,
+  one row per pilot and decided turn, written at every turn change. The
+  public export writes below `war/`: `rounds/season-<s>-round-<r>/` (a
+  directory per round with `leaderboard*.json` and `turn-<t>*.json`),
+  `<n>/leaderboard*.json` and `live/`; whatever serves `war/` must serve
+  these paths too (docs/SCHEMA2.md "Leaderboards", "Serving").
+- **Rewritten files (addendum 7):** `meta.public_file` (per written file
+  below `war/`: its players, the turns it covers and their revision),
+  `meta.turn.pilots_rev` and `meta.turn_annulled` (the annulled ledger rows
+  already reflected in a decided turn). **The export writes one table**:
+  `meta.public_file` (upserts after a file is written); its reads stay
+  read-only snapshots. A file without a record (e.g. left in the export
+  directory from an earlier database) is written again, or, for a round
+  archive of an earlier season, recorded with the pilots of its wars and
+  turns (docs/SCHEMA2.md "Rewritten files").
+- **War sums (addenda 8, 9):** `meta.war_pilot` = the war shares of the
+  stored turns (`meta.turn_pilot.war_side`, `war_sums`); a turn is computed
+  once more, finally, when its turn grace is over (late results), and
+  results annulled after a decision are taken off (`meta.turn.finalized`,
+  see "Annul results").
 
 ## Annul results
 

@@ -34,9 +34,7 @@
 //!
 //! **Island memory** (8.5): the winner of every played sector of a decided
 //! turn (`meta.turn_sector`, from `wartide` like the score), over all wars
-//! and seasons; [`island`]. Turns of the running season decided before W880
-//! are filled in from `wartide` by the next turn change (earlier seasons'
-//! sectors are gone with the season reset).
+//! and seasons; [`island`].
 //!
 //! **Rule b** ([`decide_turn`]): the turn that gives one side every field
 //! decides the war (`meta.war.decided_*`); later turns are stored as frozen
@@ -47,7 +45,7 @@
 //! of the new round instead.
 
 use super::meta_map::{
-    Board, Change, FIELDS_PER_REGION, Fields, MetaMap, Order, Owner, Quota, SIDES, Take, TurnScore, orders,
+    Board, FIELDS_PER_REGION, Fields, MetaMap, Order, Owner, Quota, SIDES, Take, TurnScore, orders,
     play_turn, possible_in_turn, rank_turn,
 };
 use super::operation::{Operations, running_season_at};
@@ -69,23 +67,6 @@ fn rule<T>(msg: impl Into<String>) -> Result<T, MetaError> {
     Err(MetaError::Rule(msg.into()))
 }
 
-/// How a war is fought: whole regions (before W880) or fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WarModel {
-    Regions,
-    #[default]
-    Fields,
-}
-
-impl WarModel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Regions => "regions",
-            Self::Fields => "fields",
-        }
-    }
-}
-
 /// Rule b: the turn after which one side held every field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
@@ -104,15 +85,14 @@ pub struct WarRow {
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub winner: Option<usize>,
-    pub model: WarModel,
     /// Decided (rule b); ends with the round of the decision.
     pub decided: Option<Decision>,
 }
 
 impl WarRow {
-    /// A new war of the field model.
+    /// A new war.
     pub fn new(war: i32, started_at: DateTime<Utc>) -> Self {
-        Self { war, started_at, ended_at: None, winner: None, model: WarModel::Fields, decided: None }
+        Self { war, started_at, ended_at: None, winner: None, decided: None }
     }
 }
 
@@ -130,13 +110,10 @@ pub struct DecidedTurn {
     pub score: TurnScore,
     /// Compared sides, first to last.
     pub rank: Vec<usize>,
-    /// Region model (turns before W880): the region that changed owner.
-    pub change: Option<Change>,
-    /// Field model: fields due to place 1 (0: none) and the fields taken.
+    /// Fields due to place 1 (0: none) and the fields taken.
     pub k: i16,
     pub takes: Vec<Take>,
-    /// A side holds every field (region) after this turn: field model, the
-    /// war was decided by it; region model, the war ended with it.
+    /// A side holds every field after this turn: the war was decided by it.
     pub war_won: bool,
     /// The war was decided before this turn: nothing moved (rule b).
     pub frozen: bool,
@@ -258,11 +235,11 @@ struct WarDbRow {
 }
 
 fn decode_war(r: WarDbRow) -> Result<WarRow, MetaError> {
-    let model = match r.model.as_str() {
-        "regions" => WarModel::Regions,
-        "fields" => WarModel::Fields,
-        m => return rule(format!("war {}: unknown model {m:?}", r.war)),
-    };
+    // Wars of the region model (before W880) do not exist since the campaign
+    // restart with 0.10.0 (new database); the column keeps its CHECK.
+    if r.model != "fields" {
+        return rule(format!("war {}: model {:?} is not supported", r.war, r.model));
+    }
     let decided = match (r.decided_side, r.decided_turn_end, r.decided_week, r.decided_season, r.decided_round, r.decided_turn)
     {
         (Some(s), Some(turn_end), Some(week), Some(season), Some(round), Some(turn)) => {
@@ -270,7 +247,7 @@ fn decode_war(r: WarDbRow) -> Result<WarRow, MetaError> {
         }
         _ => None,
     };
-    Ok(WarRow { war: r.war, started_at: r.started_at, ended_at: r.ended_at, winner: opt_side(r.winner)?, model, decided })
+    Ok(WarRow { war: r.war, started_at: r.started_at, ended_at: r.ended_at, winner: opt_side(r.winner)?, decided })
 }
 
 /// The newest war (locked when `lock`).
@@ -464,8 +441,8 @@ pub async fn owners(c: &mut PgConnection, war: i32) -> Result<Vec<Owner>, MetaEr
 }
 
 const TURN_COLS: &str = "turn_end, war, week, season, round, turn, hsd_won, hsd_possible, prf_won, prf_possible, \
-     rb_won, rb_possible, hsd_points, prf_points, rb_points, placement, change_region, change_from, change_to, \
-     change_hq, war_won, battles, decided_at, fields_due, frozen, war_ended";
+     rb_won, rb_possible, hsd_points, prf_points, rb_points, placement, war_won, \
+     battles, decided_at, fields_due, frozen, war_ended";
 
 #[derive(sqlx::FromRow)]
 struct TurnRow {
@@ -485,10 +462,6 @@ struct TurnRow {
     prf_points: i64,
     rb_points: i64,
     placement: Vec<String>,
-    change_region: Option<String>,
-    change_from: Option<String>,
-    change_to: Option<String>,
-    change_hq: bool,
     war_won: bool,
     battles: i32,
     decided_at: DateTime<Utc>,
@@ -498,17 +471,7 @@ struct TurnRow {
 }
 
 fn decode_turn(r: TurnRow) -> Result<DecidedTurn, MetaError> {
-    let map = MetaMap::hai_shi_dao();
     let q = |w, p| Quota::new(w, p).map_err(MetaError::Rule);
-    let change = match (r.change_region, r.change_to) {
-        (Some(region), Some(to)) => Some(Change {
-            region: map.index(&region).map_or_else(|| rule(format!("unknown region {region:?}")), Ok)?,
-            from: opt_side(r.change_from)?,
-            to: side_index(&to)?,
-            hq: r.change_hq,
-        }),
-        _ => None,
-    };
     Ok(DecidedTurn {
         turn_end: r.turn_end,
         war: r.war,
@@ -521,7 +484,6 @@ fn decode_turn(r: TurnRow) -> Result<DecidedTurn, MetaError> {
             points: [r.hsd_points, r.prf_points, r.rb_points],
         },
         rank: r.placement.iter().map(|s| side_index(s)).collect::<Result<_, _>>()?,
-        change,
         k: r.fields_due,
         takes: Vec::new(),
         war_won: r.war_won,
@@ -565,15 +527,12 @@ pub async fn turns_of(c: &mut PgConnection, war: i32) -> Result<Vec<DecidedTurn>
 }
 
 /// The board after each decided turn of one war, from the start board:
-/// region changes (region model) and fields taken (field model) replayed.
+/// the fields taken replayed.
 pub fn boards_after(map: &MetaMap, turns: &[DecidedTurn]) -> Vec<Board> {
     let mut b = Board::start(map);
     turns
         .iter()
         .map(|t| {
-            if let Some(c) = &t.change {
-                b.apply_change(c);
-            }
             for tk in &t.takes {
                 b.apply(tk);
             }
@@ -832,8 +791,7 @@ async fn decide_turn(
 
 /// Island memory: store the played sectors (winner) of every decided turn of
 /// season `season` that has none yet (`meta.turn.sectors`), from `wartide`.
-/// The turn just decided, and after W880's migration the earlier turns of
-/// the running season. Idempotent.
+/// Normally only the turn just decided. Idempotent.
 async fn record_sectors(c: &mut PgConnection, season: i16, map_base: i16) -> Result<(), MetaError> {
     let todo: Vec<(DateTime<Utc>, i16, i16)> =
         sqlx::query_as("SELECT turn_end, round, turn FROM meta.turn WHERE season = $1 AND NOT sectors ORDER BY turn_end")

@@ -7,8 +7,7 @@
 //! operation is its place among the rounds the war has seen
 //! ([`Operations`]: the distinct (season, round) of `meta.turn` in order,
 //! plus the running round), so it needs no input and no storage of its own,
-//! rounds played before W880 count, and a season reset does not start the
-//! list over. The test campaign gets the same list. The number is also the
+//! and a season reset does not start the list over. The test campaign gets the same list. The number is also the
 //! landing counter of the island memory ("the 9th landing on Hai Shi Dao").
 //!
 //! After Z the list starts over with a Roman numeral: operation 27 is

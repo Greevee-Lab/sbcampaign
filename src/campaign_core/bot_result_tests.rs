@@ -983,7 +983,6 @@ async fn db_time_lapse_two_rounds_war_awards_supply_bots() {
         let ords = meta_store::round_orders(map, &all[..all.len() - 1], &board, d.season, d.round);
         let out = play_turn(map, &board, decided, d.turn, &d.score, &ords);
         assert_eq!((d.k, &d.takes, d.frozen, d.war_ended), (out.k, &out.takes, out.frozen, out.ends_war), "turn {k}");
-        assert_eq!(d.change, None);
         assert_eq!(d.war_won, out.decided.is_some());
         decided = decided.or(out.decided);
         board = out.board_after.clone();

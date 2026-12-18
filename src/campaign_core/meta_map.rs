@@ -45,10 +45,6 @@
 //!   The war **ends with the round** (after its turn 8); the next round starts
 //!   the next war on the start board. A balanced war has no end.
 //! - Only glory: nothing here changes money, VTs or prices.
-//!
-//! Before W880 a turn moved whole regions (`Change`); decided turns of that
-//! time are kept as they are and replayed as "the region goes to the winner
-//! with all its fields" ([`Board::apply_change`]).
 
 use serde::Deserialize;
 use std::{cmp::Ordering, sync::OnceLock};
@@ -402,13 +398,6 @@ impl Board {
         (after != before).then_some((before, after))
     }
 
-    /// A decided turn of the region model (before W880): the region goes to
-    /// the winner with all its fields.
-    pub fn apply_change(&mut self, c: &Change) {
-        self.fields[c.region] = Fields::all(Some(c.to), FIELDS_PER_REGION);
-        self.owners[c.region] = Some(c.to);
-    }
-
     /// Neighbours of `region` owned by `side`.
     fn border(&self, map: &MetaMap, region: usize, side: usize) -> usize {
         map.border(&self.owners, region, side)
@@ -687,19 +676,6 @@ pub fn stakes(orders: &[Order], board: &Board, turn: i16) -> Vec<Stake> {
 /// Round and turn after (round, turn).
 pub fn next_turn(round: i16, turn: i16) -> (i16, i16) {
     if turn < TURNS_PER_ROUND { (round, turn + 1) } else { (round + 1, 1) }
-}
-
-// ---- Region model (before W880) ---------------------------------------------
-
-/// A whole region that changed owner in a turn of the region model (decided
-/// turns before W880; kept for the history).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Change {
-    pub region: usize,
-    pub from: Owner,
-    pub to: usize,
-    /// The HQ of `from` fell: that side was out of the war.
-    pub hq: bool,
 }
 
 // ---- Zones of the strategic board (W880) --------------------------------------

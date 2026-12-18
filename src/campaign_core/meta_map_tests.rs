@@ -456,14 +456,6 @@ fn meta_map_turn_options_list_k_max_and_the_deciding_k() {
 }
 
 #[test]
-fn meta_map_legacy_change_moves_the_whole_region() {
-    let mut b = Board::start(map());
-    b.apply_change(&Change { region: r("zhong-huan-plains"), from: None, to: PRF, hq: false });
-    assert_eq!(b.fields[r("zhong-huan-plains")], Fields::all(Some(PRF), FIELDS_PER_REGION));
-    assert_eq!(b.owners[r("zhong-huan-plains")], Some(PRF));
-}
-
-#[test]
 fn meta_board_zones_cover_the_map() {
     let m = map();
     let zb = MetaBoard::get();

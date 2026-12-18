@@ -118,8 +118,8 @@ pub struct PilotTurn {
 
 /// The share of one pilot's turn in the war sums (W880 addendum 8): the
 /// leaderboard rows of the three sides only, as the war step always summed
-/// them. `meta.war_pilot` = legacy base + the shares of the war's stored
-/// turns ([`war_sums`]).
+/// them. `meta.war_pilot` = the shares of the war's stored turns
+/// ([`war_sums`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WarShare {
     /// The side of the pilot's highest map among the three sides' rows.
@@ -388,11 +388,10 @@ async fn mark_annulled(c: &mut PgConnection, end: DateTime<Utc>, round: i16, tur
 }
 
 /// Set the war sums of `players` in war `war` again (W880 addendum 8, review
-/// N7): `meta.war_pilot` = the legacy base (`meta.war_pilot_legacy`, turns
-/// decided before addendum 8 whose pilots are not stored) + the war shares
-/// of the war's stored turns (`meta.turn_pilot.war_sums`); the side of the
-/// latest stored turn with a share, else of the base. A pilot with neither
-/// is removed. Absolute, so idempotent; rows in the order of the players.
+/// N7): `meta.war_pilot` = the war shares of the war's stored turns
+/// (`meta.turn_pilot.war_sums`), the side of the latest stored turn with a
+/// share. A pilot without a share is removed. Absolute, so idempotent; rows
+/// in the order of the players.
 pub async fn war_sums(c: &mut PgConnection, war: i32, players: &[Uuid]) -> Result<(), sqlx::Error> {
     if players.is_empty() {
         return Ok(());
@@ -412,14 +411,8 @@ pub async fn war_sums(c: &mut PgConnection, war: i32, players: &[Uuid]) -> Resul
              GROUP BY p.player
          ),
          v AS (
-             SELECT x.player, coalesce(s.side, b.side) AS side,
-                    coalesce(s.points, 0) + coalesce(b.points, 0) AS points,
-                    coalesce(s.kills, 0) + coalesce(b.kills, 0) AS kills,
-                    coalesce(s.deaths, 0) + coalesce(b.deaths, 0) AS deaths,
-                    coalesce(s.wins, 0) + coalesce(b.wins, 0) AS wins,
-                    coalesce(s.sorties, 0) + coalesce(b.sorties, 0) AS sorties
+             SELECT x.player, s.side, s.points, s.kills, s.deaths, s.wins, s.sorties
              FROM x LEFT JOIN s ON s.player = x.player
-             LEFT JOIN meta.war_pilot_legacy b ON b.war = $1 AND b.player = x.player
          ),
          gone AS (
              DELETE FROM meta.war_pilot w USING v
@@ -446,8 +439,7 @@ pub async fn war_sums(c: &mut PgConnection, war: i32, players: &[Uuid]) -> Resul
 /// after a season reset the old season's R1T1 is not the new one's, the
 /// result ids start over). The one filter of [`record`], [`finalize`] and
 /// [`refresh_annulled`] (W902): `meta.turn` as `t`, `$1` = season, `$2` =
-/// start (`deploy/check_w880_legacy.sql` counts the turns of the last
-/// season outside it, expected 0).
+/// start.
 pub(crate) const RUNNING_TURNS: &str = "t.season = $1 AND ($2::timestamptz IS NULL OR t.turn_end > $2)";
 
 /// Review N5/N6 (W880 addendum 7), N7 (addendum 8): results annulled after
