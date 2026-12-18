@@ -31,7 +31,7 @@ use crate::{
     core_api::{
         ResolvedIdentity,
         ext::{
-            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanSide,
+            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanAnswer, PlanSide,
             SideActivity, SideCounts, SideFaction,
         },
         profile::StoreError,
@@ -169,11 +169,11 @@ pub const SIDE_COUNTS_CACHE_SECS: u64 = 45;
 pub type SideCountsCache = std::sync::Arc<tokio::sync::Mutex<Option<(Instant, Option<SideCounts>)>>>;
 
 impl ExtCore for SbCampaignCore {
-    async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest) -> Result<Option<BotPlan>, StoreError> {
+    async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest) -> Result<PlanAnswer, StoreError> {
         if !self.checks().rules.enabled {
-            return Ok(None);
+            return Ok(PlanAnswer::Fallback);
         }
-        let Some(plan_req) = plan_request(host, req) else { return Ok(None) };
+        let Some(plan_req) = plan_request(host, req) else { return Ok(PlanAnswer::Fallback) };
         let link = bot_plan::PlanLink { request_key: request_key(host.player_id, req.map, &plan_req), map: i16::from(req.map) };
         match bot_plan::bot_plan_linked(
             self.pool(),
@@ -185,12 +185,14 @@ impl ExtCore for SbCampaignCore {
         )
         .await
         {
-            Ok(p) => Ok(wire_plan(&p)),
+            Ok(p) => Ok(wire_plan(&p).map_or(PlanAnswer::Fallback, PlanAnswer::Plan)),
             Err(bot_plan::BotPlanError::Db(e)) => Err(StoreError::Storage(e)),
+            // W923: the campaign does not fill with bots (admin page).
+            Err(bot_plan::BotPlanError::BotFillOff) => Ok(PlanAnswer::NoBots),
             Err(e) => {
                 // A lobby the plan module does not plan (size, turn): the host's fallback.
                 let _ = systemd_log!(6, "ext: no bot plan: {}", e);
-                Ok(None)
+                Ok(PlanAnswer::Fallback)
             }
         }
     }

@@ -37,6 +37,7 @@ pub mod command;
 pub mod service;
 
 // Fork additions (steelcore): core boundary, its implementation, sign-in tickets.
+pub mod admin_http;
 pub mod campaign_core;
 pub mod core_api;
 pub mod gateway_steelbound;
@@ -266,6 +267,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fork: Steelbound gateway (TLS + ticket), only if [gateway_steelbound] is configured.
     let gateway_handle = gateway_steelbound::start(
         &root_config,
+        std::sync::Arc::new(campaign_core::SbCampaignCore::new(get_pool().clone(), core_pool.clone())),
+        cancel_token.clone(),
+    )
+    .await?;
+
+    // Fork (W923): admin page, only if [admin] is configured (loopback only, token file).
+    let admin_handle = admin_http::start(
+        &root_config,
         std::sync::Arc::new(campaign_core::SbCampaignCore::new(get_pool().clone(), core_pool)),
         cancel_token.clone(),
     )
@@ -290,6 +299,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = handle.await;
     }
     if let Some(handle) = gateway_handle {
+        let _ = handle.await;
+    }
+    if let Some(handle) = admin_handle {
         let _ = handle.await;
     }
     return Ok(());

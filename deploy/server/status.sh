@@ -9,6 +9,7 @@
 # protocol ping against the main service (handshake up to the XUID request, no
 # database write), full handshake against the test instance (database round
 # trip), the Steelbound gateways where configured (TLS, pin, ticket required),
+# the admin pages where configured (loopback only, sign-in required),
 # the collected status of steelcore-status.service (database ping) and the age
 # of the newest backup. Prints one line per check and "ok" at the end,
 # or "FAIL" and exits 1.
@@ -87,6 +88,46 @@ check_gateway() {
 }
 check_gateway /etc/steelcore/steelcore.toml "${GATEWAY_PORT:-47100}"
 [ "$state" = active ] && check_gateway /etc/steelcore/steelcore-test.toml "${GATEWAY_TEST_PORT:-47103}"
+
+# W923 admin page, where configured: listener on loopback only, the sign-in
+# page answers, and without a session the overview only redirects to it (no
+# data). Never signs in (the token stays in its file).
+check_admin() {
+  local config=$1 addr port listen codes
+  [ -r "$config" ] || { info "admin: $config not readable, skipped"; return; }
+  grep -q '^\[admin\]' "$config" || { info "admin: not configured in $(basename "$config")"; return; }
+  addr=$(sed -n '/^\[admin\]/,/^\[/{s/^listen *= *"\(.*\)".*/\1/p}' "$config" | head -n1)
+  port=${addr##*:}
+  [[ "$port" =~ ^[0-9]+$ ]] || { fail "admin: no listen port in $(basename "$config")"; return; }
+  listen=$(ss -Hltn "sport = :$port" | awk '{print $4}')
+  if [ -z "$listen" ]; then
+    fail "admin: no listener on port $port"
+    return
+  elif echo "$listen" | grep -Evq '^(127\.0\.0\.1|\[::1\]):'; then
+    fail "admin: listener on port $port is not loopback only: $(echo $listen)"
+    return
+  fi
+  codes=$(python3 - "$addr" <<'PY' 2>/dev/null
+import http.client, sys
+host, port = sys.argv[1].rsplit(":", 1)
+out = []
+for path in ("/login", "/"):
+    c = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=5)
+    c.request("GET", path)
+    r = c.getresponse()
+    out.append("%d:%s" % (r.status, r.getheader("Location") or ""))
+    c.close()
+print(" ".join(out))
+PY
+)
+  if [ "$codes" = "200: 303:/login" ]; then
+    pass "admin page on port $port: loopback only, sign-in required"
+  else
+    fail "admin page on port $port: unexpected answers ($codes)"
+  fi
+}
+check_admin /etc/steelcore/steelcore.toml
+[ "$state" = active ] && check_admin /etc/steelcore/steelcore-test.toml
 
 if [ -r "$status_file" ]; then
   now=$(date +%s)

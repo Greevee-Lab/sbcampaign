@@ -108,6 +108,10 @@ async fn db_core_survives_season_reset() {
     .await
     .unwrap();
 
+    // W923 (Nachtrag 1): the operator switched bot fill off for this campaign.
+    super::admin_view::set_bot_fill(&pool, false, "reset test").await.unwrap();
+    assert!(!super::bot_plan::bot_fill_enabled(&pool).await.unwrap());
+
     let before = core_fingerprint(&pool).await;
     // W822: the meta war (schema meta) does not depend on the season: a running war with a decided turn.
     super::meta_store::open_war(&mut *pool.acquire().await.unwrap(), chrono::Utc::now()).await.unwrap();
@@ -160,6 +164,9 @@ async fn db_core_survives_season_reset() {
     .await
     .unwrap();
     assert_eq!((shop, refilled), (31, 31));
+    // W923: the new season starts with the defaults: bots fill again.
+    assert!(super::bot_plan::bot_fill_enabled(&pool).await.unwrap(), "bot fill on after the reset");
+    assert_eq!(super::admin_view::bot_fill(&pool).await.unwrap().0, true);
 
     // The core is unchanged, row for row.
     assert_eq!(core_fingerprint(&pool).await, before);

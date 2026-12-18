@@ -105,6 +105,18 @@ pub struct PlanSide {
     pub bot_vts: Vec<u16>,
 }
 
+/// W923: the answer of the core to a plan request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanAnswer {
+    /// The plan (`bot_plan_resp`).
+    Plan(BotPlan),
+    /// No plan for this lobby: the host uses its fallback (error 4).
+    Fallback,
+    /// The campaign does not fill free places with bots (admin page): the
+    /// host starts the battle without bots (error 6).
+    NoBots,
+}
+
 /// `bot_plan_resp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotPlan {
@@ -238,14 +250,16 @@ pub struct SideCounts {
 /// Logic behind the extension channel. `host` is the identity from the
 /// ticket of the connection.
 pub trait ExtCore: Send + Sync + 'static {
-    /// The bot plan for a lobby. `None`: no plan can be made (the host then
-    /// uses its fallback). The plan must match the request: as many VTs per
-    /// side as `bot_slots`, strength 0..=300, VT types below [`VT_TYPES`].
+    /// The bot plan for a lobby. [`PlanAnswer::Fallback`]: no plan can be
+    /// made (the host then uses its fallback); [`PlanAnswer::NoBots`]: the
+    /// campaign does not fill with bots (W923). A plan must match the
+    /// request: as many VTs per side as `bot_slots`, strength 0..=300, VT
+    /// types below [`VT_TYPES`].
     fn bot_plan(
         &self,
         host: &ResolvedIdentity,
         request: &BotPlanRequest,
-    ) -> impl Future<Output = Result<Option<BotPlan>, StoreError>> + Send;
+    ) -> impl Future<Output = Result<PlanAnswer, StoreError>> + Send;
 
     /// Take the result of the bots of one battle.
     fn bot_result(

@@ -57,6 +57,7 @@ of the campaign core of [steelcore](https://github.com/Greevee-Lab/steelcore).
 | Core API `steelcore.v1`: Protobuf contract, gRPC and Connect-JSON bindings on one mutual-TLS listener (`[core_api]`), provider accesses with scopes, rate limit, idempotency keys, write audit; display names (gamertag rules, look-alike check, blocklist, change limit, reservation); identity suspension; `ProfileCore` boundary with PostgreSQL store | `proto/`, `build.rs`, `src/core_api/names.rs`, `src/core_api/profile.rs`, `src/core_api/net/`, `src/campaign_core/profile.rs`, `sql/fork/core_api.sql`, `tools/steelcore-ca.sh`, `tools/core_api_client.py`, `src/main.rs` (start the listener), `Cargo.toml` | no |
 | Sign-in tickets: verification of Ed25519 tickets from an identity provider (signature, issuer, campaign, lifetime, key rotation), `[ticket]` configuration section, shared test vectors from the issuer | `src/ticket/`, `testdata/`, `deploy/config/*.example`, `Cargo.toml` (`ed25519-dalek`) | no |
 | Steelbound gateway: public TLS listener (`[gateway_steelbound]`), prelude with the sign-in ticket, then the unchanged original protocol for the identity from the ticket (reported `qwUserID` ignored); rate limits per source and identity, connection and time limits, plausibility bounds for results, audit row per write, results ledger and annulment per identity; `GatewayCore` boundary; suspended identities refused in `open_session` | `src/gateway_steelbound/`, `src/core_api/gateway.rs`, `src/campaign_core/gateway.rs`, `src/campaign_core/identity.rs`, `sql/fork/gateway.sql`, `sql/fork/gateway_annul.sql`, `deploy/server/annul.sh`, `deploy/units/steelcore-annul.service`, `tools/gateway_client.py`, `tools/gateway-cert.sh`, `src/main.rs` (start the listener) | no |
+| Admin page (W923): loopback-only web page with token sign-in, sessions, CSRF, CSP; pilots, inventory, bot fill switch per campaign (`campaign_option`), extension channel error 6 "no bots" | `src/admin_http/`, `src/core_api/admin.rs`, `src/campaign_core/admin_view.rs`, `src/campaign_core/bot_plan.rs`, `src/core_api/ext.rs`, `src/gateway_steelbound/ext*.rs`, `sql/fork/w923_admin.sql`, `deploy/server/status.sh`, `deploy/config/*.example`, `src/main.rs`, `Cargo.toml` (`getrandom`) | no |
 | Shop catalog: the 31 VT types of the reinforcement shop (faction, cost, limit, turn of release) as a `once` migration with full stock and serials from 1; without it a new pilot cannot buy a VT and MISSION SELECT stays disabled. Upstream fills `shop` with a one-off import from its old database (`sql/shop_migration.sql`) | `sql/fork/shop_catalog.sql`, `sql/fork/migrations.list`, `src/campaign_core/shop_tests.rs` | maybe: a seed file for new installs (see below) |
 | Optional short turns: `[campaign] turn_minutes` (at least 10) replaces the fixed one-week turn and scales the shop drops; at start the running turn is shortened to at most one turn from now. Without the key nothing changes. Meant for the test campaign | `src/campaign_core/turn.rs`, `src/service.rs` (turn length), `src/main.rs` (config field), `deploy/config/steelcore-test.toml.example` | maybe (configurable turn length) |
 | Fix: buying an unlimited VT (`vtstock` NULL) set its stock to 0 (`GREATEST(NULL - n, 0)` is 0 in PostgreSQL), so the VT vanished from every shop until the next restock | `src/command.rs` (`vt_add`) | **yes** (see below) |
@@ -490,7 +491,7 @@ with pin, ticket, identity known), never mixed into the original protocol:
 | `0x84` lobby_key_ack | S→C | `u8` 0 recorded (W920: also for a repeat of the pilot's newest key, which only renews its time) |
 | `0x05` item_roll | C→S | W924: the 16-byte lobby key (as `lobby_key`), sent at the mission end; one roll per pilot and key (W932); refused without a side |
 | `0x85` item_roll_resp | S→C | `u8 hit (0/1), u16 item (0xFFFF without a hit, else 0..29), u8 item tier`; error 4 without `[item_drops]`, 5 refused (`not_claimed`, `too_early`, `settled`, `stale`, `open_roll`, FORK.md "Item drops") |
-| `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused |
+| `0xFF` error | S→C | `u8` 1 malformed, 2 unknown type, 3 rate limited, 4 unavailable, 5 refused, 6 no bots (W923: answer to `bot_plan_req` when the campaign's bot fill is off; the host starts without bots) |
 
 Rules per lobby: 1..3 factions, different per side, humans + bots ≤ 5 per
 side, bots ≤ 9, at least one human, playable VT types (0..31 without 4),
@@ -542,6 +543,11 @@ Core boundary: trait `ExtCore` (`src/core_api/ext.rs`), implemented in
   (`battle_plan.superseded_at`, a superseded plan takes no result until its
   shape is asked again). Plans without a result are deleted after 35 days. A lobby the plan module does not plan (side size,
   turn) is `None`. The gateway checks that a plan matches the request.
+  W923: the answer is `PlanAnswer` (`Plan`, `Fallback` = error 4, `NoBots` =
+  error 6). With bot fill switched off on the admin page the plan module
+  refuses before it reads or stores anything (`BotPlanError::BotFillOff`), also
+  for a shape with an open plan; the audit outcome is `no_bots`. Results of
+  plans made before the switch still count; fallback results never count.
 - `bot_result(host, report) -> BotResultOutcome` (W835, K17): see "Bot
   results (W835, K17)"; without the rules "not counted", nothing stored.
 
@@ -1683,3 +1689,73 @@ Tests: `campaign_core::w832_tests` (categories with small numbers and ties,
 round prizes, carry-over limits and automatic choice, farm brake on battles
 6/7/12/13, JAR only on a win, awards only from scored battles, one round in
 time lapse with the server's hooks).
+
+## Admin page (W923)
+
+A web page for the operator (`src/admin_http/`, `[admin]`): campaign overview,
+pilot list with search, pilot detail with garage, vouchers, supply point
+account, last sorties and audit rows, and the campaign's **bot fill** switch.
+Operation: `deploy/README.md` "Admin page".
+
+- **Boundary:** trait `core_api::admin::AdminStore`, implemented in
+  `campaign_core::admin_view`; the HTTP module has no SQL (rule test). Core
+  tables (display names, Elo, identity suspension) are read with the core
+  pool.
+- **Listener:** only with `[admin]`; `listen` must be a loopback address and
+  `token_file` must exist with mode 0640/0600/0440/0400 and one token of
+  32..256 printable characters, otherwise the service does not start. The
+  server keeps only the SHA-256 of the token.
+- **Sessions:** sign-in once with the token (constant-time compare of
+  digests; failed attempts share one bucket: 5, then one per 12 s, then 429
+  without looking at the token), then a random 256-bit session id in an
+  `HttpOnly; SameSite=Strict; Path=/` cookie (`Secure` and `__Host-` unless
+  `secure_cookie = false`); the server keeps only its digest. Idle 30 min
+  (`idle_minutes`), at most 12 h, at most 8 sessions, all gone on restart.
+- **Requests:** every path except `/login` and `/style.css` needs a session
+  (GET/HEAD 303 to `/login`, others 401, unknown paths alike, so nothing can
+  be probed). `POST /bot-fill` and `POST /logout` need the session's CSRF
+  token; a POST the browser marks as cross-site (`Sec-Fetch-Site`, `Origin:
+  null`) is refused. Bodies up to 4 KiB; forms are parsed strictly (a field
+  twice or a malformed escape refuses the form).
+- **Answers:** server-rendered HTML without script; CSP `default-src 'none';
+  style-src 'self'; img-src 'none'; form-action 'self'; frame-ancestors 'none';
+  base-uri 'none'`, `X-Frame-Options: DENY`, `Cache-Control: no-store`,
+  `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
+  `Cross-Origin-Opener-Policy`/`-Resource-Policy: same-origin`. Every value
+  from the database is HTML-escaped (control characters become U+FFFD,
+  invisible format characters such as direction overrides and zero-width
+  characters are shown as `[U+XXXX]`, Nachtrag 1, so one name cannot pass
+  for another). Never shown: tickets, keys, tokens, IP addresses.
+- **Connections (Nachtrag 1, review W926):** own accept loop
+  (`admin_http::serve`, HTTP/1.1): at most 16 connections at once (more are
+  closed right after the accept), request headers within 10 s (hyper timer,
+  also between requests of a kept-alive connection), 120 s per connection at
+  most, all closed on shutdown. Refused sign-ins and refused connections are
+  logged at most once a minute with a count (`LogGate`). The units set
+  `LimitNOFILE=4096`.
+- **Bot fill:** `campaign_option.bot_fill` (`sql/fork/w923_admin.sql`, one
+  row, default on = the behaviour before W923). The switch asks for a
+  confirmation, then writes the option and one audit row in one transaction
+  (`audit_log`: source `admin-page`, action `admin_bot_fill`, outcome `ok` or
+  `unchanged`, detail `<admin session n (sign-in time)>: bot fill old -> new`).
+  It applies to the next plan request (`bot_plan_linked` reads it first);
+  plans already made keep counting. The option lives in the campaign part: a
+  season reset (or a campaign restart with a new database) starts with bot
+  fill on.
+- **Client (Steelbound 0.10.0):** error 6 empties the host's bot list, stops
+  the lobby fill to 3 against 3 and reports no bot result; after a "no bots"
+  answer a later fallback reason (timeout, channel, rate limit) also sets no
+  bots until the next plan arrives. Error 6 counts only with the id and
+  version of the request.
+
+Tests: `admin_http::tests` (loopback only, token file rules and start,
+401/303 on every path, wrong token and the bucket, CSRF missing/wrong/of
+another session/cross-site, confirmation, escaping of a hostile gamertag,
+session limit, body limit; Nachtrag 1: connection limit, header and
+connection timeout, cancel, log gate, sign-in flood, invisible characters),
+`campaign_core::w923_tests` (migration twice,
+switch with audit rows and its effect on `bot_plan`, pilot search and detail
+with inventory), `ext_tests::db_w923_bot_fill_off_answers_no_bots` (error 6
+through the gateway, nothing stored, audit `no_bots`, a plan made before the
+switch still counts), `reset_tests::db_core_survives_season_reset` (Nachtrag 1:
+bot fill off, season reset, on again).

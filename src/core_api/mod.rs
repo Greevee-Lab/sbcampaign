@@ -22,6 +22,7 @@
 
 #![allow(dead_code)] // Called by the Steelbound gateway, which is the next step.
 
+pub mod admin;
 pub mod dispatch;
 pub mod ext;
 pub mod gateway;
