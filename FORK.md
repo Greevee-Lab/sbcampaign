@@ -1460,25 +1460,48 @@ for them; the campaign server only admits the current client).
   `FUN_000E5840`) is changed by the trade objects of kind 1 like the items
   (`FUN_00109610` clears given VTs, `FUN_00109680` puts each received VT
   into the first free slot). At TradeUserInfo the server takes as received
-  every VT in a side's traded record that is neither in its stored record
-  nor in its garage - the honest receiver's game puts it there, the cheating
-  side cannot hide the VT it offers. With a VT part the VT rules are checked
+  every VT that occurs in a side's traded record more often than in its
+  garage, duplicates included (W935 Nachtrag 3, N1: the stored record is not
+  consulted any more - a VT carrying the id of one there, e.g. one handed
+  over by market or hangar since the last save, hid the VT part). The honest
+  receiver's game puts a received VT there; a VT the game lists but the
+  garage no longer holds counts as received too, which can only refuse. With a VT part the VT rules are checked
   at once (Steelbound rules: VT for VT, values, hangars, ownership; without
   them ownership) and a refusal refuses the whole trade before anything is
   stored; otherwise the pilot part is **held** with the token and booked in
   TradeVT's transaction together with the VTs. If TradeVT is refused or does
   not come (the partner stays away), nothing is stored. Without a VT part the
-  pilot part is booked at once, and a TradeVT moving VTs on that token is
-  refused (`vt_after_pilot_part`). Items or supply points given by a side
+  pilot part is booked at once when no side gives items or supply points.
+  When a side gives some, it is **deferred** (W935 Nachtrag 3, N1): a VT
+  part can stay unseen when the giving side also gives a VT and "receives"
+  one with the same id while the other side hides the VT it receives (the
+  giving side's list is unchanged). The game sends TradeVT right after the
+  answer to TradeUserInfo, so the pilot part waits 5 s (`TRADE_DEFER`): a
+  TradeVT of a party in that time decides it like a held part (booked whole
+  with the VTs, or nothing); without one it is booked on its own. Every
+  other command of the two parties waits for that decision
+  (`trade_deferred_wait`, at most the 5 s plus the booking). A TradeVT moving
+  VTs after a pilot part booked on its own is refused
+  (`vt_after_pilot_part`). A swap that moves one VT id both ways is refused
+  (ids are unique, an honest swap never does; moved one after the other it
+  would return to its owner). Items or supply points given by a side
   whose VT list is full are refused (`vt_list_full`; a VT in return would
   find no slot and could not be seen).
 - *The client.* The game takes the pilot part over after TradeUserInfo
   status 0. The Steelbound client keeps a copy of the pilot from before and
   writes it back when TradeVT is then refused (status 1), so the game's
   pilot matches the server's stored one again.
-- *Test timing.* `SBCAMPAIGN_TEST_TRADE_WAIT_MS` (wait of the first side) and
-  `SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS` (delay before the booking) force the
-  race on a test instance. W935 Nachtrag 2: they exist only in a **test
+- *Disagreements and late commands (W935 Nachtrag 3).* Two TradeVT lists
+  that disagree (`swap_mismatch`) are answered in-band on both sides (N3):
+  the side sending first can lie as well as the second, so neither is
+  blamed. A list broken on its own (a VT twice, too many) still rejects its
+  sender. A party's command on an expired token with nothing booked on it
+  is answered in-band (`token_expired`, K2); a token already swept away
+  cannot be told from a forged one and still rejects.
+- *Test timing.* `SBCAMPAIGN_TEST_TRADE_WAIT_MS` (wait of the first side),
+  `SBCAMPAIGN_TEST_TRADE_APPLY_DELAY_MS` (delay before the booking) and
+  `SBCAMPAIGN_TEST_TRADE_DEFER_MS` (wait of a deferred pilot part, W935
+  Nachtrag 3) force the races on a test instance. W935 Nachtrag 2: they exist only in a **test
   build** (Cargo feature `test-hooks`, `cargo build --release
   --no-default-features --features test-hooks`); a release build neither
   reads them nor contains their names. A test build logs "TEST BUILD" at
@@ -1493,7 +1516,11 @@ W941: `w941_violation_rejects_only_its_author`, `w941_pilot_vt_list`,
 with an accomplice, a refused one-sided claim, a token used twice, a trade
 with oneself; W941: `db_w941_timeout_race_reports_the_booking`,
 `db_w941_partner_violation_rejects_only_the_partner`,
-`db_w941_trade_whole_or_nothing`). Verified with two game clients
+`db_w941_trade_whole_or_nothing`; W935 Nachtrag 3:
+`w935_n1_vt_part_not_hidden_by_stored_serial`,
+`w935_k2_expired_token_in_band_when_nothing_booked`,
+`w935_swap_same_vt_both_ways_refused`, `db_w935_n1_vt_part_cannot_hide`,
+`db_w935_n3_swap_mismatch_both_stay`). Verified with two game clients
 against a local instance: a Vitzh traded for a Decider ("Trade successful."),
 both VTs moved with their faction, two audit rows each for TradeUserInfo and
 TradeVT.
@@ -1515,7 +1542,7 @@ sortied VTs too (they come back):
 | AwardClaim with a VT | status 1 like an invalid claim, the award stays open for a claim after a slot is free |
 | TradeUserInfo/TradeVT (`hangar::swap_slots`, rules via `swap_check`) | in-band refusal `garage_full` (status 1, nothing stored); a side over 60 from before may still trade as long as its list does not grow |
 | Trade market, hangar offers | one against one on one side: the count does not change |
-| Carry-over | empty garages, at most 1 prize + `MAX_GEN1` + `MAX_GEN2` (compile-time check) |
+| Carry-over | empty garages, at most 1 prize + `MAX_GEN1` + `MAX_GEN2` (compile-time check); the choice (open until the end of turn 1, also after purchases) checks the 60 per side too (W935 Nachtrag 3, K1: `ChooseError::Hangar`, the automatic choice drops picks until they fit) |
 
 `VtOwned` lists 60 at most (ordered by type and serial) and logs a garage over
 the bound. Every check runs under the pilot's lock (`hangar::lock_pilot`);

@@ -47,6 +47,16 @@ async fn newest_vt(pool: &sqlx::PgPool, xuid: Uuid) -> (u16, u32) {
     (t as u16, s as u32)
 }
 
+/// A pilot's garage (type, serial).
+async fn garage_of(pool: &sqlx::PgPool, xuid: Uuid) -> Vec<(u16, u32)> {
+    let rows: Vec<(i16, i64)> = sqlx::query_as("SELECT \"type\", \"serial\" FROM garage WHERE xuid = $1 ORDER BY \"serial\"")
+        .bind(xuid)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    rows.into_iter().map(|(t, s)| (t as u16, s as u32)).collect()
+}
+
 /// W935: a TradeVT answered with the refusal status (nothing moved, no list).
 fn refused_vt(r: &Result<TxCommand, ClientError>) -> bool {
     matches!(r, Ok(TxCommand::TradeVT { status: TRADE_REFUSED, vt_list, .. }) if vt_list.is_empty())
@@ -110,13 +120,13 @@ async fn trade_swaps_owned_vts_and_refuses_theft() {
     assert_eq!(owner(&pool, vt_a).await, Some(b.xuid), "rolled back");
 
     // A one-sided claim (upstream accepted it): A claims B's VT, B agrees to nothing in return - swap mismatch.
-    // W941 S1: the side arriving with the contradicting list (B, later) is rejected, A stays (in-band).
+    // W935 Nachtrag 3 (N3): nobody to blame, both answered in-band.
     let token = token_of(core.create_trade_token(&mut a, "TradePrf".into()).await.unwrap());
     let (ra, rb) = tokio::join!(
         core.trade_vts(&mut a, token, "TradePrf".into(), entry(vt_a), vec![]),
         later(200, core.trade_vts(&mut b, token, "TradeHsd".into(), vec![], vec![])),
     );
-    assert!(refused_vt(&ra) && rb.is_err());
+    assert!(refused_vt(&ra) && refused_vt(&rb));
     assert_eq!(owner(&pool, vt_a).await, Some(b.xuid));
 
     // Nobody can trade with oneself, and a stranger cannot use someone else's token.
@@ -201,6 +211,10 @@ fn vt_status(r: &Result<TxCommand, ClientError>) -> Option<u8> {
     }
 }
 
+fn defer(token: u32, ms: u64) {
+    crate::command::TRADE_TEST_DEFER.lock().unwrap().insert(token, std::time::Duration::from_millis(ms));
+}
+
 fn timing(token: u32, wait_ms: u64, delay_ms: u64) {
     use std::time::Duration;
     crate::command::TRADE_TEST_TIMING
@@ -276,7 +290,9 @@ async fn partner_violation_rejects_only_the_partner() {
         core.trade_vts(&mut a, token, "W941VioB".into(), vec![], entry(vt_a)),
         later(200, core.trade_vts(&mut b, token, "W941HonA".into(), entry((vt_a.0, vt_a.1 + 1)), vec![])),
     );
-    assert!(rb.is_err(), "the violating side is rejected");
+    // W935 Nachtrag 3 (N3): a disagreement cannot be blamed on one side,
+    // both are answered in-band.
+    assert_eq!(vt_status(&rb), Some(TRADE_REFUSED));
     assert_eq!(vt_status(&ra), Some(TRADE_REFUSED), "the honest side stays");
     assert_eq!(owner(&pool, vt_a).await, Some(a.xuid));
 
@@ -359,17 +375,43 @@ async fn trade_whole_or_nothing() {
     assert_eq!(stored(&pool, b.xuid).await, b1.to_vec());
     assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
 
-    // 4. A pure item trade (no VT in the records) is booked at once; a TradeVT
-    //    moving VTs on the same token afterwards is refused.
-    let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
+    // 4. A pure item trade (no VT in the records, B gives an item): W935
+    //    Nachtrag 3 keeps it until no TradeVT came; a TradeVT moving VTs in
+    //    that time decides it whole (here refused: A gives a VT it does not own).
     let a2 = record("W941MixA", &[vt_b], 1); // B gives A one item back
     let b2 = record("W941MixB", &[], 2);
+    let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
+    defer(token, 1500);
     let (ra, rb) = tokio::join!(
         core.trade_pilot(&mut a, "W941MixB".into(), token, a2),
         later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b2)),
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
-    assert_eq!(stored(&pool, a.xuid).await, a2.to_vec(), "booked at once");
+    assert_eq!(stored(&pool, a.xuid).await, a1.to_vec(), "kept, not booked yet");
+    let (ra, rb) = tokio::join!(
+        core.trade_vts(&mut a, token, "W941MixB".into(), vec![], entry(fake)),
+        later(100, core.trade_vts(&mut b, token, "W941MixA".into(), entry(fake), vec![])),
+    );
+    assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
+    crate::command::trade_deferred_wait(a.xuid).await;
+    assert_eq!(stored(&pool, a.xuid).await, a1.to_vec(), "whole or nothing: nothing booked");
+    assert_eq!(stored(&pool, b.xuid).await, b1.to_vec());
+    assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
+
+    //    Without a TradeVT it is booked once the time is up; the parties'
+    //    next commands wait for that; a TradeVT moving VTs afterwards is refused.
+    let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
+    defer(token, 400);
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W941MixB".into(), token, a2),
+        later(100, core.trade_pilot(&mut b, "W941MixA".into(), token, b2)),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
+    let t0 = std::time::Instant::now();
+    crate::command::trade_deferred_wait(b.xuid).await;
+    assert!(t0.elapsed() >= std::time::Duration::from_millis(250), "the next command waited");
+    assert_eq!(stored(&pool, a.xuid).await, a2.to_vec(), "booked after the wait");
+    assert_eq!(stored(&pool, b.xuid).await, b2.to_vec());
     let (ra, rb) = tokio::join!(
         core.trade_vts(&mut a, token, "W941MixB".into(), vec![], entry(vt_b)),
         later(100, core.trade_vts(&mut b, token, "W941MixA".into(), entry(vt_b), vec![])),
@@ -378,7 +420,13 @@ async fn trade_whole_or_nothing() {
     assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
 
     // 5. A full VT list (no slot for a VT in return) on a side giving items: refused whole.
-    let full: Vec<(u16, u32)> = (0..60).map(|i| (1, 0x7000 + i)).collect();
+    sqlx::query("INSERT INTO garage (\"type\", \"serial\", xuid, faction) SELECT 4, 2034761728 + g, $1, 'hsd'::faction FROM generate_series(0, 59) g")
+        .bind(b.xuid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let full: Vec<(u16, u32)> = garage_of(&pool, b.xuid).await;
+    assert_eq!(full.len(), 60);
     let b_full = record("W941MixB", &full, 2);
     store(&pool, b.xuid, &b_full).await;
     let token = token_of(core.create_trade_token(&mut a, "W941MixB".into()).await.unwrap());
@@ -388,4 +436,153 @@ async fn trade_whole_or_nothing() {
     );
     assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
     assert_eq!(stored(&pool, b.xuid).await, b_full.to_vec());
+}
+
+// ---- W935 Nachtrag 3 (review W943) -------------------------------------------
+
+/// N1: a VT part must not hide behind a serial the victim's stored record or
+/// garage holds. A cheater (B) offers a VT with the id of a VT of the victim
+/// (A) for A's items; nothing may be booked, both stay in the session.
+#[test]
+fn db_w935_n1_vt_part_cannot_hide() {
+    globals_runtime().block_on(vt_part_cannot_hide());
+}
+
+async fn vt_part_cannot_hide() {
+    let Some(pool) = global_pool().await else { return };
+    let core = test_core(&pool).await;
+    let mut a = pilot(&core, 9351, "W935N1A", Faction::Hsd).await;
+    let mut b = pilot(&core, 9352, "W935N1B", Faction::Hsd).await;
+    let mut c = pilot(&core, 9353, "W935N1C", Faction::Hsd).await;
+    core.add_vts(&mut a, vec![0]).await.unwrap();
+    let vt_a = newest_vt(&pool, a.xuid).await;
+    core.add_vts(&mut b, vec![0]).await.unwrap();
+    let vt_b = newest_vt(&pool, b.xuid).await;
+    core.add_vts(&mut c, vec![0]).await.unwrap();
+    let vt_x = newest_vt(&pool, c.xuid).await;
+    let entry = |vt: (u16, u32)| vec![VTEntry::new(vt.0, vt.1)];
+    // Stored: A holds 3 of item 4 and its VT, plus vt_x handed over by
+    // market/hangar since its last save (now C's); B its VT.
+    let a0 = record("W935N1A", &[vt_a, vt_x], 3);
+    let b0 = record("W935N1B", &[vt_b], 0);
+    store(&pool, a.xuid, &a0).await;
+    store(&pool, b.xuid, &b0).await;
+    let (ax, bx, cx) = (a.xuid, b.xuid, c.xuid);
+    let unchanged = || async {
+        assert_eq!(stored(&pool, ax).await, a0.to_vec(), "nothing stored for A");
+        assert_eq!(stored(&pool, bx).await, b0.to_vec(), "nothing stored for B");
+        assert_eq!(owner(&pool, vt_a).await, Some(ax));
+        assert_eq!(owner(&pool, vt_b).await, Some(bx));
+        assert_eq!(owner(&pool, vt_x).await, Some(cx));
+    };
+
+    // 1. W943's attack: B "gives" a VT with the id of vt_x (in A's stored
+    //    record, no longer A's): A's game lists it as received. Seen, refused
+    //    whole at TradeUserInfo (B does not own it).
+    let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a, vt_x], 0)),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
+    unchanged().await;
+
+    // 2. B "gives" a VT with the id of A's own vt_a, A keeps vt_a: A's list
+    //    holds it twice, the second is received. Refused whole.
+    let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a, vt_a], 0)),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)));
+    unchanged().await;
+
+    // 3. A offers vt_a + items, B "gives" a VT with the id of vt_a and hides
+    //    vt_a in its own record: A's list is unchanged (given and "received"
+    //    the same id), no VT part visible. Kept; A's TradeVT decides it:
+    //    the same VT both ways is refused, nothing booked.
+    let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+    defer(token, 1500);
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0)),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)), "kept, answered");
+    let (ra, rb) = tokio::join!(
+        core.trade_vts(&mut a, token, "W935N1B".into(), entry(vt_a), entry(vt_a)),
+        later(100, core.trade_vts(&mut b, token, "W935N1A".into(), entry(vt_a), entry(vt_a))),
+    );
+    assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "both stay");
+    crate::command::trade_deferred_wait(a.xuid).await;
+    unchanged().await;
+
+    //    The same, B never sends TradeVT: A's TradeVT times out, the kept
+    //    pilot part is never booked (also not after the wait).
+    let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+    defer(token, 800);
+    timing(token, 300, 0);
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W935N1B".into(), token, record("W935N1A", &[vt_a], 0)),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, record("W935N1B", &[vt_b], 3))),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
+    let ra = core.trade_vts(&mut a, token, "W935N1B".into(), entry(vt_a), entry(vt_a)).await;
+    assert_eq!(vt_status(&ra), Some(TRADE_REFUSED));
+    crate::command::trade_deferred_wait(b.xuid).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    unchanged().await;
+
+    // 4. An honest VT for VT plus items afterwards is still booked whole.
+    let token = token_of(core.create_trade_token(&mut a, "W935N1B".into()).await.unwrap());
+    let a1 = record("W935N1A", &[vt_b], 0);
+    let b1 = record("W935N1B", &[vt_a], 3);
+    let (ra, rb) = tokio::join!(
+        core.trade_pilot(&mut a, "W935N1B".into(), token, a1),
+        later(100, core.trade_pilot(&mut b, "W935N1A".into(), token, b1)),
+    );
+    assert_eq!((ui_status(&ra), ui_status(&rb)), (Some(0), Some(0)));
+    let (ra, rb) = tokio::join!(
+        core.trade_vts(&mut a, token, "W935N1B".into(), entry(vt_b), entry(vt_a)),
+        later(100, core.trade_vts(&mut b, token, "W935N1A".into(), entry(vt_a), entry(vt_b))),
+    );
+    assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(0), Some(0)));
+    assert_eq!(stored(&pool, a.xuid).await, a1.to_vec());
+    assert_eq!(stored(&pool, b.xuid).await, b1.to_vec());
+    assert_eq!(owner(&pool, vt_a).await, Some(b.xuid));
+    assert_eq!(owner(&pool, vt_b).await, Some(a.xuid));
+}
+
+/// N3: a swap the two lists disagree on is answered in-band on both sides,
+/// whoever sent first.
+#[test]
+fn db_w935_n3_swap_mismatch_both_stay() {
+    globals_runtime().block_on(swap_mismatch_both_stay());
+}
+
+async fn swap_mismatch_both_stay() {
+    let Some(pool) = global_pool().await else { return };
+    let core = test_core(&pool).await;
+    let mut a = pilot(&core, 9354, "W935N3A", Faction::Hsd).await;
+    let mut b = pilot(&core, 9355, "W935N3B", Faction::Prf).await;
+    core.add_vts(&mut a, vec![0]).await.unwrap();
+    let vt_a = newest_vt(&pool, a.xuid).await;
+    let entry = |vt: (u16, u32)| vec![VTEntry::new(vt.0, vt.1)];
+    // The cheater (B) sends first with a wrong list, the honest A second.
+    for (first_b, label) in [(true, "cheater first"), (false, "honest first")] {
+        let token = token_of(core.create_trade_token(&mut a, "W935N3B".into()).await.unwrap());
+        let wrong = entry((vt_a.0, vt_a.1 + 1));
+        let (ra, rb) = if first_b {
+            tokio::join!(
+                later(200, core.trade_vts(&mut a, token, "W935N3B".into(), vec![], entry(vt_a))),
+                core.trade_vts(&mut b, token, "W935N3A".into(), wrong, vec![]),
+            )
+        } else {
+            tokio::join!(
+                core.trade_vts(&mut a, token, "W935N3B".into(), vec![], entry(vt_a)),
+                later(200, core.trade_vts(&mut b, token, "W935N3A".into(), wrong, vec![])),
+            )
+        };
+        assert_eq!((vt_status(&ra), vt_status(&rb)), (Some(TRADE_REFUSED), Some(TRADE_REFUSED)), "{label}");
+        assert_eq!(owner(&pool, vt_a).await, Some(a.xuid), "{label}");
+    }
 }
