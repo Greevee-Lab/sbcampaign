@@ -13,7 +13,9 @@
 #      unchanged row for row,
 #   4. restore.sh brings the campaign of the backup back and keeps the core;
 #      a dump with other schema files (fork_migrations) is refused without
-#      RESTORE_CORE; with RESTORE_CORE a dump comes back whole,
+#      RESTORE_CORE; with RESTORE_CORE a dump comes back whole, also into a
+#      database just made with createdb; a refused or unreadable dump is
+#      kept, a dump from before 0.10.0 is warned about,
 #   5. the production database needs the confirmation, a database outside
 #      MAINT_DATABASES is refused.
 #
@@ -31,7 +33,9 @@ players=${PLAYERS:-40}
 [[ "$players" =~ ^[0-9]+$ ]] && [ "$players" -ge 5 ] && [ "$players" -le 99999 ] || { echo "PLAYERS: 5..99999" >&2; exit 2; }
 src=$(cd "$(dirname "$0")/.." && pwd -P)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# A second database for the disaster recovery into a fresh database (W945 S1).
+dr=${db}_dr
+trap 'rm -rf "$work"; dropdb --if-exists "$dr" 2>/dev/null || true' EXIT
 export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"
 psql_db() { psql -X -q -v ON_ERROR_STOP=1 -d "$db" "$@"; }
 # (tr: psql on Windows ends lines with CR LF)
@@ -182,7 +186,7 @@ echo "   reset: $(grep -c '^campaign ' "$work/dry.txt") campaign tables emptied,
 echo "== 4. restore (restore.sh)"
 # The backup taken before the reset brings the campaign back (campaign
 # only); the core stays as it is.
-export RESTORE_DIR=$work/restore RESTORE_TEST_DATABASES=$db
+export RESTORE_DIR=$work/restore RESTORE_TEST_DATABASES="$db $dr"
 mkdir -p "$RESTORE_DIR"
 gpg --batch --quiet --decrypt -o "$RESTORE_DIR/$db.dump" "$(ls "$BACKUP_DIR"/"$db"-*.dump.gpg | head -n1)" 2>/dev/null
 bash "$src/deploy/server/restore.sh" >"$work/restore.txt" 2>&1 || { cat "$work/restore.txt" >&2; fail "restore: campaign only"; }
@@ -202,9 +206,23 @@ q "INSERT INTO fork_migrations (name, kind, sha256) VALUES ('$rec_name', '$rec_k
 cp "$work/other.dump" "$RESTORE_DIR/$db.dump"
 if bash "$src/deploy/server/restore.sh" >"$work/refused.txt" 2>&1; then fail "restore: dump with other schema files accepted without RESTORE_CORE"; fi
 grep -q "other schema files" "$work/refused.txt" || { cat "$work/refused.txt" >&2; fail "restore: refusal message"; }
-[ ! -e "$RESTORE_DIR/$db.dump" ] || fail "restore: refused dump not deleted"
+# A refused restore keeps the dump for another try (W945 S1).
+cmp -s "$work/other.dump" "$RESTORE_DIR/$db.dump" || fail "restore: refused dump not kept"
+grep -q "is kept" "$work/refused.txt" || fail "restore: refusal does not say the dump is kept"
+rm -f "$RESTORE_DIR/$db.dump"
 [ "$(q "SELECT count(*) FROM accounts")" = "$accounts" ] || fail "refused restore changed the campaign"
 fingerprint | cmp -s - "$work/core.txt" || fail "refused restore changed the core"
+# An unreadable dump is refused before anything changes, also with
+# RESTORE_CORE, and is kept.
+echo "not a dump" >"$RESTORE_DIR/$db.dump"
+touch "$RESTORE_DIR/RESTORE_CORE"
+if bash "$src/deploy/server/restore.sh" >"$work/bad.txt" 2>&1; then fail "restore: unreadable dump accepted"; fi
+grep -q "not a readable dump" "$work/bad.txt" || { cat "$work/bad.txt" >&2; fail "restore: unreadable dump message"; }
+[ -e "$RESTORE_DIR/$db.dump" ] || fail "restore: unreadable dump not kept"
+[ ! -e "$RESTORE_DIR/RESTORE_CORE" ] || fail "restore: RESTORE_CORE not deleted after a failure"
+rm -f "$RESTORE_DIR/$db.dump"
+[ "$(q "SELECT count(*) FROM accounts")" = "$accounts" ] || fail "unreadable dump changed the campaign"
+fingerprint | cmp -s - "$work/core.txt" || fail "unreadable dump changed the core"
 # With RESTORE_CORE everything comes from the dump (disaster recovery).
 pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$RESTORE_DIR/$db.dump"
 touch "$RESTORE_DIR/RESTORE_CORE"
@@ -215,7 +233,29 @@ grep -q "everything (campaign and core)" "$work/restore.txt" || fail "restore: e
 fingerprint | cmp -s - "$work/core.txt" || fail "restore everything: core differs"
 bash "$src/deploy/server/migrate.sh" "$db" sql/fork/test_seed.sql | tail -n 1 | grep -q " 0 applied" ||
   fail "migrate after restoring everything applied something"
-echo "   restore of the pre-reset backup: campaign back ($accounts accounts), core unchanged; dump with other"   "schema files refused; RESTORE_CORE restores everything"
+grep -q "WARNING" "$work/restore.txt" && fail "restore everything: warning for a dump of this release"
+# Disaster recovery into a database just made with createdb (no
+# fork_migrations there, W945 S1): the whole dump comes back, the dump is
+# deleted after the success.
+dropdb --if-exists "$dr" 2>/dev/null
+createdb "$dr"
+pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$RESTORE_DIR/$dr.dump"
+touch "$RESTORE_DIR/RESTORE_CORE"
+bash "$src/deploy/server/restore.sh" >"$work/dr.txt" 2>&1 || { cat "$work/dr.txt" >&2; fail "restore into a fresh database"; }
+[ ! -e "$RESTORE_DIR/$dr.dump" ] || fail "restore into a fresh database: dump not deleted after success"
+[ "$(db=$dr q "SELECT count(*) FROM accounts")" = "$accounts" ] || fail "restore into a fresh database: accounts"
+(db=$dr fingerprint) | cmp -s - "$work/core.txt" || fail "restore into a fresh database: core differs"
+bash "$src/deploy/server/migrate.sh" "$dr" sql/fork/test_seed.sql | tail -n 1 | grep -q " 0 applied" ||
+  fail "migrate after restoring into a fresh database applied something"
+# A dump from before 0.10.0 (no base schema recorded) restores with a warning (W945 K2).
+db=$dr q "DELETE FROM fork_migrations WHERE name = 'fork/base_0100.sql'" >/dev/null
+pg_dump -Fc --no-owner --no-privileges -d "$dr" -f "$RESTORE_DIR/$dr.dump"
+touch "$RESTORE_DIR/RESTORE_CORE"
+bash "$src/deploy/server/restore.sh" >"$work/old.txt" 2>&1 || { cat "$work/old.txt" >&2; fail "restore of a dump from before 0.10.0"; }
+grep -q "WARNING: .* is from before 0.10.0" "$work/old.txt" || { cat "$work/old.txt" >&2; fail "no warning for a dump from before 0.10.0"; }
+dropdb "$dr"
+echo "   restore of the pre-reset backup: campaign back ($accounts accounts), core unchanged; dump with other"   "schema files and unreadable dump refused and kept; RESTORE_CORE restores everything, also into a" \
+  "fresh database; dump from before 0.10.0 warned"
 
 # ---- 5. Confirmation --------------------------------------------------------
 echo "== 5. production confirmation, allowed databases"

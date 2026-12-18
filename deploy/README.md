@@ -196,6 +196,22 @@ schema files than the database (the names in `fork_migrations`, e.g. a dump
 from before the campaign restart with 0.10.0) is refused without
 `RESTORE_CORE` (W937; before, only a dump from before the core split was).
 
+**Older backups after a schema change.** The comparison is by name: every
+deploy that adds a new `once` file to `sql/fork/migrations.list` makes all
+backups taken before it restorable **only with `RESTORE_CORE`** - and that
+also replaces the players, identities and display names (schema `core`) and
+the war (schema `meta`) with the state of the backup; players and names made
+since are lost. Take a fresh backup right after such a deploy, and prefer a
+backup from after the last schema change when only the campaign should go
+back. Under `RESTORE_CORE`, a dump from before 0.10.0 (no
+`fork/base_0100.sql` in `fork_migrations`) is restored with a warning line;
+the next `migrate.sh` refuses such a database (a campaign restart goes
+through `deploy/server/reset_campaign.sh`).
+
+Disaster recovery also works into a database just made with `createdb`
+(no `fork_migrations` yet): with `RESTORE_CORE` the database is not asked
+for its schema files.
+
 1. Fetch and decrypt a backup on the operator machine:
    ```sh
    ssh "$STEELCORE_SSH" cat /var/lib/steelcore/backups/<db>-<time>.dump.gpg > b.dump.gpg
@@ -210,8 +226,11 @@ from before the campaign restart with 0.10.0) is refused without
    to replace the core too, also `/etc/steelcore/restore/RESTORE_CORE`.
 4. `sudo steelnet-admin svc start steelcore-restore` - drops and recreates
    schema `public` (with `RESTORE_CORE` also drops schema `core`), runs
-   `pg_restore` (without `RESTORE_CORE` only `--schema=public`), and deletes
-   the plain dump and the confirmation files in every case.
+   `pg_restore` (without `RESTORE_CORE` only `--schema=public`). The
+   confirmation files are deleted in every case, the plain dump only after a
+   successful restore: a refused or failed restore keeps it in the drop
+   folder for another try (W945) - delete it by hand if you give up
+   (`/etc/steelcore/restore/<db>.dump`).
 5. Start the service again, delete the local plain dump.
 6. Compare: `sudo steelnet-admin svc start steelcore-status`, then
    `/var/lib/steelcore/status/fingerprint-<db>.txt` (row count and md5 per
