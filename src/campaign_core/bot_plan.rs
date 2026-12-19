@@ -859,10 +859,14 @@ pub fn wire_id_of(plan_id: Uuid) -> u64 {
 
 /// [`bot_plan`] with the link of the extension channel: an open plan of the
 /// same host, turn and lobby shape (request key) from the last
-/// [`REUSE_SECS`] without a result is recomputed from its stored input and
-/// plan id (same plan, same wire id); otherwise a new plan is computed and
-/// stored with wire id, request key and map. Either way it becomes the
-/// host's only open plan of the turn: the others are superseded (they take
+/// [`REUSE_SECS`] without a result and without a battle is recomputed from
+/// its stored input and plan id (same plan, same wire id). W961: a plan whose
+/// battle was already opened (the first report of its mission, whether that
+/// battle is scored, unpaired or still open, e.g. the host died or his result
+/// was refused) is spent: the next lobby of the same shape gets a new plan,
+/// so its battle and bot result do not land on the old battle. Otherwise a
+/// new plan is computed and stored with wire id, request key and map.
+/// Either way it becomes the host's only open plan of the turn: the others are superseded (they take
 /// no result until their shape is asked again).
 pub async fn bot_plan_linked(
     campaign: &PgPool,
@@ -888,6 +892,7 @@ pub async fn bot_plan_linked(
              WHERE p.host_player_id = $1 AND p.round = $2 AND p.turn = $3 AND p.request_key = $4
                AND p.created_at > now() - make_interval(secs => $5)
                AND NOT EXISTS (SELECT 1 FROM bot_result r WHERE r.plan_id = p.plan_id)
+               AND NOT EXISTS (SELECT 1 FROM battle b WHERE b.plan_id = p.plan_id)
              ORDER BY p.created_at DESC LIMIT 1",
         )
         .bind(h)
