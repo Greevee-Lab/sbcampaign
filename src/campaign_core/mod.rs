@@ -111,6 +111,8 @@ mod w911_tests;
 #[cfg(test)]
 mod w919_tests;
 #[cfg(test)]
+mod w959_tests;
+#[cfg(test)]
 mod meta_map_tests;
 #[cfg(test)]
 mod meta_export_tests;
@@ -360,9 +362,15 @@ impl CampaignCore for SbCampaignCore {
         command::vt_del(client, vt_list).await
     }
     async fn capture_vts(&self, client: &mut Client, pilot_name: String, vt_list: VTEntryList) -> CommandResult {
-        // W820 K02: only enemy VTs of the same battle.
-        let vt_list = checks::check_capture(&self.pool, checks::config(), client.xuid, client.faction, vt_list, chrono::Utc::now()).await?;
-        command::vt_capture(client, pilot_name, vt_list).await
+        // W820 K02: only enemy VTs of the same battle; W959: never a VT
+        // without a garage row (bots), of the own side or in a hangar. Check
+        // and capture share one transaction: the rows checked stay locked
+        // until the capture moved them.
+        let mut tx = self.pool.begin().await?;
+        let vt_list = checks::check_capture_in(&mut tx, checks::config(), client.xuid, client.faction, vt_list, chrono::Utc::now()).await?;
+        let answer = command::vt_capture_in(&mut tx, client, pilot_name, vt_list).await?;
+        tx.commit().await?;
+        Ok(answer)
     }
     async fn sortie_vts(&self, client: &mut Client, vt_list: VTEntryList) -> CommandResult {
         command::vt_sortie(client, vt_list).await
