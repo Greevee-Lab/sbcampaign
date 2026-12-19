@@ -601,6 +601,27 @@ async fn browser_posts_with_fetch_metadata() {
     let (s, _, _) = send(&app, browser_post("/bot-fill", Some(&cookie), "value=on&confirm=yes", Some("same-origin"), Some("null"))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "no form token");
 
+    // Review: `Sec-Fetch-Site: none` (typed, bookmark) is this page, the form
+    // token is still needed.
+    let (s, _, _) = send(&app, browser_post("/bot-fill", Some(&cookie), &format!("value=on&csrf={csrf}"), Some("none"), None)).await;
+    assert_eq!(s, StatusCode::OK, "Sec-Fetch-Site none: confirmation page");
+    let (s, _, _) = send(&app, browser_post("/bot-fill", Some(&cookie), "value=on&confirm=yes", Some("none"), None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "Sec-Fetch-Site none without form token");
+    // Review: without Sec-Fetch-Site (an old browser, a script) a foreign
+    // Origin is not compared, the form token decides: without it 403 for
+    // bot fill and sign-out; sign-in without the admin token is 401.
+    for path in ["/bot-fill", "/logout"] {
+        let (s, _, _) = send(&app, browser_post(path, Some(&cookie), "value=on&confirm=yes", None, Some("https://evil.example"))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}: foreign origin, no token");
+    }
+    let (s, h, _) = send(&app, browser_post("/login", None, "token=", None, Some("https://evil.example"))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "sign-in: foreign origin, no token");
+    assert!(h.get(header::SET_COOKIE).is_none());
+    let (s, _, _) = send(&app, browser_post("/login", None, &format!("token={TOKEN}"), Some("none"), None)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "sign-in with Sec-Fetch-Site none");
+    assert_eq!(*fake.fill.lock().unwrap(), Some(false), "nothing written by these");
+    assert_eq!(fake.who.lock().unwrap().len(), 1);
+
     // Sign-out.
     for (site, origin) in foreign {
         let (s, _, _) = send(&app, browser_post("/logout", Some(&cookie), &format!("csrf={csrf}"), site, origin)).await;

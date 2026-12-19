@@ -40,8 +40,10 @@
 //! **Captures**: only enemy VTs that were sortied in the same battle (a
 //! sortie of the owner within the window of the capturer's own sortie,
 //! `battle_vt`), lost there, and not captured yet. W959: in every mode but
-//! `off` never a VT without a garage row (bots), of the own side or in a
-//! hangar ([`capture_hard`]); the window follows `modes.capture`.
+//! `off` nothing for a captor without a side or without a sortie of his own
+//! in the window ([`capture_captor`]), never a VT without a garage row
+//! (bots), of the own side or in a hangar ([`capture_hard`]); the window
+//! follows `modes.capture`.
 //!
 //! **Modes per check** (W919, [`Check`]): `start_sp` (supply points of a new
 //! pilot), `save` (a stored pilot record against the account; the mission
@@ -1232,15 +1234,27 @@ pub async fn purchase_done_in(conn: &mut PgConnection, c: &ServerChecks, player:
 }
 
 /// W959: why a VT can never be captured. Checked in every mode but `off`
-/// ([`capture_hard`]), before the battle window of `modes.capture`.
+/// ([`capture_captor`], [`capture_hard`]), before the battle window of
+/// `modes.capture`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureRefusal {
+    /// The captor has no side (`none`): the whole list is refused.
+    NoSide,
+    /// The captor has no sortie of his own in the sortie window (`battle_vt`
+    /// of his side, as the battle window below): the whole list is refused.
+    /// The game captures only right after a battle of the captor.
+    NoSortie,
+    /// The type is not a VT a pilot can fly (`core_api::ext::vt_playable`,
+    /// 0..31 except 4; also anything above `i16`).
+    BadType,
     /// No row in `garage`: a bot's VT (bots have no garage, KONZEPT §1/§3.4)
-    /// or a VT that does not exist.
+    /// or a VT that does not exist. Only this VT is left out (older clients
+    /// name bot VTs honestly).
     NoGarage,
     /// The captor's own VT (on any side).
     OwnVt,
-    /// A VT of a pilot of the captor's side.
+    /// A VT of a pilot of the captor's side (HSD, PRF, RB; see
+    /// [`capture_hard`] for JAR).
     OwnSide,
     /// The owner's VT is not out on a sortie (in his hangar): only a VT lost
     /// in battle can be captured; the game keeps a destroyed VT `sortied`
@@ -1253,11 +1267,26 @@ impl CaptureRefusal {
     /// Reason of the audit row `capture_refused_hard`.
     pub fn as_str(self) -> &'static str {
         match self {
+            CaptureRefusal::NoSide => "no_side",
+            CaptureRefusal::NoSortie => "no_sortie",
+            CaptureRefusal::BadType => "bad_type",
             CaptureRefusal::NoGarage => "no_garage",
             CaptureRefusal::OwnVt => "own_vt",
             CaptureRefusal::OwnSide => "own_side",
             CaptureRefusal::NotSortied => "not_sortied",
         }
+    }
+}
+
+/// W959 (review S1, S3): the captor himself. A pilot without a side, or
+/// without a sortie of his own in the sortie window, captures nothing.
+pub fn capture_captor(faction: &str, has_sortie: bool) -> Result<(), CaptureRefusal> {
+    if faction == "none" {
+        Err(CaptureRefusal::NoSide)
+    } else if !has_sortie {
+        Err(CaptureRefusal::NoSortie)
+    } else {
+        Ok(())
     }
 }
 
@@ -1267,13 +1296,22 @@ impl CaptureRefusal {
 /// no row (a bot's) would be created in the captor's garage, and a VT in a
 /// human's hangar would change hands (`ON CONFLICT ... DO UPDATE` of the
 /// capture). Checked in the order of [`CaptureRefusal`].
+///
+/// **JAR (known limit, review S3):** a JAR pilot keeps the side `jar` in his
+/// account, his garage and his sortie (`battle_vt.faction` is the account
+/// side, `gateway::record_sortie`); the side he fights for is only known from
+/// the results after the battle (`battle::decide`). So when captor or owner
+/// is JAR the side is not decided here: `own_side` holds for HSD, PRF and RB
+/// only, and JAR against JAR (possible on opposite sides) is left to the
+/// battle window of `modes.capture`, so an honest JAR capture is never
+/// refused by the hard rule.
 pub fn capture_hard(row: Option<(Uuid, &str, bool)>, player: Uuid, faction: &str) -> Result<(), CaptureRefusal> {
     let Some((owner, side, sortied)) = row else {
         return Err(CaptureRefusal::NoGarage);
     };
     if owner == player {
         Err(CaptureRefusal::OwnVt)
-    } else if side == faction {
+    } else if side == faction && faction != "jar" {
         Err(CaptureRefusal::OwnSide)
     } else if !sortied {
         Err(CaptureRefusal::NotSortied)
@@ -1293,39 +1331,85 @@ pub async fn check_capture(pool: &PgPool, c: &ServerChecks, player: Uuid, factio
     Ok(allowed)
 }
 
+/// Sorted VT keys without duplicates (W959 review S2).
+fn capture_keys(vts: &VTEntryList) -> Vec<(u16, u32)> {
+    let mut keys: Vec<(u16, u32)> = vts.iter().map(|v| (v.id(), v.serial())).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// VtCapture: the VTs of the list that may be captured.
 ///
-/// W959: in every mode but `off` a VT is left out unless the hard rule
-/// holds ([`capture_hard`]; audit `capture_refused_hard` with outcome
-/// `enforce`, at most one row per pilot, reason and turn). The rows checked
-/// stay locked (`FOR UPDATE`) until the caller's transaction ends, so the
-/// capture in the same transaction moves exactly the rows that were checked.
+/// W959: in every mode but `off` the list is sorted by (type, serial), each
+/// VT at most once, and a VT is left out unless the captor may capture at
+/// all ([`capture_captor`]: a side, a sortie of his own in the window), its
+/// type is playable and the hard rule holds ([`capture_hard`]); audit
+/// `capture_refused_hard` with the reason, outcome `enforce`, at most one
+/// row per pilot, reason and turn. The garage rows are locked in one query
+/// in (type, serial) order (`FOR UPDATE`) until the caller's transaction
+/// ends, so the capture in the same transaction moves exactly the rows that
+/// were checked, and two captures lock in the same order.
 ///
 /// The battle window (W820) follows `modes.capture` as before, for the VTs
-/// that pass the hard rule: observe keeps them (refusals audited
-/// `capture_refused`), enforce only the allowed ones.
+/// that pass the hard rule: observe keeps them, enforce only the allowed
+/// ones; refusals audited `capture_refused` (reason `outside_window`, at most
+/// one row per pilot and turn).
 pub async fn check_capture_in(conn: &mut PgConnection, c: &ServerChecks, player: Uuid, faction: Faction, vts: VTEntryList, now: DateTime<Utc>) -> Result<VTEntryList, sqlx::Error> {
     let mode = c.modes.capture;
     if mode == Mode::Off || vts.is_empty() {
         return Ok(vts);
     }
     let faction = faction_text(faction);
-    let total = vts.len();
+    let keys = capture_keys(&vts);
+    let total = keys.len();
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     // audit_once runs under the pilot's lock (Nachtrag 3 K2); the capture
     // takes the same lock again.
     lock_pilot(&mut tx, player).await?;
-    let mut allowed = Vec::with_capacity(total);
+    let window = crate::core_api::gateway::SORTIE_WINDOW_MINUTES;
+    let has_sortie: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM battle_vt WHERE player_id = $1 AND faction::text = $2
+                         AND sortied_at > $3 - make_interval(mins => $4) AND sortied_at <= $3)",
+    )
+    .bind(player)
+    .bind(faction)
+    .bind(now)
+    .bind(window)
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Err(r) = capture_captor(faction, has_sortie) {
+        audit_once(&mut tx, Mode::Enforce, "capture_refused_hard", player, r.as_str(), format!("{total} VTs")).await?;
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+    let mut playable = Vec::with_capacity(total);
+    for &(t, s) in &keys {
+        if crate::core_api::ext::vt_playable(t) {
+            playable.push((t, s));
+        } else {
+            audit_once(&mut tx, Mode::Enforce, "capture_refused_hard", player, CaptureRefusal::BadType.as_str(), format!("type {t}")).await?;
+        }
+    }
+    // One query, (type, serial) order: the rows are locked in that order.
+    let types: Vec<i16> = playable.iter().map(|&(t, _)| t as i16).collect();
+    let serials: Vec<i64> = playable.iter().map(|&(_, s)| i64::from(s)).collect();
+    let rows: Vec<(i16, i64, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT g.\"type\", g.\"serial\", g.xuid, g.faction::text, g.sortied FROM garage g
+         WHERE (g.\"type\", g.\"serial\") IN (SELECT * FROM unnest($1::smallint[], $2::bigint[]))
+         ORDER BY 1, 2 FOR UPDATE OF g",
+    )
+    .bind(&types)
+    .bind(&serials)
+    .fetch_all(&mut *tx)
+    .await?;
+    let rows: HashMap<(i16, i64), (Uuid, String, bool)> = rows.into_iter().map(|(t, s, x, f, o)| ((t, s), (x, f, o))).collect();
+    let mut allowed = Vec::with_capacity(playable.len());
     let mut refused = 0;
-    for vt in vts {
-        let row: Option<(Uuid, String, bool)> =
-            sqlx::query_as("SELECT xuid, faction::text, sortied FROM garage WHERE \"type\" = $1 AND \"serial\" = $2 FOR UPDATE")
-                .bind(vt.id() as i16)
-                .bind(i64::from(vt.serial()))
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Err(r) = capture_hard(row.as_ref().map(|(x, f, s)| (*x, f.as_str(), *s)), player, faction) {
-            audit_once(&mut tx, Mode::Enforce, "capture_refused_hard", player, r.as_str(), format!("type {}", vt.id())).await?;
+    for (t, s) in playable {
+        let row = rows.get(&(t as i16, i64::from(s)));
+        if let Err(r) = capture_hard(row.map(|(x, f, o)| (*x, f.as_str(), *o)), player, faction) {
+            audit_once(&mut tx, Mode::Enforce, "capture_refused_hard", player, r.as_str(), format!("type {t}")).await?;
             continue;
         }
         // Lost by an enemy (other side, other player, still out on the
@@ -1341,24 +1425,25 @@ pub async fn check_capture_in(conn: &mut PgConnection, c: &ServerChecks, player:
                    AND g.xuid <> $3 AND g.faction::text <> $4
                    AND abs(extract(epoch FROM v.sortied_at - me.sortied_at)) <= $7)",
         )
-        .bind(vt.id() as i16)
-        .bind(i64::from(vt.serial()))
+        .bind(t as i16)
+        .bind(i64::from(s))
         .bind(player)
         .bind(faction)
         .bind(now)
-        .bind(crate::core_api::gateway::SORTIE_WINDOW_MINUTES)
+        .bind(window)
         .bind(super::public::MATCH_WINDOW_SECS as f64)
         .fetch_one(&mut *tx)
         .await?;
         if ok || mode != Mode::Enforce {
-            allowed.push(vt);
+            allowed.push(VTEntry::new(t, s));
         }
         if !ok {
             refused += 1;
         }
     }
     if refused > 0 {
-        audit(&mut tx, mode, "capture_refused", player, format!("{refused} of {total}")).await?;
+        // Review hint 4: a client can repeat this at will (K2).
+        audit_once(&mut tx, mode, "capture_refused", player, "outside_window", format!("{refused} of {total}")).await?;
     }
     tx.commit().await?;
     Ok(allowed)

@@ -981,6 +981,10 @@ pub async fn vt_capture_in(
     pilot_name: String,
     vt_list_in: VTEntryList,
 ) -> CommandResult {
+    // Fork (W959 review S2): each VT at most once (first occurrence), in
+    // both paths; a VT named twice would be answered twice.
+    let mut seen = std::collections::HashSet::with_capacity(vt_list_in.len());
+    let vt_list_in: VTEntryList = vt_list_in.into_iter().filter(|vt| seen.insert((vt.id, vt.serial))).collect();
     if get_config().steelbound_rules.enabled {
         // Fork (W830, K10): only what fits into the hangar; without place the VT is lost.
         let vts: Vec<(u16, u32)> = vt_list_in.iter().map(|vt| (vt.id, vt.serial)).collect();

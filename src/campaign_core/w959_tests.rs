@@ -76,9 +76,36 @@ fn w959_capture_hard_table() {
     for (name, r, want) in cases {
         assert_eq!(checks::capture_hard(r, me, "hsd"), want, "{name}");
     }
-    let reasons: Vec<&str> =
-        [CaptureRefusal::NoGarage, CaptureRefusal::OwnVt, CaptureRefusal::OwnSide, CaptureRefusal::NotSortied].iter().map(|r| r.as_str()).collect();
-    assert_eq!(reasons, ["no_garage", "own_vt", "own_side", "not_sortied"]);
+    // JAR (review S3, known limit): the side is not known at capture time,
+    // so JAR is never `own_side`; JAR against JAR follows the battle window.
+    let jar: [(&str, Option<(Uuid, &str, bool)>, &str, Result<(), CaptureRefusal>); 5] = [
+        ("JAR captures a JAR VT", Some((other, "jar", true)), "jar", Ok(())),
+        ("JAR captures an HSD VT", Some((other, "hsd", true)), "jar", Ok(())),
+        ("HSD captures a JAR VT", Some((other, "jar", true)), "hsd", Ok(())),
+        ("JAR captures his own VT", Some((me, "jar", true)), "jar", Err(CaptureRefusal::OwnVt)),
+        ("JAR VT in the hangar", Some((other, "jar", false)), "jar", Err(CaptureRefusal::NotSortied)),
+    ];
+    for (name, r, side, want) in jar {
+        assert_eq!(checks::capture_hard(r, me, side), want, "{name}");
+    }
+    // The captor (review S1, S3).
+    assert_eq!(checks::capture_captor("none", true), Err(CaptureRefusal::NoSide));
+    assert_eq!(checks::capture_captor("none", false), Err(CaptureRefusal::NoSide));
+    assert_eq!(checks::capture_captor("hsd", false), Err(CaptureRefusal::NoSortie));
+    assert_eq!(checks::capture_captor("jar", true), Ok(()));
+    let reasons: Vec<&str> = [
+        CaptureRefusal::NoSide,
+        CaptureRefusal::NoSortie,
+        CaptureRefusal::BadType,
+        CaptureRefusal::NoGarage,
+        CaptureRefusal::OwnVt,
+        CaptureRefusal::OwnSide,
+        CaptureRefusal::NotSortied,
+    ]
+    .iter()
+    .map(|r| r.as_str())
+    .collect();
+    assert_eq!(reasons, ["no_side", "no_sortie", "bad_type", "no_garage", "own_vt", "own_side", "not_sortied"]);
 }
 
 /// The VTs of one case set; `base` keeps the serials apart per mode and path.
@@ -139,6 +166,11 @@ async fn case(pool: &PgPool, n: u128, base: i64, now: DateTime<Utc>) -> Case {
 async fn assert_after(pool: &PgPool, c: &Case, mode: Mode, got: &[(u16, u32)]) {
     // The honest capture goes through in both modes; the stranger's VT only
     // in observe (the window follows `modes.capture`); nothing else.
+    // Known limit (review S1): in observe an enemy VT out on a sortie of
+    // another battle is still captured (audited `capture_refused`). Serials
+    // are consecutive and can be guessed; `enforce`, or matching by the lobby
+    // key (W911), closes this. The hard rule only asks for a sortie of the
+    // captor himself.
     let mut want = vec![(T as u16, c.honest as u32)];
     if mode == Mode::Observe {
         want.push((T as u16, c.stranger_vt as u32));
@@ -177,6 +209,118 @@ async fn db_w959_capture_hard_rule_with_the_rules() {
         assert!(again.is_empty(), "{mode:?}: the bot VT is refused again");
         assert_eq!(hard_rows(&pool, c.me).await.len(), 4, "{mode:?}: at most one row per reason and turn");
     }
+}
+
+fn entries(keys: &[(i64, i64)]) -> Vec<VTEntry> {
+    keys.iter().map(|&(t, s)| VTEntry::new(t as u16, s as u32)).collect()
+}
+
+fn keys_of(list: &[VTEntry]) -> Vec<(u16, u32)> {
+    list.iter().map(|v| (v.id(), v.serial())).collect()
+}
+
+/// Review S2, hint 2: a list with duplicates in any order is checked sorted,
+/// each VT once; a type that is no playable VT (type 4, 40 000, above i16)
+/// is refused on its own, the rest of the list still counts.
+#[tokio::test]
+async fn db_w959_duplicates_order_and_bad_types() {
+    let Some(pool) = test_pool().await else { return };
+    super::hangar::init_with(super::hangar_tests::test_values());
+    let now = Utc::now();
+    for (i, mode) in [Mode::Observe, Mode::Enforce].into_iter().enumerate() {
+        let c = case(&pool, 100 + 10 * i as u128, 600 + 100 * i as i64, now).await;
+        let checks = checks_on(mode);
+        let t = i64::from(T);
+        let list = entries(&[(t, c.bot), (t, c.honest), (40_000, c.honest), (t, c.honest), (4, c.honest), (t, c.honest)]);
+        let mut tx = pool.begin().await.unwrap();
+        let allowed = checks::check_capture_in(&mut tx, &checks, c.me, Faction::Hsd, list, now).await.unwrap();
+        assert_eq!(keys_of(&allowed), [(T as u16, c.honest as u32)], "{mode:?}: once");
+        let got = super::hangar::capture(&mut tx, c.me, Faction::Hsd, &keys_of(&allowed), now, None).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(got, [(T as u16, c.honest as u32)]);
+        assert_eq!(row(&pool, c.honest).await, Some((c.me, "hsd".into(), false)));
+        let want: Vec<(String, String)> = ["bad_type", "no_garage"].iter().map(|r| (r.to_string(), "enforce".to_string())).collect();
+        assert_eq!(hard_rows(&pool, c.me).await, want, "{mode:?}: bad_type once for both types");
+        assert_eq!(audits(&pool, c.me, "capture_refused").await, 0);
+    }
+}
+
+/// Review S3: a captor without a side captures nothing (whole list).
+/// Review S1: neither does a captor without a sortie of his own in the
+/// sortie window; the enemy's VT stays where it is.
+#[tokio::test]
+async fn db_w959_captor_without_side_or_sortie() {
+    let Some(pool) = test_pool().await else { return };
+    let now = Utc::now();
+    for (i, mode) in [Mode::Observe, Mode::Enforce].into_iter().enumerate() {
+        let c = case(&pool, 130 + 10 * i as u128, 800 + 100 * i as i64, now).await;
+        let checks = checks_on(mode);
+        let nobody = pl(own_round(), 139);
+        let got = checks::check_capture(&pool, &checks, nobody, Faction::None, c.list(), now).await.unwrap();
+        assert!(got.is_empty(), "{mode:?}: no side");
+        assert_eq!(hard_rows(&pool, nobody).await, [("no_side".to_string(), "enforce".to_string())]);
+        // A pilot of the right side whose only sortie is older than the window.
+        let late = pl(own_round(), 138);
+        sortie(&pool, late, "hsd", &[T], now - Duration::minutes(i64::from(crate::core_api::gateway::SORTIE_WINDOW_MINUTES) + 5)).await;
+        let got = checks::check_capture(&pool, &checks, late, Faction::Hsd, c.list(), now).await.unwrap();
+        assert!(got.is_empty(), "{mode:?}: no sortie in the window");
+        assert_eq!(hard_rows(&pool, late).await, [("no_sortie".to_string(), "enforce".to_string())]);
+        assert_eq!(row(&pool, c.honest).await.map(|r| (r.1, r.2)), Some(("prf".to_string(), true)), "{mode:?}: the enemy VT stays");
+    }
+}
+
+/// Review S3, known limit: a JAR captor has the side `jar` in his sortie;
+/// the side he fought for is not known at capture time. The hard rule does
+/// not refuse a JAR capture for the side; JAR against JAR follows the battle
+/// window of `modes.capture` (observe: captured and audited, enforce: refused).
+#[tokio::test]
+async fn db_w959_jar_captor() {
+    let Some(pool) = test_pool().await else { return };
+    super::hangar::init_with(super::hangar_tests::test_values());
+    let now = Utc::now();
+    for (i, mode) in [Mode::Observe, Mode::Enforce].into_iter().enumerate() {
+        let round = own_round();
+        let (jar, hsd_foe, jar_foe) = (pl(round, 150 + i as u128), pl(round, 160 + i as u128), pl(round, 170 + i as u128));
+        let serial = |k: i64| 3_959_000_000 + i64::from(round) * 1_000 + 900 + 10 * i as i64 + k;
+        for (p, f) in [(jar, "jar"), (hsd_foe, "hsd"), (jar_foe, "jar")] {
+            sortie(&pool, p, f, &[T], now - Duration::minutes(10)).await;
+        }
+        put(&pool, hsd_foe, "hsd", serial(1), true).await;
+        put(&pool, jar_foe, "jar", serial(2), true).await;
+        let checks = checks_on(mode);
+        let list = entries(&[(i64::from(T), serial(1)), (i64::from(T), serial(2))]);
+        let got = checks::check_capture(&pool, &checks, jar, Faction::Jar, list, now).await.unwrap();
+        let mut want = vec![(T as u16, serial(1) as u32)];
+        if mode == Mode::Observe {
+            want.push((T as u16, serial(2) as u32));
+        }
+        assert_eq!(keys_of(&got), want, "{mode:?}");
+        assert!(hard_rows(&pool, jar).await.is_empty(), "{mode:?}: no hard refusal for JAR");
+        assert_eq!(audits(&pool, jar, "capture_refused").await, 1, "{mode:?}: JAR against JAR, window check");
+    }
+}
+
+/// An error after the check: the transaction of the service ends without
+/// commit, nothing of the capture stays (VT, audit rows of the check).
+#[tokio::test]
+async fn db_w959_error_after_the_check_rolls_back() {
+    let Some(pool) = test_pool().await else { return };
+    super::hangar::init_with(super::hangar_tests::test_values());
+    let now = Utc::now();
+    let c = case(&pool, 190, 1_100, now).await;
+    let checks = checks_on(Mode::Enforce);
+    {
+        let mut tx = pool.begin().await.unwrap();
+        let allowed = checks::check_capture_in(&mut tx, &checks, c.me, Faction::Hsd, c.list(), now).await.unwrap();
+        assert_eq!(keys_of(&allowed), [(T as u16, c.honest as u32)]);
+        let got = super::hangar::capture(&mut tx, c.me, Faction::Hsd, &keys_of(&allowed), now, None).await.unwrap();
+        assert_eq!(got.len(), 1);
+        // A failing statement, as `capture_vts` returns early with `?`.
+        assert!(sqlx::query("SELECT 1 / 0").execute(&mut *tx).await.is_err());
+        // Dropped without commit: rolled back.
+    }
+    assert_eq!(row(&pool, c.honest).await.map(|r| (r.1, r.2)), Some(("prf".to_string(), true)), "the VT stays with the enemy");
+    assert!(hard_rows(&pool, c.me).await.is_empty(), "no audit row of the rolled back check");
 }
 
 /// `off` is the upstream behaviour: no check, no audit.
@@ -243,5 +387,25 @@ async fn capture_hard_rule_upstream() {
             other => panic!("unexpected {other}"),
         };
         assert_after(&pool, &c, mode, &got).await;
+    }
+    // Review S2: the answer names each VT once, also without the check
+    // (`off`) and with the VT named three times.
+    let c = case(&pool, 80, 700, now).await;
+    let (ours, _theirs) = tokio::io::duplex(64);
+    let mut client: Client = session(Box::new(ours));
+    client.xuid = c.me;
+    client.faction = Faction::Hsd;
+    let t = i64::from(T);
+    let list = entries(&[(t, c.honest), (t, c.honest), (t, c.stranger_vt), (t, c.honest)]);
+    let mut tx = pool.begin().await.unwrap();
+    let allowed = checks::check_capture_in(&mut tx, &checks_on(Mode::Off), c.me, Faction::Hsd, list, now).await.unwrap();
+    assert_eq!(allowed.len(), 4, "off: no check");
+    let answer = command::vt_capture_in(&mut tx, &mut client, "Synth".into(), allowed).await.unwrap();
+    tx.commit().await.unwrap();
+    match answer {
+        TxCommand::VtCapture { status: 0, vt_list, .. } => {
+            assert_eq!(keys_of(&vt_list), [(T as u16, c.honest as u32), (T as u16, c.stranger_vt as u32)], "each VT once")
+        }
+        other => panic!("unexpected {other}"),
     }
 }
