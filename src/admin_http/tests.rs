@@ -105,7 +105,8 @@ fn assert_security_headers(h: &HeaderMap) {
     assert!(csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'") && !csp.contains("script-src"), "{csp}");
     assert_eq!(h.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
     assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
-    assert_eq!(h.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+    // W959 Nachtrag 2: under `no-referrer` the browser sends `Origin: null` with the page's own POSTs.
+    assert_eq!(h.get(header::REFERRER_POLICY).unwrap(), "same-origin");
     assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
 }
 
@@ -529,6 +530,87 @@ async fn bot_fill_needs_csrf_and_confirmation() {
     assert!(page.contains("Bot fill is now OFF (was ON)") && page.contains("class=\"off\">OFF"));
     let (_, _, page) = send(&app, get_req("/", Some(&cookie))).await;
     assert!(!page.contains("Bot fill is now"), "the message is shown once");
+}
+
+/// A POST as a browser sends it: form body, the session cookie, and the
+/// fetch metadata headers (`None` = header not sent).
+fn browser_post(path: &str, cookie: Option<&str>, body: &str, site: Option<&str>, origin: Option<&str>) -> HttpRequest<Body> {
+    let mut b = HttpRequest::post(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    if let Some(s) = site {
+        b = b.header("sec-fetch-site", s);
+    }
+    if let Some(o) = origin {
+        b = b.header(header::ORIGIN, o);
+    }
+    b.body(Body::from(body.to_owned())).unwrap()
+}
+
+/// W959 Nachtrag 2: the page's own forms as a real browser posts them under
+/// the earlier `Referrer-Policy: no-referrer` (`Sec-Fetch-Site: same-origin`,
+/// `Origin: null`) are accepted: sign-in, bot fill, sign-out. Other sites
+/// (`same-site`, `cross-site`, an unknown value; with or without `Origin`)
+/// and `Origin: null` without `Sec-Fetch-Site` are refused, nothing written.
+#[tokio::test]
+async fn browser_posts_with_fetch_metadata() {
+    let (app, fake) = app();
+    let foreign: [(Option<&str>, Option<&str>); 9] = [
+        (Some("cross-site"), None),
+        (Some("cross-site"), Some("null")),
+        (Some("cross-site"), Some("https://evil.example")),
+        (Some("same-site"), None),
+        (Some("same-site"), Some("null")),
+        (Some("same-site"), Some("https://other.example.ts.net")),
+        (Some("Same-Origin "), None),
+        (None, Some("null")),
+        (Some("cross-site"), Some("https://admin.example.ts.net")),
+    ];
+    // Sign-in.
+    for (site, origin) in foreign {
+        let (s, h, _) = send(&app, browser_post("/login", None, &format!("token={TOKEN}"), site, origin)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "login {site:?} {origin:?}");
+        assert!(h.get(header::SET_COOKIE).is_none());
+    }
+    let (s, h, _) = send(&app, browser_post("/login", None, &format!("token={TOKEN}"), Some("same-origin"), Some("null"))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "browser sign-in, Origin null");
+    assert_security_headers(&h);
+    let cookie = h.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    // The origin of the proxy's name is no problem either (nothing compares it with Host).
+    let (s, _, _) = send(&app, browser_post("/login", None, &format!("token={TOKEN}"), Some("same-origin"), Some("https://admin.example.ts.net"))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "browser sign-in, own origin");
+    let (_, _, page) = send(&app, get_req("/", Some(&cookie))).await;
+    let csrf = csrf_of(&page);
+
+    // Bot fill.
+    let fill = format!("value=off&confirm=yes&csrf={csrf}");
+    for (site, origin) in foreign {
+        let (s, _, _) = send(&app, browser_post("/bot-fill", Some(&cookie), &fill, site, origin)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "bot-fill {site:?} {origin:?}");
+    }
+    assert!(fake.who.lock().unwrap().is_empty(), "nothing written");
+    let (s, _, confirm) = send(&app, browser_post("/bot-fill", Some(&cookie), &format!("value=off&csrf={csrf}"), Some("same-origin"), Some("null"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(confirm.contains("name=\"confirm\" value=\"yes\""));
+    let (s, h, _) = send(&app, browser_post("/bot-fill", Some(&cookie), &fill, Some("same-origin"), Some("null"))).await;
+    assert_eq!((s, h.get(header::LOCATION).unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/"));
+    assert_eq!(*fake.fill.lock().unwrap(), Some(false));
+    assert_eq!(fake.who.lock().unwrap().len(), 1);
+    // The form token is still needed with the right fetch metadata.
+    let (s, _, _) = send(&app, browser_post("/bot-fill", Some(&cookie), "value=on&confirm=yes", Some("same-origin"), Some("null"))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no form token");
+
+    // Sign-out.
+    for (site, origin) in foreign {
+        let (s, _, _) = send(&app, browser_post("/logout", Some(&cookie), &format!("csrf={csrf}"), site, origin)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "logout {site:?} {origin:?}");
+    }
+    assert_eq!(send(&app, get_req("/", Some(&cookie))).await.0, StatusCode::OK, "still signed in");
+    let (s, h, _) = send(&app, browser_post("/logout", Some(&cookie), &format!("csrf={csrf}"), Some("same-origin"), Some("null"))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(h.get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+    assert_eq!(send(&app, get_req("/", Some(&cookie))).await.0, StatusCode::SEE_OTHER, "session gone");
 }
 
 #[tokio::test]
