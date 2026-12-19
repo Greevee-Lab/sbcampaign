@@ -223,7 +223,9 @@ SQL
   set -e
   rm -f "$dump"
   if [ $rc != 0 ]; then
-    codes=$(grep -oE 'ERROR: +[0-9A-Z]{5}' <<<"$err" | awk '{print $2}' | sort -u | tr '\n' ' ' || true)
+    # The code ends the line ("...: ERROR:  23505", "...: FEHLER:  23505"):
+    # independent of the language of the server messages (W950).
+    codes=$(sed -nE 's/.*: +([0-9A-Z]{5})\r?$/\1/p' <<<"$err" | sort -u | tr '\n' ' ' || true)
     echo "copying the accounts from $old failed (SQLSTATE ${codes:-unknown}; contents not shown); nothing was copied" >&2
     exit 1
   fi

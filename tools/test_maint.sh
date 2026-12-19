@@ -15,7 +15,10 @@
 #      a dump with other schema files (fork_migrations) is refused without
 #      RESTORE_CORE; with RESTORE_CORE a dump comes back whole, also into a
 #      database just made with createdb; a refused or unreadable dump is
-#      kept, a dump from before 0.10.0 is warned about,
+#      kept, a dump from before 0.10.0 is warned about; a truncated dump,
+#      an error in the middle of the restore, another open session and a
+#      systemctl without answer leave the database exactly as it was, and
+#      the confirmation files go also when there is no dump (W950),
 #   5. the production database needs the confirmation, a database outside
 #      MAINT_DATABASES is refused.
 #
@@ -35,7 +38,11 @@ src=$(cd "$(dirname "$0")/.." && pwd -P)
 work=$(mktemp -d)
 # A second database for the disaster recovery into a fresh database (W945 S1).
 dr=${db}_dr
-trap 'rm -rf "$work"; dropdb --if-exists "$dr" 2>/dev/null || true' EXIT
+# A copy for a dump that fails in the middle of the restore (W950 M2), and a
+# session held open against the database (W950 S2).
+bad=${db}_bad
+holder=
+trap '[ -z "$holder" ] || kill "$holder" 2>/dev/null; rm -rf "$work"; dropdb --if-exists "$dr" 2>/dev/null; dropdb --if-exists "$bad" 2>/dev/null; true' EXIT
 export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"
 psql_db() { psql -X -q -v ON_ERROR_STOP=1 -d "$db" "$@"; }
 # (tr: psql on Windows ends lines with CR LF)
@@ -49,6 +56,9 @@ fingerprint() {
     q "SELECT '$t', count(*), md5(coalesce(string_agg(x::text, chr(10) ORDER BY x::text), '')) FROM core.$t x"
   done
 }
+# The whole database (all schemas with constraints and indexes, every row)
+# as one checksum; the random \restrict key of pg_dump 18 left out.
+dbstate() { pg_dump --no-owner --no-privileges -d "$db" | grep -vE '^\\(un)?restrict ' | md5sum; }
 
 # ---- 1. A running season ----------------------------------------------------
 echo "== 1. migrate and fill a season"
@@ -223,6 +233,91 @@ grep -q "not a readable dump" "$work/bad.txt" || { cat "$work/bad.txt" >&2; fail
 rm -f "$RESTORE_DIR/$db.dump"
 [ "$(q "SELECT count(*) FROM accounts")" = "$accounts" ] || fail "unreadable dump changed the campaign"
 fingerprint | cmp -s - "$work/core.txt" || fail "unreadable dump changed the core"
+# W950: each failed restore below leaves the database exactly as it was.
+dbstate >"$work/state.txt"
+unchanged() { dbstate | cmp -s - "$work/state.txt" || fail "$1 changed the database"; }
+# Confirmation files without a dump go too (W950 S1): a later restore must
+# not inherit them (a campaign restore would replace the core as well).
+touch "$RESTORE_DIR/RESTORE_CORE" "$RESTORE_DIR/CONFIRM_PRODUCTION"
+if bash "$src/deploy/server/restore.sh" >"$work/none.txt" 2>&1; then fail "restore without a dump succeeded"; fi
+grep -q "expected exactly one" "$work/none.txt" || { cat "$work/none.txt" >&2; fail "restore without a dump: message"; }
+[ ! -e "$RESTORE_DIR/RESTORE_CORE" ] && [ ! -e "$RESTORE_DIR/CONFIRM_PRODUCTION" ] ||
+  fail "restore without a dump: confirmation files not deleted"
+# A truncated dump (table of contents intact, data cut off) is refused before
+# anything changes, in both modes, and kept (W950 M1).
+pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$work/full.dump"
+size=$(wc -c <"$work/full.dump")
+# Cut off the end of the data, but keep the table of contents and the rows of
+# fork_migrations readable: what pg_restore --list and the schema file check
+# alone would accept (the case of W950 M1).
+cut=
+for pct in 99 98 97 96 95 94 93 92 91 90; do
+  head -c $((size * pct / 100)) "$work/full.dump" >"$work/cut.dump"
+  pg_restore --list "$work/cut.dump" >/dev/null 2>&1 || continue
+  pg_restore --data-only --table=fork_migrations -f - "$work/cut.dump" 2>/dev/null | grep -q 'fork/base_0100.sql' || continue
+  if ! pg_restore -f - "$work/cut.dump" >/dev/null 2>&1; then cut=$pct; break; fi
+done
+[ -n "$cut" ] || fail "test setup: no truncated dump with readable table of contents and fork_migrations"
+for mode in campaign core; do
+  cp "$work/cut.dump" "$RESTORE_DIR/$db.dump"
+  [ $mode = campaign ] || touch "$RESTORE_DIR/RESTORE_CORE"
+  if bash "$src/deploy/server/restore.sh" >"$work/cut.txt" 2>&1; then fail "restore ($mode): truncated dump accepted"; fi
+  grep -q "not a readable dump" "$work/cut.txt" || { cat "$work/cut.txt" >&2; fail "restore ($mode): truncated dump message"; }
+  cmp -s "$work/cut.dump" "$RESTORE_DIR/$db.dump" || fail "restore ($mode): truncated dump not kept"
+  unchanged "truncated dump ($mode)"
+done
+rm -f "$RESTORE_DIR/$db.dump"
+# An error in the middle of the restore (a foreign key to a player missing in
+# the dump fails when the constraints come back, after the data) rolls back
+# everything (W950 M2).
+dropdb --if-exists "$bad" 2>/dev/null
+createdb -T "$db" "$bad"
+gone=$(psql -X -q -At -v ON_ERROR_STOP=1 -d "$bad" -c "SET session_replication_role = replica;
+  WITH d AS (DELETE FROM core.player WHERE player_id = (SELECT player_id FROM core.identity LIMIT 1) RETURNING 1)
+  SELECT count(*) FROM d" | tr -d '\r')
+[ "$gone" = 1 ] || fail "test setup: no player removed from the copy"
+pg_dump -Fc --no-owner --no-privileges -d "$bad" -f "$RESTORE_DIR/$db.dump"
+dropdb "$bad"
+touch "$RESTORE_DIR/RESTORE_CORE"
+if bash "$src/deploy/server/restore.sh" >"$work/mid.txt" 2>&1; then fail "restore: dump with a broken foreign key accepted"; fi
+grep -q "is kept" "$work/mid.txt" || { cat "$work/mid.txt" >&2; fail "restore: failed restore does not keep the dump"; }
+[ -e "$RESTORE_DIR/$db.dump" ] || fail "restore: dump not kept after an error in the middle"
+unchanged "an error in the middle of the restore"
+rm -f "$RESTORE_DIR/$db.dump"
+# Another open session to the database refuses the restore (W950 S2).
+pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$RESTORE_DIR/$db.dump"
+PGAPPNAME=test_maint_holder psql -X -q -d "$db" -c "SELECT pg_sleep(120)" >/dev/null 2>&1 &
+holder=$!
+for _ in $(seq 100); do
+  [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'test_maint_holder'")" = 1 ] && break
+  sleep 0.2
+done
+[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'test_maint_holder'")" = 1 ] ||
+  fail "test setup: holding session not seen"
+if bash "$src/deploy/server/restore.sh" >"$work/busy.txt" 2>&1; then fail "restore with another open session succeeded"; fi
+grep -q "other open connection" "$work/busy.txt" || { cat "$work/busy.txt" >&2; fail "restore with another open session: message"; }
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'test_maint_holder'" >/dev/null
+wait "$holder" 2>/dev/null || true
+holder=
+[ -e "$RESTORE_DIR/$db.dump" ] || fail "restore with another open session: dump not kept"
+unchanged "a refused restore (other open session)"
+# A systemctl without a clear answer refuses the restore (W950 S2); a running
+# service too. (Fake systemctl first in PATH.)
+mkdir -p "$work/bin"
+for answer in none active; do
+  if [ $answer = none ]; then
+    printf '#!/bin/bash\necho "Failed to connect to bus" >&2\nexit 1\n' >"$work/bin/systemctl"
+  else
+    printf '#!/bin/bash\necho active\n' >"$work/bin/systemctl"
+  fi
+  chmod +x "$work/bin/systemctl"
+  if PATH="$work/bin:$PATH" bash "$src/deploy/server/restore.sh" >"$work/sys.txt" 2>&1; then
+    fail "restore with systemctl answer '$answer' succeeded"
+  fi
+  grep -qE "gave no answer|is active: stop it first" "$work/sys.txt" || { cat "$work/sys.txt" >&2; fail "restore with systemctl answer '$answer': message"; }
+  unchanged "a refused restore (systemctl $answer)"
+done
+rm -f "$RESTORE_DIR/$db.dump"
 # With RESTORE_CORE everything comes from the dump (disaster recovery).
 pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$RESTORE_DIR/$db.dump"
 touch "$RESTORE_DIR/RESTORE_CORE"
@@ -254,8 +349,10 @@ touch "$RESTORE_DIR/RESTORE_CORE"
 bash "$src/deploy/server/restore.sh" >"$work/old.txt" 2>&1 || { cat "$work/old.txt" >&2; fail "restore of a dump from before 0.10.0"; }
 grep -q "WARNING: .* is from before 0.10.0" "$work/old.txt" || { cat "$work/old.txt" >&2; fail "no warning for a dump from before 0.10.0"; }
 dropdb "$dr"
-echo "   restore of the pre-reset backup: campaign back ($accounts accounts), core unchanged; dump with other"   "schema files and unreadable dump refused and kept; RESTORE_CORE restores everything, also into a" \
-  "fresh database; dump from before 0.10.0 warned"
+echo "   restore of the pre-reset backup: campaign back ($accounts accounts), core unchanged; dump with other" \
+  "schema files and unreadable dump refused and kept; RESTORE_CORE restores everything, also into a" \
+  "fresh database; dump from before 0.10.0 warned; truncated dump, error in the middle, open session and" \
+  "silent systemctl leave the database unchanged; confirmation files go without a dump"
 
 # ---- 5. Confirmation --------------------------------------------------------
 echo "== 5. production confirmation, allowed databases"

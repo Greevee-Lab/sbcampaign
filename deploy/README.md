@@ -108,7 +108,13 @@ A rollback only switches the symlink, reinstalls that release's units and
 restarts the services. It never touches the database, so roll back only to
 releases whose code understands the current schema. Releases from before the
 campaign restart with 0.10.0 do not (see "Campaign restart with a new
-database").
+database"). Neither does a release from before a `once` migration that the
+rolled-back-from release applied: e.g. after `fork/w937_drop_leftovers.sql`
+(drops old structures) an older release would expect what is gone. Such a
+rollback needs the database back as well: restore a backup taken right
+before that deploy with `RESTORE_CORE` (see "Restore"); data written since
+is lost. So take a backup before every deploy that brings a new `once` file
+(`sudo steelnet-admin svc start steelcore-backup`).
 
 ### First setup
 
@@ -224,12 +230,21 @@ for its schema files.
    `ssh "$STEELCORE_SSH" 'umask 027; cat > /etc/steelcore/restore/steelcore_test.dump' < steelcore_test.dump`
    For the production database also create `/etc/steelcore/restore/CONFIRM_PRODUCTION`;
    to replace the core too, also `/etc/steelcore/restore/RESTORE_CORE`.
-4. `sudo steelnet-admin svc start steelcore-restore` - drops and recreates
-   schema `public` (with `RESTORE_CORE` also drops schema `core`), runs
-   `pg_restore` (without `RESTORE_CORE` only `--schema=public`). The
-   confirmation files are deleted in every case, the plain dump only after a
+   (`umask 027`: the restore service runs as another user of the group, so
+   the file cannot be for the owner only; it is a plain copy of every
+   player's data - keep it there no longer than needed, see step 4.)
+4. `sudo steelnet-admin svc start steelcore-restore` - first reads the
+   whole dump (a truncated or unreadable dump, or one without
+   `fork_migrations`, is refused before anything changes), then in **one
+   transaction**: refuses if another session is connected to the database,
+   drops and recreates schema `public` (with `RESTORE_CORE` also drops
+   schemas `core` **and** `meta`), runs the `pg_restore` output (without
+   `RESTORE_CORE` only `--schema=public`) and commits only after the whole
+   dump went in. Any error leaves the database exactly as it was. The
+   restore also refuses when `systemctl` does not answer clearly. The
+   confirmation files are deleted on every exit, the plain dump only after a
    successful restore: a refused or failed restore keeps it in the drop
-   folder for another try (W945) - delete it by hand if you give up
+   folder for another try (W945) - if you give up, delete it **right away**
    (`/etc/steelcore/restore/<db>.dump`).
 5. Start the service again, delete the local plain dump.
 6. Compare: `sudo steelnet-admin svc start steelcore-status`, then

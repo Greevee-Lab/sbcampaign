@@ -24,26 +24,32 @@
 #      with createdb, which has no fork_migrations yet); a dump from before
 #      0.10.0 (no fork/base_0100.sql) gets a warning line, the next
 #      migrate.sh refuses such a database,
-#   5. deletes the plain dump only after a successful restore: a refused or
+#   5. reads the whole dump before anything changes (a truncated or
+#      unreadable dump, or one without fork_migrations, is refused, W950 M1),
+#   6. replaces in ONE transaction: the drops and the pg_restore output run in
+#      one psql session, COMMIT only after pg_restore wrote the whole dump;
+#      any error on the way leaves the database as it was, constraints and
+#      indexes included (W950 M2); the transaction first refuses when another
+#      client is connected to the database (W950 S2, as reset_campaign.sh),
+#   7. deletes the plain dump only after a successful restore: a refused or
 #      failed restore leaves it in RESTORE_DIR for another try (otherwise
-#      the operator deletes it by hand); the confirmation files go in every
-#      case.
+#      the operator deletes it by hand); the confirmation files go on every
+#      exit, also when the folder holds no or several dumps (W950 S1).
 #
 # Environment: RESTORE_DIR [/etc/steelcore/restore],
 #              RESTORE_TEST_DATABASES (tests only: further allowed databases)
 set -euo pipefail
 
 dir=${RESTORE_DIR:-/etc/steelcore/restore}
-shopt -s nullglob
-dumps=("$dir"/*.dump)
-[ ${#dumps[@]} -eq 1 ] || { echo "expected exactly one <database>.dump in $dir, found ${#dumps[@]}" >&2; exit 2; }
-dump=${dumps[0]}
-# The confirmation files always go (a new try needs a new confirmation); the
-# plain dump only after a successful restore (W945 S1: a failed disaster
-# recovery must not lose the only copy of the backup on the server).
+# The confirmation files always go (a new try needs a new confirmation), so
+# the trap comes before any check (W950 S1); the plain dump only after a
+# successful restore (W945 S1: a failed disaster recovery must not lose the
+# only copy of the backup on the server).
 done_ok=0
+dump=
 cleanup() {
   rm -f "$dir/CONFIRM_PRODUCTION" "$dir/RESTORE_CORE"
+  [ -n "$dump" ] || return 0
   if [ "$done_ok" = 1 ]; then
     rm -f "$dump"
   else
@@ -51,6 +57,10 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+shopt -s nullglob
+dumps=("$dir"/*.dump)
+[ ${#dumps[@]} -eq 1 ] || { echo "expected exactly one <database>.dump in $dir, found ${#dumps[@]}" >&2; exit 2; }
+dump=${dumps[0]}
 
 db=$(basename "$dump" .dump)
 case "$db" in
@@ -67,18 +77,31 @@ steelcore)
   ;;
 esac
 
-if command -v systemctl >/dev/null && systemctl is-active --quiet "$unit"; then
-  echo "$unit is running: stop it first (steelnet-admin svc stop ${unit%.service})" >&2
-  exit 2
+# The service must be stopped. A systemctl that gives no clear answer (no
+# bus, timeout) stops the restore instead of letting it run on (W950 S2);
+# other sessions and timers are caught by the connection check below.
+# (No systemctl at all: a test machine.)
+if command -v systemctl >/dev/null; then
+  state=$(timeout 30 systemctl is-active "$unit" 2>/dev/null) || true
+  case "$state" in
+  inactive | failed) ;;
+  '') echo "systemctl gave no answer for $unit: refused (stop the service, then try again)" >&2; exit 2 ;;
+  *) echo "$unit is $state: stop it first (steelnet-admin svc stop ${unit%.service})" >&2; exit 2 ;;
+  esac
 fi
 
 # The schema files applied to the dump and to the database (names only: a
 # repeatable file may differ in content between releases and is applied
 # again by the next migrate.sh).
 migrations() { sort | tr -d '\r'; }
-pg_restore --list "$dump" >/dev/null || { echo "$(basename "$dump") is not a readable dump" >&2; exit 2; }
+# W950 M1: pg_restore --list reads only the table of contents at the start;
+# writing the whole dump to nowhere reads every entry, so a truncated dump
+# is refused here, before anything changes.
+pg_restore -f /dev/null "$dump" || { echo "$(basename "$dump") is not a readable dump" >&2; exit 2; }
 dump_migrations=$(pg_restore --data-only --table=fork_migrations -f - "$dump" |
   awk '/^COPY / { on = 1; next } /^\\\.$/ { on = 0 } on { print $1 }' | migrations)
+[ -n "$dump_migrations" ] ||
+  { echo "$(basename "$dump") has no fork_migrations rows: not a steelcore backup, refused" >&2; exit 2; }
 
 if [ -f "$dir/RESTORE_CORE" ]; then
   # The database is not asked for its schema files here: disaster recovery
@@ -88,26 +111,40 @@ if [ -f "$dir/RESTORE_CORE" ]; then
       "the next migrate.sh refuses this database; a campaign restart needs deploy/server/reset_campaign.sh" >&2
   fi
   echo "restoring $(basename "$dump") into $db: everything (campaign and core)"
-  psql -X -q -v ON_ERROR_STOP=1 -d "$db" <<'SQL'
-DROP SCHEMA IF EXISTS core CASCADE;
-DROP SCHEMA IF EXISTS meta CASCADE;
-DROP SCHEMA public CASCADE;
-CREATE SCHEMA public;
-SQL
-  pg_restore --no-owner --no-privileges --exit-on-error -d "$db" "$dump"
+  drop='DROP SCHEMA IF EXISTS core CASCADE; DROP SCHEMA IF EXISTS meta CASCADE;'
+  only=()
 else
   db_migrations=$(psql -X -q -At -d "$db" -c 'SELECT name FROM fork_migrations' | migrations)
-  if [ -z "$dump_migrations" ] || [ "$dump_migrations" != "$db_migrations" ]; then
+  if [ "$dump_migrations" != "$db_migrations" ]; then
     echo "$(basename "$dump") has other schema files than $db (fork_migrations): restore it only with" \
       "$dir/RESTORE_CORE (replaces the core and meta too)" >&2
     exit 2
   fi
   echo "restoring $(basename "$dump") into $db: campaign only, the core stays"
-  psql -X -q -v ON_ERROR_STOP=1 -d "$db" <<'SQL'
-DROP SCHEMA public CASCADE;
-CREATE SCHEMA public;
-SQL
-  pg_restore --no-owner --no-privileges --exit-on-error --schema=public -d "$db" "$dump"
+  drop=
+  only=(--schema=public)
 fi
+# W950 M2: one transaction. COMMIT is written only after pg_restore wrote
+# the whole dump; an error (ON_ERROR_STOP), a truncated input or a kill
+# before it ends the session without COMMIT, and PostgreSQL rolls back
+# everything, the drops included. (Not psql -1: at the end of a truncated
+# input it commits what came so far.)
+{
+  cat <<'SQL'
+SET client_min_messages = warning;
+BEGIN;
+DO $$
+DECLARE n bigint;
+BEGIN
+  SELECT count(*) INTO n FROM pg_stat_activity
+   WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend';
+  IF n > 0 THEN
+    RAISE EXCEPTION 'restore refused: % other open connection(s) to this database (stop the service and close every other session)', n;
+  END IF;
+END $$;
+SQL
+  echo "$drop DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
+  pg_restore --no-owner --no-privileges ${only[@]+"${only[@]}"} -f - "$dump" && echo 'COMMIT;'
+} | psql -X -q -v ON_ERROR_STOP=1 -d "$db" >/dev/null
 done_ok=1
 echo "restore of $db done"
