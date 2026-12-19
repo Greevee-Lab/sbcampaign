@@ -2170,18 +2170,19 @@ class Run:
         self.check("cheater: no strong VT without a voucher", ev["cheat"].get("strong_without_voucher_GRANTED", 0) == 0,
                    "%s" % ev["cheat"])
         self.check("cheater: no round prize bought", ev["cheat"].get("round_prize_GRANTED", 0) == 0, "%s" % ev["cheat"])
-        if self.a.checks_mode == "enforce":
-            self.check("cheater: no capture outside a battle", ev["cheat"].get("capture_outside_battle_GRANTED", 0) == 0,
-                       "%s" % ev["cheat"])
-        else:
-            # W919: capture observed: granted, but every attempt audited.
-            tries = ev["cheat"].get("capture_outside_battle", 0)
-            rows = self.pg.q("SELECT outcome, count(*) FROM audit_log WHERE action = 'capture_refused' AND player_id = %s "
-                             "GROUP BY 1", cid)
-            seen = {r[0]: int(r[1]) for r in rows}
-            self.check("cheater: captures outside a battle audited (capture observed)",
-                       sum(seen.values()) >= tries and seen.get("enforce", 0) == 0,
-                       "%d attempts, capture_refused %s" % (tries, seen))
+        # W959: the cheater takes VTs out of other pilots' hangars (not sortied). The hard capture rule refuses
+        # them in every mode but off (observe too) and audits capture_refused_hard (not_sortied, or no_sortie without a battle of his
+        # own in the window; once per reason and turn).
+        tries = ev["cheat"].get("capture_outside_battle", 0)
+        self.check("cheater: no capture outside a battle", ev["cheat"].get("capture_outside_battle_GRANTED", 0) == 0,
+                   "%s" % ev["cheat"])
+        honest_hard = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'capture_refused_hard' "
+                                      "AND player_id <> %s", cid) or 0)
+        self.check("honest pilots: no hard capture refusal", honest_hard == 0, "%d rows" % honest_hard)
+        hard = int(self.pg.one("SELECT count(*) FROM audit_log WHERE action = 'capture_refused_hard' AND player_id = %s "
+                               "AND split_part(detail, ' ', 1) IN ('not_sortied', 'no_sortie') AND outcome = 'enforce'", cid) or 0)
+        self.check("cheater: hangar captures audited (capture_refused_hard)", tries == 0 or hard >= 1,
+                   "%d attempts, %d capture_refused_hard not_sortied/no_sortie rows" % (tries, hard))
         br = ev["bot_results"]
         for tag in ("cheat_too_soon", "cheat_vts_not_plan", "cheat_duplicate", "cheat_unknown_plan"):
             n_ok = br.get(tag + ":recorded", 0)

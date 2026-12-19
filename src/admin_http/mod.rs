@@ -22,12 +22,13 @@
 //!   sent to `/login` (303), everything else is 401.
 //! - The only write (`POST /bot-fill`) and sign-out need the session's CSRF
 //!   token; every POST is refused when the browser says it comes from another
-//!   site (`Sec-Fetch-Site`, `Origin: null`). The switch asks for a
+//!   site (`Sec-Fetch-Site` other than `same-origin`/`none`; without it
+//!   `Origin: null`, W959 Nachtrag 2). The switch asks for a
 //!   confirmation, then writes `campaign_option` and an audit row.
 //! - Every answer carries `Content-Security-Policy` (no script, styles only
 //!   from this server, no frames, forms only to this server),
 //!   `X-Frame-Options: DENY`, `Cache-Control: no-store`,
-//!   `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`.
+//!   `Referrer-Policy: same-origin`, `X-Content-Type-Options: nosniff`.
 //!   Bodies are limited to 4 KiB. Every value from the database is escaped;
 //!   invisible format characters (direction overrides, zero-width) are shown
 //!   as `[U+XXXX]`.
@@ -371,10 +372,23 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 /// The browser says the request comes from another site.
+///
+/// W959 Nachtrag 2: `Sec-Fetch-Site` first, the browser sets it itself (a
+/// page cannot): only `same-origin` and `none` (typed or bookmarked) are
+/// this page; `same-site`, `cross-site` and any other value are refused.
+/// `Origin: null` counts only without `Sec-Fetch-Site`: a browser sends it
+/// for its own form POST as well whenever the referrer policy hides the
+/// origin (Fetch, "append a request Origin header"), so with
+/// `Sec-Fetch-Site: same-origin` it is no sign of another site. Neither
+/// header is compared with `Host`, so the HTTPS proxy in front of the
+/// loopback listener changes nothing. The session cookie (`SameSite=Strict`)
+/// and the form token (CSRF, or the admin token at sign-in) are checked as
+/// before.
 fn cross_site(headers: &HeaderMap) -> bool {
-    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
-    let null_origin = headers.get(header::ORIGIN).is_some_and(|v| v.as_bytes() == b"null");
-    null_origin || site.is_some_and(|s| s != "same-origin" && s != "none")
+    match headers.get("sec-fetch-site") {
+        Some(site) => !matches!(site.as_bytes(), b"same-origin" | b"none"),
+        None => headers.get(header::ORIGIN).is_some_and(|v| v.as_bytes() == b"null"),
+    }
 }
 
 /// Percent-decode a form or query value (`+` = space). None if malformed.
@@ -457,7 +471,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // W959 Nachtrag 2: `same-origin`, not `no-referrer`: under `no-referrer`
+    // the browser sends `Origin: null` with the page's own POSTs. Other sites
+    // still get no referrer.
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
     h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));

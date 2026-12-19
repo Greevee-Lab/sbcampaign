@@ -969,13 +969,26 @@ pub async fn vt_capture(
     pilot_name: String,
     vt_list_in: VTEntryList,
 ) -> CommandResult {
-    let pg = get_pool();
+    let mut c = get_pool().acquire().await?;
+    vt_capture_in(&mut c, client, pilot_name, vt_list_in).await
+}
 
+/// Fork (W959): [`vt_capture`] on a connection, so the campaign core runs
+/// its capture check and the capture in one transaction.
+pub async fn vt_capture_in(
+    c: &mut sqlx::PgConnection,
+    client: &mut Client,
+    pilot_name: String,
+    vt_list_in: VTEntryList,
+) -> CommandResult {
+    // Fork (W959 review S2): each VT at most once (first occurrence), in
+    // both paths; a VT named twice would be answered twice.
+    let mut seen = std::collections::HashSet::with_capacity(vt_list_in.len());
+    let vt_list_in: VTEntryList = vt_list_in.into_iter().filter(|vt| seen.insert((vt.id, vt.serial))).collect();
     if get_config().steelbound_rules.enabled {
         // Fork (W830, K10): only what fits into the hangar; without place the VT is lost.
         let vts: Vec<(u16, u32)> = vt_list_in.iter().map(|vt| (vt.id, vt.serial)).collect();
-        let mut c = pg.acquire().await?;
-        let got = crate::campaign_core::hangar::capture(&mut c, client.xuid, client.faction, &vts, chrono::Utc::now(), get_config().turn_minutes).await?;
+        let got = crate::campaign_core::hangar::capture(&mut *c, client.xuid, client.faction, &vts, chrono::Utc::now(), get_config().turn_minutes).await?;
         let vt_list = got.into_iter().map(|(id, serial)| VTEntry { id, serial }).collect();
         return Ok(TxCommand::VtCapture { status: 0, pilot_name, vt_list });
     }
@@ -984,7 +997,7 @@ pub async fn vt_capture(
     // transaction under the pilot's lock); the others stay with their owner
     // and are not in the answer (the game takes the answer's list, as with
     // the campaign rules' hangar).
-    let mut transaction = pg.begin().await?;
+    let mut transaction = sqlx::Connection::begin(&mut *c).await?;
     crate::campaign_core::hangar::lock_pilot(&mut transaction, client.xuid).await?;
     let count = crate::campaign_core::hangar::vt_count(&mut transaction, client.xuid, client.faction).await?;
     let free = VT_SLOTS.saturating_sub(count) as usize;

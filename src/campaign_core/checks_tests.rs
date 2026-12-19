@@ -353,9 +353,11 @@ async fn db_capture_checks() {
     let allowed = checks::check_capture(&pool, &c, me, Faction::Hsd, list(), now).await.unwrap();
     assert_eq!(allowed.iter().map(|v| v.serial()).collect::<Vec<_>>(), vec![serial(1) as u32]);
     assert_eq!(audits(&pool, me, "capture_refused").await, 1);
-    // Observe: nothing is taken out, the refusal is audited.
+    // Observe: the window refusal (foreign battle) is only audited; W959: the
+    // own side's VT and the VT without a garage row are refused in every mode.
     let o = ServerChecks { modes: Modes::all(Mode::Observe), ..c.clone() };
-    assert_eq!(checks::check_capture(&pool, &o, me, Faction::Hsd, list(), now).await.unwrap().len(), 4);
+    let observed = checks::check_capture(&pool, &o, me, Faction::Hsd, list(), now).await.unwrap();
+    assert_eq!(observed.iter().map(|v| v.serial()).collect::<Vec<_>>(), vec![serial(1) as u32, serial(2) as u32]);
     // Once captured (now mine, not out on a sortie) it cannot be captured again.
     sqlx::query("UPDATE garage SET xuid = $1, faction = 'hsd', sortied = false WHERE \"serial\" = $2 AND \"type\" = 5")
         .bind(me)
@@ -435,6 +437,10 @@ async fn db_capture_once_through_the_hangar() {
     assert_eq!(left, 0);
     // ... and nobody of the battle can capture it afterwards.
     assert!(checks::check_capture(&pool, &c, mate, Faction::Hsd, vt(2), now).await.unwrap().is_empty());
-    assert_eq!(audits(&pool, me, "capture_refused").await, 1);
-    assert_eq!(audits(&pool, mate, "capture_refused").await, 2);
+    // W959: both are refused by the hard rule before the battle window (the
+    // captor's own VT, a team mate's VT, a VT without a garage row).
+    assert_eq!(audits(&pool, me, "capture_refused").await, 0);
+    assert_eq!(audits(&pool, mate, "capture_refused").await, 0);
+    assert_eq!(audits(&pool, me, "capture_refused_hard").await, 1, "own_vt");
+    assert_eq!(audits(&pool, mate, "capture_refused_hard").await, 2, "own_side, no_garage");
 }

@@ -372,9 +372,10 @@ compare), failed attempts share one bucket (5, then one per 12 s, then 429);
 a random session id in an `HttpOnly; SameSite=Strict` cookie, idle 30 min,
 at most 12 h, at most 8 sessions, gone on restart; every path except `/login`
 and `/style.css` needs a session; the only write and sign-out need the
-session's CSRF token, cross-site posts are refused; CSP without script,
+session's CSRF token, posts from another site are refused (`Sec-Fetch-Site`,
+without it `Origin: null`); CSP without script,
 `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Referrer-Policy:
-no-referrer`; bodies up to 4 KiB; every value from the database is
+same-origin` (W959 Nachtrag 2); bodies up to 4 KiB; every value from the database is
 HTML-escaped, invisible format characters (text direction overrides,
 zero-width characters) are shown as `[U+XXXX]`. The page shows no tickets,
 keys, tokens or IP addresses.
