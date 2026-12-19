@@ -895,3 +895,104 @@ fn db_w923_bot_fill_off_answers_no_bots() {
         ]);
     });
 }
+
+/// W961: a plan is spent once its battle is opened. Host died or his result
+/// was refused: the battle has the plan but no bot result. The next lobby of
+/// the same shape gets a new plan (new wire id), the old one is superseded,
+/// and the host's report of the next mission opens a battle of the new plan
+/// (`battle::assign`), not one tied to the old battle.
+#[test]
+fn db_ext_plan_with_battle_is_not_reused() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), generous_limits());
+        let host = synthetic_account(61);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("W961Host", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let player = player_of(&pool, host).await.unwrap();
+        let turn = current_turn(&pool).await;
+        let req = lobby(host, turn);
+        let (round,): (i16,) =
+            sqlx::query_as("SELECT round FROM settings ORDER BY round DESC, turn DESC LIMIT 1").fetch_one(&pool).await.unwrap();
+        // The host's own report at the end of a mission, put into its battle as the gateway does.
+        let report = |key: u8| {
+            let pool = pool.clone();
+            async move {
+                let mut conn = pool.acquire().await.unwrap();
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, at, lobby_key)
+                     VALUES ($1, $1, 'user_points', $2, $3, 1, 'hsd', $4, now(), $5) RETURNING result_id",
+                )
+                .bind(player)
+                .bind(round)
+                .bind(turn as i16)
+                .bind(vec![10i64, 20, 0, 0, 1, 0, 1, 0, 0, 2])
+                .bind(vec![key; 16])
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                let battle = super::battle::assign(&mut tx, id).await.unwrap();
+                tx.commit().await.unwrap();
+                battle
+            }
+        };
+        let plan_of = |battle: i64| {
+            let pool = pool.clone();
+            async move {
+                let wire: Option<i64> = sqlx::query_scalar(
+                    "SELECT p.wire_id FROM battle b JOIN battle_plan p ON p.plan_id = b.plan_id WHERE b.battle_id = $1",
+                )
+                .bind(battle)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+                wire
+            }
+        };
+
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotPlanReq, 1, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        let first = ext::parse_bot_plan_resp(&f.payload).unwrap();
+        // Before the mission: the same shape again is the same plan (lobby re-forms).
+        let f = ask(&mut c, FrameType::BotPlanReq, 2, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        assert_eq!(ext::parse_bot_plan_resp(&f.payload).unwrap(), first);
+        drop(c);
+        task.await.unwrap();
+
+        // Mission 1 ended without a bot result (the host died): its battle has
+        // the plan and stays open, which already spends the plan.
+        let battle1 = report(0x61).await;
+        assert_eq!(plan_of(battle1).await, Some(first.plan_id as i64));
+
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotPlanReq, 3, &ext::encode_bot_plan_req(&req)).await.unwrap();
+        let second = ext::parse_bot_plan_resp(&f.payload).unwrap();
+        drop(c);
+        task.await.unwrap();
+        assert_ne!(second.plan_id, first.plan_id, "a plan with a battle is spent");
+        let rows: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT wire_id, superseded_at IS NOT NULL FROM battle_plan WHERE host_player_id = $1 ORDER BY created_at",
+        )
+        .bind(player)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(first.plan_id as i64, true), (second.plan_id as i64, false)]);
+
+        // Mission 2 (another lobby): its own battle with the new plan.
+        let battle2 = report(0x62).await;
+        assert_ne!(battle2, battle1);
+        assert_eq!(plan_of(battle2).await, Some(second.plan_id as i64));
+
+        sqlx::query("UPDATE gateway_result SET battle_id = NULL WHERE battle_id = ANY($1)")
+            .bind(vec![battle1, battle2])
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM gateway_result WHERE player_id = $1").bind(player).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM battle WHERE battle_id = ANY($1)").bind(vec![battle1, battle2]).execute(&pool).await.unwrap();
+    });
+}
