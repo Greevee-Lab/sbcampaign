@@ -398,8 +398,8 @@ only still go down to 0. A new release is enough (no migration, no
 configuration change); battles already planned keep their plan. A server that
 loads its own table (`[bots] strength_table`) keeps the old rule until the
 file gets the field (missing = 0). Expect a higher share "at the limit" in
-the calibration report: a side at its floor (100 against players) now counts
-as at the limit, and some lobbies (a weak player with Gen-1 own bots in turn 1)
+the calibration report: a side held at its floor (100 against players) while
+the plan misses 50 % counts as at the limit, and some lobbies (a weak player with Gen-1 own bots in turn 1)
 can no longer be balanced to 50 %. See FORK.md, W978 row.
 
 ## Steelbound gateway

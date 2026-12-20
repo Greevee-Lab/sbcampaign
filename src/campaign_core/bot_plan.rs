@@ -245,9 +245,10 @@ pub struct BotPlan {
     pub sides: [PlanSideResult; 2],
     /// Predicted win chance of side 0.
     pub win_chance: f64,
-    /// A side with bots sits at an end of its strength grid (its floor, 0 or
-    /// `min_strength_vs_humans` against players (W978), or 300): the plan
-    /// could not go further (calibration report K19).
+    /// A side with bots sits at strength 0 or 300, or at its floor
+    /// `min_strength_vs_humans` against players (W978) while the win chance
+    /// stays beyond the plan tolerance: the plan could not go further
+    /// (calibration report K19).
     pub at_limit: bool,
 }
 
@@ -632,10 +633,17 @@ pub fn compute_plan(input: &PlanInput, table: &StrengthTable, plan_id: Uuid) -> 
         req.sides[i].humans.iter().map(|h| vt_data(h.vt_type).map_or(0, |v| v.value)).sum::<i32>()
             + vts[i].iter().map(|v| v.value).sum::<i32>()
     });
-    // At the limit: a bot side at an end of its grid (W978: its floor, 0 or
-    // `min_strength_vs_humans`, or 300).
+    // At the limit: a bot side at strength 0 or 300 (K19), or at the floor
+    // `min_strength_vs_humans` (W978) while the plan stays beyond the plan
+    // tolerance: the floor held the bots up. Bots at the floor of a fair plan
+    // are the usual choice against unrated players (veteran Elo = strength
+    // 100, nearest to the players' mean), not a limit (review W978, SOLL 1).
     let at_limit = (0..2).any(|i| {
-        sc.strength[i].is_some_and(|s| s == side_floor(table, [elos[0].as_slice(), elos[1].as_slice()], i) || s == super::bot_strength::STRENGTH_MAX)
+        sc.strength[i].is_some_and(|s| {
+            s == super::bot_strength::STRENGTH_MIN
+                || s == super::bot_strength::STRENGTH_MAX
+                || (sc.off > 0 && s == side_floor(table, [elos[0].as_slice(), elos[1].as_slice()], i))
+        })
     });
     let side = |i: usize| PlanSideResult {
         side: req.sides[i].side,

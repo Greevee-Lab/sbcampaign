@@ -216,6 +216,7 @@ impl StrengthTable {
 
     /// The strength grid from `min` (a grid value): min, min + 10, ..., 300.
     pub fn grid_from(min: u16) -> impl Iterator<Item = u16> + Clone {
+        debug_assert!(min <= STRENGTH_MAX && min % STRENGTH_STEP == 0, "grid_from({min}): not a grid value");
         (min..=STRENGTH_MAX).step_by(usize::from(STRENGTH_STEP))
     }
 

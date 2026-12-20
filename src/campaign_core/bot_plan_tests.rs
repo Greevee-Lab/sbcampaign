@@ -661,7 +661,9 @@ async fn db_bot_plan_is_stored_and_recomputed() {
     // combat values tracked in this database by the other tests). Before W978
     // the bot strengths evened out the difference to 50 % within the plan
     // tolerance; now both bot sides face a player and start at 100, so the
-    // weaker side's bots may reach 300 first: 50 % or at the limit.
+    // weaker side's bots may reach 300 first: 50 % or at the limit (since the
+    // review of W978 "at the limit" at the floor only beyond the tolerance, so
+    // this no longer passes for every plan at 100).
     let fair = (plan.win_chance - 0.5).abs() * 100.0 < table().plan_tolerance_pp + 0.05;
     assert!(fair || plan.at_limit, "{plan:?}");
     assert!(plan.sides.iter().all(|s| s.bot_strength.is_some_and(|s| s >= 100)), "{plan:?}");
@@ -897,13 +899,23 @@ fn w978_own_bots_against_a_bot_side_may_stay_below_the_minimum() {
 #[test]
 fn w978_at_limit_at_the_floor_of_the_side() {
     // One HSD veteran with 2 own bots against 3 PRF bots, turn 4: the PRF bots
-    // sit at their floor 100 -> at the limit; before W978 70, not at the limit.
+    // sit at their floor 100 (before W978 70), but the plan is fair (49.6 %):
+    // not at the limit (review W978, SOLL 1).
     let inp = input(4, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
     let before = compute_plan(&inp, &table_before_w978(), pid(5)).unwrap();
     assert_eq!(strengths(&before), (Some(140), Some(70)));
     assert!(!before.at_limit);
     let p = compute_plan(&inp, table(), pid(5)).unwrap();
     assert_eq!(strengths(&p), (Some(110), Some(100)));
+    assert!((p.win_chance - 0.5).abs() * 100.0 <= table().plan_tolerance_pp, "{p:?}");
+    assert!(!p.at_limit, "{p:?}");
+    // Two strong players with 1 bot against 3 players (c = 0): their bot
+    // would need less than 100, the floor holds it there, the other side has
+    // no bots to even it out and the plan misses 50 %: at the limit by the
+    // floor alone (not at 0 or 300).
+    let p = strength_case(&concept_table_w978(), &[1700.0, 1700.0], &[1500.0, 1500.0, 1500.0]);
+    assert_eq!(strengths(&p), (Some(100), None), "{p:?}");
+    assert!((p.win_chance - 0.5).abs() * 100.0 > table().plan_tolerance_pp, "{p:?}");
     assert!(p.at_limit, "{p:?}");
     // Own bots at 100 against a bot side are not at their floor (0).
     let inp = input(4, side(PlanSide::Prf, &[("Falchion", 1379.0)], 2, 1), side(PlanSide::Hsd, &[], 3, 10));
