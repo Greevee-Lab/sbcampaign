@@ -245,8 +245,10 @@ pub struct BotPlan {
     pub sides: [PlanSideResult; 2],
     /// Predicted win chance of side 0.
     pub win_chance: f64,
-    /// A side with bots sits at an end of the strength scale (0 or 300):
-    /// the plan could not go further (calibration report K19).
+    /// A side with bots sits at strength 0 or 300, or at its floor
+    /// `min_strength_vs_humans` against players (W978) while the win chance
+    /// stays beyond the plan tolerance: the plan could not go further
+    /// (calibration report K19).
     pub at_limit: bool,
 }
 
@@ -426,16 +428,31 @@ fn off_beyond(p: f64, tolerance_pp: f64) -> i64 {
     (((p - 0.5).abs() * 100.0 - tolerance_pp).max(0.0) * 10.0).round() as i64
 }
 
-/// Team strengths of both sides for every pair of bot strengths of the grid
-/// (one entry for a side without bots): (team 0 - team 1, sorted).
+/// Lowest strength of side `i`'s bots (W978): the table's
+/// `min_strength_vs_humans` when the opposing side has players, else 0.
+fn side_floor(table: &StrengthTable, humans: [&[f64]; 2], i: usize) -> u16 {
+    table.floor(!humans[1 - i].is_empty())
+}
+
+/// The strengths the plan may give each side (§12.2, W978): `None` alone
+/// for a side without bots, else the grid from the side's floor
+/// ([`side_floor`]) to 300. The one grid of [`strength_differences`] (the
+/// VT choice) and [`choose_strength`], so both see the same pairs.
+fn side_grids(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2]) -> [Vec<Option<u16>>; 2] {
+    std::array::from_fn(|i| {
+        if bots[i] == 0 { vec![None] } else { StrengthTable::grid_from(side_floor(table, humans, i)).map(Some).collect() }
+    })
+}
+
+/// Team strengths of both sides for every pair of bot strengths of the
+/// sides' grids ([`side_grids`]): (team 0 - team 1, sorted).
 fn strength_differences(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2]) -> Vec<f64> {
-    let grid = |n: u8| -> Vec<f64> {
-        if n == 0 { vec![0.0] } else { StrengthTable::grid().map(|s| table.elo(s)).collect() }
-    };
-    let mut d: Vec<f64> = Vec::new();
-    for ea in grid(bots[0]) {
-        for eb in grid(bots[1]) {
-            d.push(rating::team_strength(humans[0], bots[0], ea) - rating::team_strength(humans[1], bots[1], eb));
+    let elo = |s: Option<u16>| s.map_or(0.0, |s| table.elo(s));
+    let [ga, gb] = side_grids(table, humans, bots);
+    let mut d: Vec<f64> = Vec::with_capacity(ga.len() * gb.len());
+    for &sa in &ga {
+        for &sb in &gb {
+            d.push(rating::team_strength(humans[0], bots[0], elo(sa)) - rating::team_strength(humans[1], bots[1], elo(sb)));
         }
     }
     d.sort_by(f64::total_cmp);
@@ -469,17 +486,16 @@ struct StrengthChoice {
     near: f64,
 }
 
-/// Bot strength per side (§12.2) for a VT part `x` of D.
+/// Bot strength per side (§12.2) for a VT part `x` of D, from the sides'
+/// grids ([`side_grids`], W978).
 fn choose_strength(table: &StrengthTable, humans: [&[f64]; 2], bots: [u8; 2], x: f64) -> StrengthChoice {
     let all: Vec<f64> = humans[0].iter().chain(humans[1].iter()).copied().collect();
     let h_mean = all.iter().sum::<f64>() / all.len().max(1) as f64;
-    let grid = |n: u8| -> Vec<Option<u16>> {
-        if n == 0 { vec![None] } else { StrengthTable::grid().map(Some).collect() }
-    };
+    let [ga, gb] = side_grids(table, humans, bots);
     let mut best: Option<StrengthChoice> = None;
-    for sa in grid(bots[0]) {
+    for &sa in &ga {
         let ea = sa.map_or(0.0, |s| table.elo(s));
-        for sb in grid(bots[1]) {
+        for &sb in &gb {
             let eb = sb.map_or(0.0, |s| table.elo(s));
             let t0 = rating::team_strength(humans[0], bots[0], ea);
             let t1 = rating::team_strength(humans[1], bots[1], eb);
@@ -617,7 +633,18 @@ pub fn compute_plan(input: &PlanInput, table: &StrengthTable, plan_id: Uuid) -> 
         req.sides[i].humans.iter().map(|h| vt_data(h.vt_type).map_or(0, |v| v.value)).sum::<i32>()
             + vts[i].iter().map(|v| v.value).sum::<i32>()
     });
-    let at_limit = sc.strength.iter().flatten().any(|&s| s == 0 || s == super::bot_strength::STRENGTH_MAX);
+    // At the limit: a bot side at strength 0 or 300 (K19), or at the floor
+    // `min_strength_vs_humans` (W978) while the plan stays beyond the plan
+    // tolerance: the floor held the bots up. Bots at the floor of a fair plan
+    // are the usual choice against unrated players (veteran Elo = strength
+    // 100, nearest to the players' mean), not a limit (review W978, SOLL 1).
+    let at_limit = (0..2).any(|i| {
+        sc.strength[i].is_some_and(|s| {
+            s == super::bot_strength::STRENGTH_MIN
+                || s == super::bot_strength::STRENGTH_MAX
+                || (sc.off > 0 && s == side_floor(table, [elos[0].as_slice(), elos[1].as_slice()], i))
+        })
+    });
     let side = |i: usize| PlanSideResult {
         side: req.sides[i].side,
         bot_vts: vts[i].iter().map(|v| v.vt_type).collect(),

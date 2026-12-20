@@ -87,8 +87,10 @@ fn strength_table_is_the_w738_curve() {
     let t = StrengthTable::parse(BUILTIN_TABLE).unwrap();
     // W840: c from the bot lab (W828), VT difference per member limited to +-50;
     // W841: plan tolerance 0.5 percentage points; W852: combat values; W865:
-    // measured combat values (W853), VT tolerance 2 percentage points.
-    assert_eq!(t.version, "w738-pw8-w828-w841-w853-w865-2026-12-12");
+    // measured combat values (W853), VT tolerance 2 percentage points; W978:
+    // bots against players at least veteran (same curve, other plans).
+    assert_eq!(t.version, "w738-pw8-w828-w841-w853-w865-w978-2026-12-20");
+    assert_eq!(t.min_strength_vs_humans, 100);
     let cv = t.vt_combat.as_ref().expect("W852: [vt_combat]");
     assert_eq!((cv.version.as_str(), cv.rate, cv.max_drift), ("w853-w865-2026-12-12", 8.0, 400.0));
     assert_eq!((cv.rate_sd_ref, cv.cap), (Some(300.0), 600.0));
@@ -146,8 +148,10 @@ fn strength_table_refuses_broken_files() {
 /// The table of the concept's §12.2 examples: the measured curve with c = 0
 /// (the table there was computed before the bot lab measured c; with c the
 /// Gen-1 VT sums of the two sides differ, HSD 10 against PRF 15/20 per VT).
+/// W978: without the minimum strength against players (the concept's
+/// numbers); [`concept_table_w978`] has the built-in minimum.
 fn concept_table() -> StrengthTable {
-    StrengthTable { vt_factor: 0.0, vt_combat: None, ..table().clone() }
+    StrengthTable { vt_factor: 0.0, vt_combat: None, min_strength_vs_humans: 0, ..table().clone() }
 }
 
 /// W852: the table without `[vt_combat]`: the VT part is `c` x value (the
@@ -653,11 +657,16 @@ async fn db_bot_plan_is_stored_and_recomputed() {
     .unwrap();
     assert_eq!((n, version.as_str(), limit, host), (1, table().version.as_str(), plan.at_limit, Some(a.player_id)));
     assert!((chance - plan.win_chance).abs() < 1e-12);
-    // Two veterans without a rating, Gen 1 against Gen 1: 50 % within the
-    // plan tolerance (W852: with the combat values tracked in this database by
-    // the other tests; the bot strengths even out the difference).
-    assert!((plan.win_chance - 0.5).abs() * 100.0 < table().plan_tolerance_pp + 0.05, "{}", plan.win_chance);
-    assert!(plan.sides.iter().all(|s| s.bot_strength.is_some()));
+    // Two veterans without a rating, Gen 1 against Gen 1 (W852: with the
+    // combat values tracked in this database by the other tests). Before W978
+    // the bot strengths evened out the difference to 50 % within the plan
+    // tolerance; now both bot sides face a player and start at 100, so the
+    // weaker side's bots may reach 300 first: 50 % or at the limit (since the
+    // review of W978 "at the limit" at the floor only beyond the tolerance, so
+    // this no longer passes for every plan at 100).
+    let fair = (plan.win_chance - 0.5).abs() * 100.0 < table().plan_tolerance_pp + 0.05;
+    assert!(fair || plan.at_limit, "{plan:?}");
+    assert!(plan.sides.iter().all(|s| s.bot_strength.is_some_and(|s| s >= 100)), "{plan:?}");
 
     // Recompute from the stored input: the same plan.
     let (stored, again) = recompute_stored_plan(&pool, table(), plan.plan_id).await.unwrap();
@@ -764,3 +773,156 @@ async fn db_calibration_report_is_written_for_admins() {
 }
 
 
+
+// ---- W978: minimum strength against players ----------------------------------
+
+/// The concept's table (c = 0) with the built-in minimum strength against
+/// players (100).
+fn concept_table_w978() -> StrengthTable {
+    StrengthTable { min_strength_vs_humans: table().min_strength_vs_humans, ..concept_table() }
+}
+
+/// The built-in table without the minimum (the plans before W978).
+fn table_before_w978() -> StrengthTable {
+    StrengthTable { min_strength_vs_humans: 0, ..table().clone() }
+}
+
+/// The strengths of a plan.
+fn strengths(p: &BotPlan) -> (Option<u16>, Option<u16>) {
+    (p.sides[0].bot_strength, p.sides[1].bot_strength)
+}
+
+#[test]
+fn w978_min_strength_vs_humans_parses() {
+    let points = "points = [[0, 0], [300, 400]]\n";
+    let with = |line: &str| StrengthTable::parse(&format!("version = \"v1\"\nbase = 1000\n{line}\n{points}"));
+    assert_eq!(with("").unwrap().min_strength_vs_humans, 0, "missing = 0, the rule before W978");
+    for ok in [0u16, 10, 100, 300] {
+        assert_eq!(with(&format!("min_strength_vs_humans = {ok}")).unwrap().min_strength_vs_humans, ok);
+    }
+    for (bad, why) in [("15", "not a multiple of 10"), ("310", "above 300"), ("-10", "negative"), ("100.0", "not an integer"), ("\"100\"", "a string")] {
+        assert!(
+            matches!(with(&format!("min_strength_vs_humans = {bad}")), Err(StrengthTableError::Invalid(_))),
+            "{why}"
+        );
+    }
+    assert_eq!(table().min_strength_vs_humans, 100, "built-in table: veteran (user decision 20.12.)");
+    assert_eq!(w852_table().min_strength_vs_humans, 0, "W852 fixture: no minimum");
+    assert_eq!(StrengthTable::grid_from(100).collect::<Vec<_>>().len(), 21);
+    assert_eq!((table().floor(true), table().floor(false)), (100, 0));
+}
+
+#[test]
+fn w978_concept_table_never_below_the_minimum_against_players() {
+    let t = concept_table_w978();
+    let lobbies: Vec<(Vec<f64>, Vec<f64>)> = vec![
+        (vec![1379.0], vec![]),
+        (vec![1150.0], vec![]),
+        (vec![1600.0], vec![]),
+        (vec![1500.0], vec![1300.0]),
+        (vec![1500.0, 1300.0], vec![1400.0]),
+        (vec![1550.0, 1550.0], vec![]),
+        (vec![900.0], vec![]),
+        (vec![1100.0], vec![1700.0]),
+        (vec![1200.0, 1200.0], vec![]),
+    ];
+    for (a, b) in &lobbies {
+        let p = strength_case(&t, a, b);
+        // Side 1 always faces the players of side 0; side 0 faces players
+        // only when side 1 has some.
+        let s1 = p.sides[1].bot_strength.unwrap();
+        assert!(s1 >= 100, "{a:?} vs {b:?}: {p:?}");
+        if !b.is_empty() {
+            assert!(p.sides[0].bot_strength.unwrap() >= 100, "{a:?} vs {b:?}: {p:?}");
+        }
+        // Expectation and team strengths follow the chosen strengths (c = 0:
+        // D is the team difference alone).
+        let team = |h: &[f64], i: usize| {
+            super::rating::team_strength(h, 3 - h.len() as u8, p.sides[i].bot_strength.map_or(0.0, |s| t.elo(s)))
+        };
+        assert!((p.sides[0].team_elo - team(a, 0)).abs() < 1e-9, "{a:?} vs {b:?}");
+        assert!((p.sides[1].team_elo - team(b, 1)).abs() < 1e-9, "{a:?} vs {b:?}");
+        assert!((p.win_chance - win_chance(p.sides[0].team_elo - p.sides[1].team_elo)).abs() < 1e-12, "{a:?} vs {b:?}");
+    }
+    // The concept's rows where the opposing bots were below 100 (60 / 90
+    // against 300 / ...) now start at 100; rows already at 100 or above keep
+    // their strengths.
+    assert_eq!(strengths(&strength_case(&t, &[1379.0], &[])), (Some(100), Some(100)));
+    assert_eq!(strengths(&strength_case(&t, &[1600.0], &[])), (Some(120), Some(300)));
+    assert_eq!(strengths(&strength_case(&t, &[1500.0], &[1300.0])), (Some(100), Some(300)));
+    assert_eq!(strengths(&strength_case(&t, &[1500.0, 1300.0], &[1400.0])), (Some(110), Some(110)));
+    let weak = strength_case(&t, &[1150.0], &[]);
+    assert_eq!(weak.sides[1].bot_strength, Some(100), "before W978: 60 against 60");
+    // With minimum 0 the concept's table is unchanged (bot_strength_table_of_the_concept).
+    assert_eq!(strengths(&strength_case(&concept_table(), &[1150.0], &[])), (Some(60), Some(60)));
+}
+
+#[test]
+fn w978_prf_player_against_bots_no_longer_gets_strength_10() {
+    // A PRF player (Blade, Elo 1200) with 3 own bots against 4 RB bots, turn
+    // 8; and a PRF player (Prominence M3, Elo 1450) with 2 own bots against 4
+    // RB bots, turn 6: before W978 the opposing bots got strength 10.
+    for (turn, vt_name, elo, own, want_before, want) in
+        [(8u16, "Blade", 1200.0, 3u8, (Some(70), Some(10)), (Some(130), Some(120))), (6, "Prominence M3", 1450.0, 2, (Some(60), Some(10)), (Some(130), Some(150)))]
+    {
+        let inp = input(turn, side(PlanSide::Prf, &[(vt_name, elo)], own, 1), side(PlanSide::Rb, &[], 4, 10));
+        let before = compute_plan(&inp, &table_before_w978(), pid(5)).unwrap();
+        assert_eq!(strengths(&before), want_before, "{vt_name}");
+        let p = compute_plan(&inp, table(), pid(5)).unwrap();
+        assert_eq!(strengths(&p), want, "{vt_name}");
+        assert!(p.sides[1].bot_strength.unwrap() >= 100);
+        // Still a fair battle: within the plan tolerance of 50 %.
+        assert!((p.win_chance - 0.5).abs() <= table().plan_tolerance_pp / 100.0, "{vt_name}: {}", p.win_chance);
+        assert!(!p.at_limit, "{vt_name}");
+        assert_eq!(p.table_version, table().version);
+    }
+}
+
+#[test]
+fn w978_own_bots_against_a_bot_side_may_stay_below_the_minimum() {
+    // A player's own bots face a side without players: their grid starts at 0.
+    let inp = input(1, side(PlanSide::Hsd, &[("Vitzh", 1100.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
+    let p = compute_plan(&inp, table(), pid(5)).unwrap();
+    assert_eq!(strengths(&p), (Some(40), Some(110)));
+    assert!(!p.at_limit);
+    // A strong player alone (concept table): the opposing bots reach 300, the
+    // own bots go down to balance.
+    let p = strength_case(&concept_table_w978(), &[2000.0], &[]);
+    assert!(p.sides[0].bot_strength.unwrap() < 100 && p.sides[1].bot_strength.unwrap() >= 100, "{p:?}");
+    // Players on both sides: all bots face players.
+    let inp = input(8, side(PlanSide::Hsd, &[("Vitzh", 1379.0), ("Vitzh", 1379.0)], 1, 1), side(PlanSide::Prf, &[("Falchion", 1379.0)], 2, 10));
+    let before = compute_plan(&inp, &table_before_w978(), pid(5)).unwrap();
+    let p = compute_plan(&inp, table(), pid(5)).unwrap();
+    assert_eq!((strengths(&before), strengths(&p)), ((Some(120), Some(80)), (Some(100), Some(100))));
+}
+
+#[test]
+fn w978_at_limit_at_the_floor_of_the_side() {
+    // One HSD veteran with 2 own bots against 3 PRF bots, turn 4: the PRF bots
+    // sit at their floor 100 (before W978 70), but the plan is fair (49.6 %):
+    // not at the limit (review W978, SOLL 1).
+    let inp = input(4, side(PlanSide::Hsd, &[("Vitzh", 1379.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
+    let before = compute_plan(&inp, &table_before_w978(), pid(5)).unwrap();
+    assert_eq!(strengths(&before), (Some(140), Some(70)));
+    assert!(!before.at_limit);
+    let p = compute_plan(&inp, table(), pid(5)).unwrap();
+    assert_eq!(strengths(&p), (Some(110), Some(100)));
+    assert!((p.win_chance - 0.5).abs() * 100.0 <= table().plan_tolerance_pp, "{p:?}");
+    assert!(!p.at_limit, "{p:?}");
+    // Two strong players with 1 bot against 3 players (c = 0): their bot
+    // would need less than 100, the floor holds it there, the other side has
+    // no bots to even it out and the plan misses 50 %: at the limit by the
+    // floor alone (not at 0 or 300).
+    let p = strength_case(&concept_table_w978(), &[1700.0, 1700.0], &[1500.0, 1500.0, 1500.0]);
+    assert_eq!(strengths(&p), (Some(100), None), "{p:?}");
+    assert!((p.win_chance - 0.5).abs() * 100.0 > table().plan_tolerance_pp, "{p:?}");
+    assert!(p.at_limit, "{p:?}");
+    // Own bots at 100 against a bot side are not at their floor (0).
+    let inp = input(4, side(PlanSide::Prf, &[("Falchion", 1379.0)], 2, 1), side(PlanSide::Hsd, &[], 3, 10));
+    let p = compute_plan(&inp, table(), pid(5)).unwrap();
+    assert_eq!(strengths(&p), (Some(100), Some(110)));
+    assert!(!p.at_limit, "{p:?}");
+    // The concept's weak player (900): both ends.
+    let weak = strength_case(&concept_table_w978(), &[900.0], &[]);
+    assert!(weak.at_limit && weak.sides[1].bot_strength.unwrap() >= 100, "{weak:?}");
+}

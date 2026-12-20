@@ -59,6 +59,15 @@ pub struct StrengthTable {
     /// `plan_tolerance_pp`, at most [`PLAN_TOLERANCE_PP_MAX`]; a table
     /// without it takes `plan_tolerance_pp` (the rule of W852).
     pub vt_tolerance_pp: f64,
+    /// Lowest strength of bots that face players (W978, user decision
+    /// 20.12.2026): a bot side whose opposing side has players gets strengths
+    /// from this value up to 300 only. Below veteran (100) the bots lack the
+    /// defender and escort roles (W973), and a player alone often got
+    /// opponents at strength 10. Bots on a side against bots only (a player's
+    /// own bots against a side without players) keep the whole grid from 0.
+    /// A multiple of [`STRENGTH_STEP`], at most [`STRENGTH_MAX`]; a table
+    /// without it takes 0 (the rule before W978).
+    pub min_strength_vs_humans: u16,
     /// Measured points (strength, Elo above `base`), strictly increasing in
     /// strength, non-decreasing in Elo, from 0 to 300.
     pub points: Vec<(u16, f64)>,
@@ -85,7 +94,7 @@ impl StrengthTable {
     /// ...]`, optional `[vt_combat]` (W852); missing `vt_factor` = 0, missing `vt_diff_cap` =
     /// [`VT_DIFF_CAP_DEFAULT`], missing `plan_tolerance_pp` =
     /// [`PLAN_TOLERANCE_PP_DEFAULT`], missing `vt_tolerance_pp` (W865) =
-    /// `plan_tolerance_pp`).
+    /// `plan_tolerance_pp`, missing `min_strength_vs_humans` (W978) = 0).
     pub fn parse(text: &str) -> Result<Self, StrengthTableError> {
         let root: toml::Table = text.parse().map_err(|e| invalid(format!("not TOML: {e}")))?;
         let version = root
@@ -112,6 +121,13 @@ impl StrengthTable {
             Some(v) => num(v).ok_or_else(|| invalid("vt_tolerance_pp is not a number"))?,
             None => plan_tolerance_pp,
         };
+        let min_strength_vs_humans = match root.get("min_strength_vs_humans") {
+            Some(v) => v
+                .as_integer()
+                .and_then(|s| u16::try_from(s).ok())
+                .ok_or_else(|| invalid("min_strength_vs_humans is not a strength 0..300"))?,
+            None => 0,
+        };
         let raw = root.get("points").and_then(|v| v.as_array()).ok_or_else(|| invalid("points missing"))?;
         let mut points = Vec::with_capacity(raw.len());
         for p in raw {
@@ -131,7 +147,7 @@ impl StrengthTable {
             ),
             None => None,
         };
-        let t = Self { version, base, vt_factor, vt_diff_cap, plan_tolerance_pp, vt_tolerance_pp, points, vt_combat };
+        let t = Self { version, base, vt_factor, vt_diff_cap, plan_tolerance_pp, vt_tolerance_pp, min_strength_vs_humans, points, vt_combat };
         t.check()?;
         Ok(t)
     }
@@ -149,6 +165,11 @@ impl StrengthTable {
         }
         if !(self.vt_tolerance_pp.is_finite() && (self.plan_tolerance_pp..=PLAN_TOLERANCE_PP_MAX).contains(&self.vt_tolerance_pp)) {
             return Err(invalid(format!("vt_tolerance_pp must be a number in plan_tolerance_pp..{PLAN_TOLERANCE_PP_MAX}")));
+        }
+        if self.min_strength_vs_humans > STRENGTH_MAX || self.min_strength_vs_humans % STRENGTH_STEP != 0 {
+            return Err(invalid(format!(
+                "min_strength_vs_humans must be a multiple of {STRENGTH_STEP} in {STRENGTH_MIN}..{STRENGTH_MAX}"
+            )));
         }
         if self.points.first().map(|p| p.0) != Some(STRENGTH_MIN) || self.points.last().map(|p| p.0) != Some(STRENGTH_MAX) {
             return Err(invalid("points must start at strength 0 and end at 300"));
@@ -190,7 +211,19 @@ impl StrengthTable {
 
     /// The strength grid of the bot plan: 0, 10, ..., 300.
     pub fn grid() -> impl Iterator<Item = u16> + Clone {
-        (STRENGTH_MIN..=STRENGTH_MAX).step_by(usize::from(STRENGTH_STEP))
+        Self::grid_from(STRENGTH_MIN)
+    }
+
+    /// The strength grid from `min` (a grid value): min, min + 10, ..., 300.
+    pub fn grid_from(min: u16) -> impl Iterator<Item = u16> + Clone {
+        debug_assert!(min <= STRENGTH_MAX && min % STRENGTH_STEP == 0, "grid_from({min}): not a grid value");
+        (min..=STRENGTH_MAX).step_by(usize::from(STRENGTH_STEP))
+    }
+
+    /// Lowest strength of a bot side (W978): [`Self::min_strength_vs_humans`]
+    /// when the opposing side has players, else 0.
+    pub fn floor(&self, faces_humans: bool) -> u16 {
+        if faces_humans { self.min_strength_vs_humans } else { STRENGTH_MIN }
     }
 }
 

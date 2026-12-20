@@ -379,14 +379,18 @@ fn oracle(inp: &PlanInput, t: &StrengthTable) -> (i64, u32, i64, i32) {
         })
         .collect();
     let (ea, eb) = (elo(&req.sides[0]), elo(&req.sides[1]));
-    let grid = |n: u8| -> Vec<f64> { if n == 0 { vec![0.0] } else { StrengthTable::grid().map(|s| t.elo(s)).collect() } };
+    // W978: a bot side facing players starts at the table's minimum.
+    let grid = |i: usize| -> Vec<f64> {
+        let floor = if req.sides[1 - i].humans.is_empty() { 0 } else { t.min_strength_vs_humans };
+        if req.sides[i].bot_slots == 0 { vec![0.0] } else { StrengthTable::grid().filter(|&s| s >= floor).map(|s| t.elo(s)).collect() }
+    };
     let mut best = (i64::MAX, u32::MAX, i64::MAX, i32::MAX);
     for a in &per_side[0] {
         for b in &per_side[1] {
             let x = (a.2 - b.2) / size;
             let mut off = (i64::MAX, i64::MAX);
-            for x0 in grid(req.sides[0].bot_slots) {
-                for x1 in grid(req.sides[1].bot_slots) {
+            for x0 in grid(0) {
+                for x1 in grid(1) {
                     let d = rating::team_strength(&ea, req.sides[0].bot_slots, x0) - rating::team_strength(&eb, req.sides[1].bot_slots, x1);
                     let p = win_chance(d + x);
                     off = off.min((beyond(p, t.vt_tolerance_pp), beyond(p, t.plan_tolerance_pp)));
@@ -475,8 +479,11 @@ fn bot_vt_table_of_the_concept_w865() {
         (5, (Prf, &["Jaralaccs N"], 2), (Hsd, &["Maelstrom", "Scare Face II"], 1), &["Decider Volcanic"; 2], &["Vortex"], (80, 130), 50.08),
         (1, (Hsd, &["Vitzh", "Vortex"], 1), (Prf, &["Falchion"], 2), &["Vitzh"], &["Falchion"; 2], (40, 290), 50.52),
     ];
+    // W978: the rows of W865 without the minimum strength against players
+    // (the built-in table has 100; checked after the rows).
+    let w865_rule = StrengthTable { min_strength_vs_humans: 0, ..table().clone() };
     for (n, (turn, a, b, bots_a, bots_b, strengths, pct)) in rows.into_iter().enumerate() {
-        let p = vts_case_with(table(), turn, a, b, pid(1));
+        let p = vts_case_with(&w865_rule, turn, a, b, pid(1));
         let sorted = |i: usize| {
             let mut v = names(&p, i);
             v.sort();
@@ -494,6 +501,15 @@ fn bot_vt_table_of_the_concept_w865() {
         // The value sums of the table (players + bots).
         let sum = |i: usize, humans: &[&str]| humans.iter().map(|h| vt_data(vt(h)).unwrap().value).sum::<i32>() + p.sides[i].bot_vts.iter().map(|&t| vt_data(t).unwrap().value).sum::<i32>();
         assert_eq!((p.sides[0].vt_sum, p.sides[1].vt_sum), (sum(0, a.1), sum(1, b.1)), "row {}", n + 1);
+    }
+    // W978, built-in table: no bot side facing players below 100; still no Gen 3.
+    for (n, (turn, a, b, ..)) in rows.into_iter().enumerate() {
+        let p = vts_case_with(table(), turn, a, b, pid(1));
+        assert!(p.sides[1].bot_strength.unwrap() >= 100, "row {}: {p:?}", n + 1);
+        if !b.1.is_empty() {
+            assert!(p.sides[0].bot_strength.unwrap() >= 100, "row {}: {p:?}", n + 1);
+        }
+        assert_eq!(gen3(&p), 0, "row {}", n + 1);
     }
 }
 
