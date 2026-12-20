@@ -138,7 +138,7 @@ fn plan_request_only_the_host_is_real() {
     other.sides[0].humans[0].account = 13_500_003;
     assert!(plan_request(&host, &other).is_none());
     // Follow-up review 2: the key is the lobby's shape (host, sides, humans
-    // and slots per side, host's VT); free fields of the host do not change it.
+    // and slots per side; W977b: no VT); free fields of the host do not change it.
     let key = |r: &BotPlanRequest| request_key(host.player_id, r.map, &plan_request(&host, r).unwrap());
     let k = key(&req);
     assert_eq!(k.len(), 32);
@@ -154,9 +154,11 @@ fn plan_request_only_the_host_is_real() {
     assert_ne!(key(&map), k, "the map is part of the shape");
     map.map = req.map;
     assert_eq!(key(&map), k);
-    let mut shape = req.clone();
-    shape.sides[0].humans[0].vt_type = 1;
-    assert_ne!(key(&shape), k, "the host's VT is part of the shape");
+    // W977b (user decision): the host's VT is no part of the shape - a VT
+    // change keeps the lobby's plan.
+    let mut vt = req.clone();
+    vt.sides[0].humans[0].vt_type = 1;
+    assert_eq!(key(&vt), k, "the host's VT does not change the shape");
     let mut slots = req.clone();
     slots.sides[1].bot_slots = 3;
     assert_ne!(key(&slots), k, "the slots are part of the shape");
@@ -268,15 +270,17 @@ fn db_ext_channel_end_to_end() {
 
         let audit = audit_outcomes(&pool, player).await;
         let ext_rows: Vec<_> = audit.into_iter().filter(|(m, _)| m.starts_with("Ext")).collect();
+        // W977b (security review S3): no plan now (fallback without the
+        // campaign rules) writes no row; refused plan requests write theirs
+        // only as often as refused frames are logged (burst 3, the fourth
+        // one, the malformed frame, is not audited).
         assert_eq!(
             ext_rows,
             pairs(&[
-                ("ExtBotPlan", "ok"),
                 ("ExtBotPlan", "implausible"),
                 ("ExtBotPlan", "implausible"),
                 ("ExtBotPlan", "implausible"),
                 ("ExtBotResult", "ok"),
-                ("ExtBotPlan", "implausible"),
             ])
         );
     });

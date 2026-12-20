@@ -62,12 +62,12 @@ pub struct Limits {
     /// `identity_ext_*`.
     pub identity_plan_rate: f64,
     pub identity_plan_burst: f64,
-    /// W977b: the start quota. A plan request with the start flag (the host's
-    /// final request with the VT he flies, sent once per mission start) takes
-    /// a token here first and only then one of `identity_plan_*`, so a lobby
+    /// W977b: the start quota. A plan request with the start flag (sent when
+    /// the game is on its start path and the lobby has no plan yet) takes a
+    /// token here first and only then one of `identity_plan_*`, so a lobby
     /// that used up its plan tokens still gets its start plan. Small on
-    /// purpose: honest use is one start request per mission (a retry of the
-    /// same lobby shape reuses the open plan).
+    /// purpose: honest use is at most one start request per mission (a retry
+    /// of the same lobby shape gets the open plan again).
     pub identity_plan_start_rate: f64,
     pub identity_plan_start_burst: f64,
     /// W920 (review SOLL 3): lobby key frames per identity (each may write a

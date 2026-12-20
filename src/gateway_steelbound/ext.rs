@@ -273,12 +273,11 @@ fn faction_byte(f: SideFaction) -> u8 {
 }
 
 /// W977b: flag of `bot_plan_req` (the byte after the map, before W977b
-/// "reserved = 0"): the host's start request, sent once when the mission
-/// starts, with the VT he flies (the game's VT block after the VT choice).
-/// It takes a token of the start quota first (`identity_plan_start_*`), so it
-/// is not refused for the lobby's earlier requests. Other bits stay 0; a
-/// server before W977b refuses the flag as malformed, the client then asks
-/// once more without it.
+/// "reserved = 0"): the host's start request, sent when the game is on its
+/// start path (after BEGIN) and the lobby has no plan yet. It takes a token
+/// of the start quota first (`identity_plan_start_*`), so it is not refused
+/// for the lobby's earlier requests. Other bits stay 0; a server before W977b
+/// refuses the flag as malformed (deploy the server first).
 pub const PLAN_FLAG_START: u8 = 0x01;
 
 /// W977b: the start flag of a `bot_plan_req` payload, read before the limit

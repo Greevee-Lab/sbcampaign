@@ -158,6 +158,20 @@ fn admit_frame<C>(gw: &Gateway<C>, frame: &Frame, account: u32) -> (bool, &'stat
     }
 }
 
+/// W977b (security review S3): a plan request that gets no new plan writes
+/// its journal line and audit row only as often as refused frames are logged
+/// (`ext_refusal_log`, once a minute per identity, burst 3): at one request
+/// per second audit_log and the journal must not grow with the request rate.
+/// Returns the audit outcome, or [`NO_AUDIT`] when throttled.
+fn plan_note<C>(gw: &Gateway<C>, account: u32, outcome: &'static str, line: impl FnOnce()) -> &'static str {
+    if gw.ext_refusal_log.allow(&account) {
+        line();
+        outcome
+    } else {
+        NO_AUDIT
+    }
+}
+
 /// Audit name of a request that changes campaign data (None = read only).
 fn write_name(kind: FrameType) -> Option<&'static str> {
     match kind {
@@ -182,18 +196,23 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
     let sid = client.session_id;
     match frame.kind {
         FrameType::BotPlanReq => {
+            let acc = ticket.account;
             // W937: the plan only in version 2 (with the factions); version 1
             // was the layout of clients before W863.
             if frame.version != ext::VERSION_2 {
-                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused (version {})", sid, ticket.account, frame.version);
-                return (Answer::Error(ErrorCode::Refused), "implausible");
+                let note = plan_note(gw, acc, "implausible", || {
+                    let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused (version {})", sid, acc, frame.version);
+                });
+                return (Answer::Error(ErrorCode::Refused), note);
             }
             let Some(req) = ext::parse_bot_plan_req(&frame.payload) else {
-                return (Answer::Error(ErrorCode::Malformed), "implausible");
+                return (Answer::Error(ErrorCode::Malformed), plan_note(gw, acc, "implausible", || {}));
             };
-            if let Err(reason) = check_plan_request(gw, client, ticket.account, &req).await {
-                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused ({})", sid, ticket.account, reason);
-                return (Answer::Error(ErrorCode::Refused), "implausible");
+            if let Err(reason) = check_plan_request(gw, client, acc, &req).await {
+                let note = plan_note(gw, acc, "implausible", || {
+                    let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused ({})", sid, acc, reason);
+                });
+                return (Answer::Error(ErrorCode::Refused), note);
             }
             match core.bot_plan(identity, &req).await {
                 Ok(PlanAnswer::Plan(plan)) if ext::plan_matches(&plan, &req) => {
@@ -201,21 +220,26 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 }
                 // W977b: the open plan of the same lobby shape again (a repeat
                 // or the start request of an unchanged lobby): no new row, so
-                // no audit row either (1 request per second must not fill
-                // audit_log).
+                // no audit row either.
                 Ok(PlanAnswer::Again(plan)) if ext::plan_matches(&plan, &req) => {
                     (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), NO_AUDIT)
                 }
                 Ok(PlanAnswer::Plan(_) | PlanAnswer::Again(_)) => {
-                    let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
-                    (Answer::Error(ErrorCode::Unavailable), "error")
+                    let note = plan_note(gw, acc, "error", || {
+                        let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
+                    });
+                    (Answer::Error(ErrorCode::Unavailable), note)
                 }
-                Ok(PlanAnswer::Fallback) => (Answer::Error(ErrorCode::Unavailable), "ok"),
+                // W977b (review S3): no plan now (busy, a lobby the plan module
+                // does not plan): nothing written, the host asks again.
+                Ok(PlanAnswer::Fallback) => (Answer::Error(ErrorCode::Unavailable), NO_AUDIT),
                 // W923: the campaign does not fill with bots; the host starts without them.
-                Ok(PlanAnswer::NoBots) => (Answer::Error(ErrorCode::NoBots), "no_bots"),
+                Ok(PlanAnswer::NoBots) => (Answer::Error(ErrorCode::NoBots), plan_note(gw, acc, "no_bots", || {})),
                 Err(e) => {
-                    let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan: {}", sid, e);
-                    (Answer::Error(ErrorCode::Unavailable), "error")
+                    let note = plan_note(gw, acc, "error", || {
+                        let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan: {}", sid, e);
+                    });
+                    (Answer::Error(ErrorCode::Unavailable), note)
                 }
             }
         }

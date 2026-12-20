@@ -1,155 +1,85 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! W977b tests: the host's VT against his plan at the settlement (pure and
-//! in the database), the plan rows kept per host and turn, and the cost of
-//! `compute_plan` for the plan limit (1/s, burst 10; ignored test, run in
-//! release). Synthetic data only.
+//! W977b tests: plans handed out again from their row, one planning per host
+//! at a time (a late request never supersedes the plan the host was given),
+//! the plan rows kept per host and turn, and the cost of `compute_plan` for
+//! the plan limit (1/s, burst 10; ignored test, run in release). Synthetic
+//! data only.
 
-use super::battle;
-use super::bot_plan::{self, PlanSide};
-use super::bot_result::{self, BotRules, HostVt, HostVtRule, host_vt_check, host_vt_rejects, vt_measure};
-use super::bot_result_tests::{bot_report, identity, report, rules, stats, store_plan, uid};
-use super::takt;
+use super::bot_plan::{self, BotPlanRequest, PlanHuman, PlanLink, PlanSide, PlanSideRequest};
+use super::bot_plan_tests::{PLAN_DB, input, side, vt};
+use super::bot_result::{self, BotRules};
+use super::bot_result_tests::{bot_report, identity, store_plan, uid};
+use super::ext::request_key;
 use super::takt_tests::utc;
-use super::tests::test_pool;
+use super::tests::{core_pool, test_pool};
 use crate::core_api::ext::Winner;
 use chrono::Duration;
 use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 
 const VITZH: u16 = 0;
-const M_VITZH: u16 = 1;
-const PROMINENCE_M3: u16 = 12;
-/// Prominence M2: the plan's measure (combat values W865: Vitzh 0, Prominence
-/// M2 +783, Prominence M3 -175) has it far above Vitzh.
-const PROMINENCE_M2: u16 = 11;
 
-/// Pure: same, weaker, stronger and unknown with the measure of the built-in
-/// table (combat values), and with the VT value.
+/// A stored plan reads back to the same plan (the reuse path hands it out
+/// from its row instead of computing it again).
 #[test]
-fn w977b_host_vt_check_and_rules() {
+fn w977b_plan_reads_back_from_its_row() {
     let table = super::bot_strength::table();
-    let m = |vt: u16| vt_measure(table, None, vt);
-    assert!(m(PROMINENCE_M2).unwrap() > m(VITZH).unwrap(), "combat values: Prominence M2 above Vitzh");
-    assert!(m(PROMINENCE_M3).unwrap() < m(VITZH).unwrap(), "combat values: Prominence M3 below Vitzh (measured, W865)");
-    assert_eq!(host_vt_check(Some(VITZH), Some(VITZH), m), HostVt::Same);
-    assert_eq!(host_vt_check(Some(VITZH), Some(PROMINENCE_M2), m), HostVt::Stronger, "higher");
-    assert_eq!(host_vt_check(Some(PROMINENCE_M2), Some(VITZH), m), HostVt::NotStronger, "lower");
-    assert_eq!(host_vt_check(Some(VITZH), Some(PROMINENCE_M3), m), HostVt::NotStronger, "a Gen 2 the plan measures lower");
-    assert_eq!(host_vt_check(None, Some(PROMINENCE_M2), m), HostVt::Unknown, "no plan VT");
-    assert_eq!(host_vt_check(Some(VITZH), None, m), HostVt::Unknown, "no sortie");
-    assert_eq!(host_vt_check(Some(VITZH), Some(4), m), HostVt::Unknown, "type 4 is no VT");
-    // Without combat values the value decides (Vitzh 10, m-Vitzh 10: not stronger).
-    let by_value = |vt: u16| bot_plan::vt_data(vt).map(|v| f64::from(v.value));
-    assert_eq!(host_vt_check(Some(VITZH), Some(M_VITZH), by_value), HostVt::NotStronger);
-    assert_eq!(host_vt_check(Some(VITZH), Some(PROMINENCE_M3), by_value), HostVt::Stronger);
-    // The rules: only a stronger VT is ever rejected; win_void only a win.
-    for check in [HostVt::Same, HostVt::NotStronger, HostVt::Unknown] {
-        for rule in [HostVtRule::Observe, HostVtRule::Reject, HostVtRule::WinVoid] {
-            assert!(!host_vt_rejects(rule, check, true) && !host_vt_rejects(rule, check, false), "{rule:?} {check:?}");
-        }
+    let inp = input(5, side(PlanSide::Hsd, &[("Vitzh", 1500.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10));
+    let plan = bot_plan::compute_plan(&inp, table, Uuid::from_u64_pair(0x977B, 1)).unwrap();
+    let back = bot_plan::plan_from_json(&bot_plan::plan_to_json(&plan)).unwrap();
+    assert_eq!(back.plan_id, plan.plan_id);
+    assert_eq!((back.table_version.as_str(), back.turn, back.at_limit), (plan.table_version.as_str(), plan.turn, plan.at_limit));
+    for (a, b) in back.sides.iter().zip(&plan.sides) {
+        assert_eq!((a.side, &a.bot_vts, a.bot_strength, a.vt_sum), (b.side, &b.bot_vts, b.bot_strength, b.vt_sum));
+        assert!((a.team_elo - b.team_elo).abs() < 1e-9);
     }
-    assert!(!host_vt_rejects(HostVtRule::Observe, HostVt::Stronger, true));
-    assert!(host_vt_rejects(HostVtRule::Reject, HostVt::Stronger, false));
-    assert!(host_vt_rejects(HostVtRule::WinVoid, HostVt::Stronger, true));
-    assert!(!host_vt_rejects(HostVtRule::WinVoid, HostVt::Stronger, false), "a loss with the stronger VT counts");
-    // Configuration: default win_void, the three names, nothing else.
-    assert_eq!(BotRules::default().host_vt_above_plan, HostVtRule::WinVoid);
-    for (name, rule) in [("observe", HostVtRule::Observe), ("reject", HostVtRule::Reject), ("win_void", HostVtRule::WinVoid)] {
-        let t: toml::Table = format!("bot_host_vt_above_plan = \"{name}\"").parse().unwrap();
-        assert_eq!(BotRules::from_campaign(&t).unwrap().host_vt_above_plan, rule);
-        assert_eq!(rule.as_str(), name);
-    }
-    for bad in ["\"enforce\"", "1", "true"] {
-        let t: toml::Table = format!("bot_host_vt_above_plan = {bad}").parse().unwrap();
-        assert!(BotRules::from_campaign(&t).unwrap_err().contains("bot_host_vt_above_plan"), "{bad}");
-    }
+    assert!(bot_plan::plan_from_json(&serde_json::json!({"plan_id": "x"})).is_none(), "a broken row is no plan");
 }
 
-/// The host's sortie (as `record_sortie` stores it) linked to his report.
-async fn sortie(c: &mut PgConnection, host: Uuid, faction: &str, vt: u16, result_id: i64) {
-    sqlx::query(
-        "INSERT INTO battle_vt (identity_id, player_id, faction, vt_type, vt_types, result_id, linked_at)
-         VALUES ($1, $1, $2::faction, $3, ARRAY[$3]::smallint[], $4, now())",
-    )
-    .bind(host)
-    .bind(faction)
-    .bind(vt as i16)
-    .bind(result_id)
-    .execute(&mut *c)
-    .await
-    .unwrap();
+/// The host alone with bots, linked like the extension channel links it.
+fn host_lobby(host: Uuid, turn: u16, host_vt: u16) -> (BotPlanRequest, PlanLink) {
+    let req = BotPlanRequest {
+        turn,
+        sides: [
+            PlanSideRequest { side: PlanSide::Hsd, humans: vec![PlanHuman { player_id: host, vt_type: host_vt }], bot_slots: 2 },
+            PlanSideRequest { side: PlanSide::Prf, humans: vec![], bot_slots: 3 },
+        ],
+    };
+    let link = PlanLink { request_key: request_key(host, 1, &req), map: 1 };
+    (req, link)
 }
 
-async fn audit_rows(c: &mut PgConnection, host: Uuid) -> Vec<(String, Option<String>)> {
-    sqlx::query_as("SELECT detail, outcome FROM audit_log WHERE source = 'server-checks' AND action = 'bot_host_vt_above_plan' AND player_id = $1 ORDER BY audit_id")
-        .bind(host)
-        .fetch_all(c)
-        .await
-        .unwrap()
-}
-
-/// One host with 2 bots against 3 bots, plan made for `planned`, flown
-/// `flown`; the bots' winner `winner`. Returns (bot_result status, battle
-/// outcome, audit rows of the host).
-async fn settle_case(c: &mut PgConnection, cfg: &super::checks::ServerChecks, turn: i16, planned: u16, flown: Option<u16>, winner: Winner) -> (String, String, usize) {
-    let round = super::battle_tests::own_round();
-    let host = uid();
-    let t0 = utc(2027, 5, 6, 6, 0) + Duration::hours(i64::from(turn));
-    let sides = [PlanSide::Hsd, PlanSide::Prf];
-    let (wire, plan) = store_plan(c, host, (round, turn, 1), sides, planned, [2, 3], t0).await;
-    let now = t0 + Duration::minutes(20);
-    let r = bot_report(wire, &plan, sides, 1, winner);
-    assert!(bot_result::take_on(c, &identity(host), &r, now, &BotRules::default()).await.unwrap().is_ok());
-    let won = winner == Winner::Side0;
-    let id = report(c, (round, turn, 1), host, "hsd", "user_points", stats(won, 1), now).await;
-    if let Some(vt) = flown {
-        sortie(c, host, "hsd", vt, id).await;
-    }
-    battle::settle_due_on(c, cfg, now + Duration::seconds(takt::CHANGE_DELAY_SECS), Some(round)).await.unwrap();
-    let status: String = sqlx::query_scalar("SELECT status FROM bot_result WHERE host_player_id = $1").bind(host).fetch_one(&mut *c).await.unwrap();
-    let outcome: String = sqlx::query_scalar("SELECT b.outcome FROM battle b JOIN bot_result r ON r.plan_id = b.plan_id WHERE r.host_player_id = $1")
-        .bind(host)
-        .fetch_one(&mut *c)
-        .await
-        .unwrap();
-    (status, outcome, audit_rows(c, host).await.len())
-}
-
-/// In the database: the settlement compares the VT of the host's sortie with
-/// the plan. Higher: audit row, a win is not counted (win_void), a loss is;
-/// same and lower: counted without a row; reject and observe as configured.
+/// Security review S1: two requests of one host for the same lobby at the
+/// same time (a request the client gave up on and its retry, or the lobby
+/// request and the start request) are planned one after the other: one new
+/// plan, the other gets it again; it stays the host's open plan. W977b (user
+/// decision): another VT of the host is the same lobby shape.
 #[tokio::test]
-async fn db_w977b_host_vt_against_plan() {
+async fn db_w977b_one_planning_per_host() {
     let Some(pool) = test_pool().await else { return };
-    let mut conn = pool.acquire().await.unwrap();
-    let mut tx = conn.begin().await.unwrap();
-    let c: &mut PgConnection = &mut tx;
-    let cfg = rules();
-    assert_eq!(cfg.bots.host_vt_above_plan, HostVtRule::WinVoid);
-    let counted = ("counted".to_owned(), "scored".to_owned());
-    let rejected = ("rejected".to_owned(), "unpaired".to_owned());
-    let case = |s: (String, String, usize)| ((s.0, s.1), s.2);
-    // Same VT, lower VT, unknown VT (no sortie): counted, no audit row.
-    assert_eq!(case(settle_case(c, &cfg, 2, VITZH, Some(VITZH), Winner::Side0).await), (counted.clone(), 0), "same");
-    assert_eq!(case(settle_case(c, &cfg, 3, PROMINENCE_M2, Some(VITZH), Winner::Side0).await), (counted.clone(), 0), "lower");
-    assert_eq!(case(settle_case(c, &cfg, 4, VITZH, None, Winner::Side0).await), (counted.clone(), 0), "no sortie");
-    // Higher (win_void): a win is rejected, a loss counts; both audited.
-    assert_eq!(case(settle_case(c, &cfg, 5, VITZH, Some(PROMINENCE_M2), Winner::Side0).await), (rejected.clone(), 1), "higher, win");
-    assert_eq!(case(settle_case(c, &cfg, 6, VITZH, Some(PROMINENCE_M2), Winner::Side1).await), (counted.clone(), 1), "higher, loss");
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT note FROM bot_result WHERE status = 'rejected' AND note = 'host_vt_above_plan'")
-        .fetch_all(&mut *c)
+    let _p = PLAN_DB.lock().await;
+    let core = core_pool(&pool).await;
+    let (_, turn, _) = bot_plan::current_turn(&pool).await.unwrap();
+    let turn = u16::try_from(turn).unwrap();
+    let host = uid();
+    let (req, link) = host_lobby(host, turn, vt("Vitzh"));
+    let (req2, link2) = host_lobby(host, turn, vt("Vortex"));
+    assert_eq!(link.request_key, link2.request_key, "the host's VT is no part of the shape");
+    let table = super::bot_strength::table();
+    let (a, b) = tokio::join!(
+        bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), &req, Some(&link)),
+        bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), &req2, Some(&link2)),
+    );
+    let ((pa, again_a), (pb, again_b)) = (a.unwrap(), b.unwrap());
+    assert_eq!(pa.plan_id, pb.plan_id, "the same plan for both");
+    assert!(again_a != again_b, "one new plan, one handed out again");
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as("SELECT plan_id, superseded_at IS NOT NULL FROM battle_plan WHERE host_player_id = $1")
+        .bind(host)
+        .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1, "the rejection names the reason");
-    // reject: a loss is rejected as well; observe: counted, audited.
-    let mut strict = rules();
-    strict.bots.host_vt_above_plan = HostVtRule::Reject;
-    assert_eq!(case(settle_case(c, &strict, 7, VITZH, Some(PROMINENCE_M2), Winner::Side1).await), (rejected.clone(), 1), "reject, loss");
-    let mut observe = rules();
-    observe.bots.host_vt_above_plan = HostVtRule::Observe;
-    let (s, o, n) = settle_case(c, &observe, 8, VITZH, Some(PROMINENCE_M2), Winner::Side0).await;
-    assert_eq!(((s, o), n), (counted, 1), "observe");
-    tx.rollback().await.unwrap();
+    assert_eq!(rows, vec![(pa.plan_id, false)], "one row, open");
+    sqlx::query("DELETE FROM battle_plan WHERE host_player_id = $1").bind(host).execute(&pool).await.unwrap();
 }
 
 /// W977b: a host's plan rows per turn stay bounded (superseded plans without
@@ -189,7 +119,6 @@ async fn db_w977b_plan_rows_per_turn_bounded() {
 #[test]
 #[ignore]
 fn w977b_compute_plan_cost() {
-    use super::bot_plan_tests::{input, side};
     let table = super::bot_strength::table();
     let lobbies = [
         ("1 human + 4 bots vs 5 bots", input(99, side(PlanSide::Hsd, &[("Vitzh", 1500.0)], 4, 1), side(PlanSide::Prf, &[], 5, 10))),
@@ -197,14 +126,12 @@ fn w977b_compute_plan_cost() {
         ("1 + 2 vs 3 bots", input(99, side(PlanSide::Hsd, &[("Vitzh", 1500.0)], 2, 1), side(PlanSide::Prf, &[], 3, 10))),
     ];
     for (name, inp) in lobbies {
-        let id = Uuid::from_u64_pair(0x5977, 0xB);
-        let _ = bot_plan::compute_plan(&inp, table, id).unwrap();
+        let _ = bot_plan::compute_plan(&inp, table, Uuid::from_u64_pair(0x5977, 0xB)).unwrap();
         let n = 20u32;
         let t = std::time::Instant::now();
         for i in 0..n {
             let _ = bot_plan::compute_plan(&inp, table, Uuid::from_u64_pair(0x5977, u64::from(i) + 1)).unwrap();
         }
-        let per = t.elapsed() / n;
-        println!("W977B compute_plan {name}: {per:?} per plan ({n} runs)");
+        println!("W977B compute_plan {name}: {:?} per plan ({n} runs)", t.elapsed() / n);
     }
 }

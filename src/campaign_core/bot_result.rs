@@ -119,152 +119,12 @@ pub struct BotRules {
     pub min_battle_secs: i64,
     /// `bot_only_battles_per_turn`: bot-only battles of a host per turn that count fully (default 6).
     pub bot_only_per_turn: i64,
-    /// W977b `bot_host_vt_above_plan`: what a result counts for when the
-    /// host flew a stronger VT than his plan was made for (default
-    /// [`HostVtRule::WinVoid`]).
-    pub host_vt_above_plan: HostVtRule,
 }
 
 impl Default for BotRules {
     fn default() -> Self {
-        Self { win_war_points: SIDE_WAR_POINTS_MAX, min_battle_secs: 300, bot_only_per_turn: 6, host_vt_above_plan: HostVtRule::WinVoid }
+        Self { win_war_points: SIDE_WAR_POINTS_MAX, min_battle_secs: 300, bot_only_per_turn: 6 }
     }
-}
-
-/// W977b: the second check behind the host's start plan. The plan is made
-/// for the host's VT (`request_key`, the bot choice); the server knows the
-/// VT the host really flew from his own sortie (`battle_vt`, VtSortie of the
-/// game at the mission start, linked to his AddUserPoint), independent of
-/// the host's report. A host who asks the plan with a weak VT and flies a
-/// stronger one ([`host_vt_check`] `Stronger`) gets an audit row
-/// (`server_checks` / `bot_host_vt_above_plan`) and, per this rule:
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostVtRule {
-    /// `observe`: audit only, the result counts as usual.
-    Observe,
-    /// `reject`: the bot result is rejected (the battle is settled as
-    /// without it). Also a loss then counts for nothing: a host could fly a
-    /// stronger VT as an insurance against losses.
-    Reject,
-    /// `win_void` (default): a win of the host's side does not count (the
-    /// bot result is rejected); a draw or a loss counts as usual (the Elo
-    /// takes the VT he flew, `battle::rated_battle`). Nothing counts in the
-    /// host's favour, and the wrong VT is no way out of a loss.
-    WinVoid,
-}
-
-impl HostVtRule {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "observe" => Some(Self::Observe),
-            "reject" => Some(Self::Reject),
-            "win_void" => Some(Self::WinVoid),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Observe => "observe",
-            Self::Reject => "reject",
-            Self::WinVoid => "win_void",
-        }
-    }
-}
-
-/// W977b: the VT the host flew against the VT of his plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostVt {
-    /// One of the two is unknown (no sortie linked, plan without the host):
-    /// nothing to compare, the result counts as usual.
-    Unknown,
-    /// The same type.
-    Same,
-    /// Another type that is at most as strong (or a weaker one).
-    NotStronger,
-    /// Stronger than planned.
-    Stronger,
-}
-
-/// W977b (pure): compare by the measure the plan uses for VTs (`measure`:
-/// the combat value of the plan's input under `[vt_combat]`, else the VT
-/// value, [`vt_measure`]).
-pub fn host_vt_check(planned: Option<u16>, flown: Option<u16>, measure: impl Fn(u16) -> Option<f64>) -> HostVt {
-    let (Some(p), Some(f)) = (planned, flown) else { return HostVt::Unknown };
-    if p == f {
-        return HostVt::Same;
-    }
-    match (measure(p), measure(f)) {
-        (Some(mp), Some(mf)) if mf > mp + 1e-9 => HostVt::Stronger,
-        (Some(_), Some(_)) => HostVt::NotStronger,
-        _ => HostVt::Unknown,
-    }
-}
-
-/// W977b (pure): the bot result is rejected for the host's VT. `host_won`:
-/// the bots' result names the host's side (plan side 0) the winner.
-pub fn host_vt_rejects(rule: HostVtRule, check: HostVt, host_won: bool) -> bool {
-    check == HostVt::Stronger
-        && match rule {
-            HostVtRule::Observe => false,
-            HostVtRule::Reject => true,
-            HostVtRule::WinVoid => host_won,
-        }
-}
-
-/// W977b: the measure of a VT type the plan compares with (as
-/// `bot_plan::choose`): the combat values of the plan's input (or the
-/// table's start values) under `[vt_combat]`, else the VT value.
-pub fn vt_measure(table: &super::bot_strength::StrengthTable, combat: Option<&super::vt_combat::CombatValues>, vt: u16) -> Option<f64> {
-    bot_plan::vt_data(vt)?;
-    match (&table.vt_combat, combat) {
-        (Some(_), Some(c)) => Some(c.get(vt)),
-        (Some(_), None) => table.combat_seeds().map(|c| c.get(vt)),
-        (None, _) => bot_plan::vt_data(vt).map(|v| f64::from(v.value)),
-    }
-}
-
-/// W977b: the host's VT in a stored plan and the plan's combat values.
-pub async fn plan_host_vt(c: &mut PgConnection, plan_id: Uuid, host: Uuid) -> Result<Option<(u16, Option<super::vt_combat::CombatValues>)>, sqlx::Error> {
-    let input: Option<String> = sqlx::query_scalar("SELECT input::text FROM battle_plan WHERE plan_id = $1")
-        .bind(plan_id)
-        .fetch_optional(&mut *c)
-        .await?;
-    let Some(input) = input.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref().and_then(bot_plan::input_from_json) else {
-        return Ok(None);
-    };
-    let vt = input.request.sides.iter().flat_map(|s| s.humans.iter()).find(|h| h.player_id == host).map(|h| h.vt_type);
-    Ok(vt.map(|v| (v, input.combat)))
-}
-
-/// W977b: the host-VT check of a pending result at the settlement: audit row
-/// for a stronger VT; `Err` = reject the result ([`host_vt_rejects`]).
-pub async fn host_vt_gate(c: &mut PgConnection, bots: &PendingBots, flown: Option<i16>, rule: HostVtRule) -> Result<Result<(), Reason>, sqlx::Error> {
-    let planned = plan_host_vt(c, bots.plan_id, bots.host).await?;
-    let table = super::bot_strength::table();
-    let flown = flown.and_then(|t| u16::try_from(t).ok());
-    let combat = planned.as_ref().and_then(|p| p.1.as_ref());
-    let check = host_vt_check(planned.as_ref().map(|p| p.0), flown, |vt| vt_measure(table, combat, vt));
-    if check != HostVt::Stronger {
-        return Ok(Ok(()));
-    }
-    let host_won = bots.winner == 1;
-    let rejects = host_vt_rejects(rule, check, host_won);
-    let detail = format!(
-        "plan {} vt {} flown {} winner {} rule {} -> {}",
-        bots.plan_id,
-        planned.as_ref().map_or(-1, |p| i32::from(p.0)),
-        flown.map_or(-1, i32::from),
-        bots.winner,
-        rule.as_str(),
-        if rejects { "rejected" } else { "counted" }
-    );
-    Audit::new(super::audit::SERVER_CHECKS, "bot_host_vt_above_plan", detail)
-        .player(bots.host)
-        .outcome(if rule == HostVtRule::Observe { "observe" } else { "enforce" })
-        .write(c)
-        .await?;
-    Ok(if rejects { Err("host_vt_above_plan") } else { Ok(()) })
 }
 
 impl BotRules {
@@ -297,12 +157,6 @@ impl BotRules {
             ));
         }
         int("bot_only_battles_per_turn", 1000, &mut r.bot_only_per_turn)?;
-        if let Some(v) = t.get("bot_host_vt_above_plan") {
-            r.host_vt_above_plan = v
-                .as_str()
-                .and_then(HostVtRule::parse)
-                .ok_or("campaign.bot_host_vt_above_plan must be \"observe\", \"reject\" or \"win_void\"")?;
-        }
         Ok(r)
     }
 }
