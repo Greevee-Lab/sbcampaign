@@ -38,9 +38,10 @@
 //! `public.leaderboard` (W835), so this part never enters `meta.turn_pilot`,
 //! the war sums or the rankings: it is stored in `meta.turn_pilot_bots` with
 //! the turn and written to files of its own (`vs-bots/...`). Checked by the
-//! server: battles, wins (the settlement's winner, `stats[5]`), streak, VTs,
-//! war points; the other stats are the pilot's own report
-//! ([`HOST_REPORTED`]). The part vs. players takes only the side from it: a
+//! server: battles, wins (the settlement's winner, `stats[5]`), missions
+//! (= battles, `stats[6]`), streak, VTs, war points; the other stats are the
+//! pilot's own report ([`HOST_REPORTED`]). Ranked by wins, then war points
+//! ([`rank_order_part`]), never by a reported number. The part vs. players takes only the side from it: a
 //! pilot without a side of his own leaderboard rows gets the side of his
 //! battles against bots ([`results`]).
 
@@ -116,8 +117,9 @@ pub const VS_BOTS: &str = "b.outcome = 'scored' AND b.bot_only AND b.ranked
 
 /// W983: the row keys of the part vs. bots that come from the pilot's own
 /// report, not cross-checked (no human opponent reports against it).
-pub const HOST_REPORTED: [&str; 9] =
-    ["points", "kills", "deaths", "sorties", "hits", "shots", "base_captures", "capture_count", "tippings"];
+/// `sorties` (missions) is the server's: the battles (security review W983).
+pub const HOST_REPORTED: [&str; 8] =
+    ["points", "kills", "deaths", "hits", "shots", "base_captures", "capture_count", "tippings"];
 
 /// Win streaks of battles in order, combinable: `a.then(b)` is the streak of
 /// the battles of `a` followed by those of `b`.
@@ -256,7 +258,8 @@ pub async fn results(c: &mut PgConnection, round: i16, turn: Option<i16>) -> Res
 /// [`VS_BOTS`] (not annulled, identity not suspended), in order. `stats`:
 /// the ten values as the pilot reported them (summed, each at least 0),
 /// except `stats[5]` = the battles won by the settlement (the pilot's side is
-/// the battle's winner, no draw); the streak from the same wins; the VTs of
+/// the battle's winner, no draw) and `stats[6]` = the battles (missions; so
+/// win rate and the per-mission rates rest on the server's numbers); the streak from the same wins; the VTs of
 /// those battles; the booked war points of the pilot's mission reports in
 /// them. The side: the side of most of the pilot's battles (the settlement's,
 /// `gateway_result.side`; equal counts: hsd, prf, rb). Ordered by turn and
@@ -301,11 +304,14 @@ pub async fn from_bot_battles(c: &mut PgConnection, round: i16, turn: Option<i16
     for (player, t, side, points, vt, won) in battles {
         let (p, sides, vts) = entry(&mut out, player, t);
         for (i, v) in points.iter().take(10).enumerate() {
-            if i != 5 {
+            // Security review W983 (1): wins and missions are the server's,
+            // so the rates (win rate, per mission) cannot be steered.
+            if i != 5 && i != 6 {
                 p.stats[i] = p.stats[i].saturating_add((*v).max(0));
             }
         }
         p.stats[5] += i64::from(won);
+        p.stats[6] += 1;
         p.streak = p.streak.then(Streak::of([won]));
         if let Some(s) = side.as_deref().and_then(side_index) {
             sides[s] += 1;
@@ -1127,7 +1133,7 @@ pub fn aggregate_part(turns: &[Option<Vec<Named>>], names: &mut Placeholders, pl
             a.places = [None; 4];
         }
     }
-    rows.sort_by(rank_order);
+    rows.sort_by(|a, b| rank_order_part(a, b, part));
     rows
 }
 
@@ -1136,22 +1142,38 @@ pub fn aggregate_part(turns: &[Option<Vec<Named>>], names: &mut Placeholders, pl
 /// ([`ranks`]). Within a shared rank the player's UUID decides the order
 /// only (stable, a new name never moves a row).
 pub fn rank_order(a: &Agg, b: &Agg) -> std::cmp::Ordering {
-    rank_key(b).cmp(&rank_key(a)).then(a.player.cmp(&b.player))
+    rank_order_part(a, b, Part::Players)
 }
 
-fn rank_key(a: &Agg) -> (i64, i64) {
-    (a.stats[3], a.stats[2])
+/// W983 (product decision 20.12.): [`rank_order`] of the part `part`. vs.
+/// bots by the server's numbers only: wins (the settlement's), then war
+/// points (both descending); the reported kill points and kills never decide
+/// it. Within a shared rank the player's UUID, as vs. players.
+pub fn rank_order_part(a: &Agg, b: &Agg, part: Part) -> std::cmp::Ordering {
+    rank_key(b, part).cmp(&rank_key(a, part)).then(a.player.cmp(&b.player))
+}
+
+fn rank_key(a: &Agg, part: Part) -> (i64, i64) {
+    match part {
+        Part::Players => (a.stats[3], a.stats[2]),
+        Part::Bots => (a.stats[5], a.war_points),
+    }
 }
 
 /// Competition ranks (1, 1, 3) of rows in [`rank_order`]: overall, and
 /// within each side (`side_rank`, None without a side).
 pub fn ranks(rows: &[Agg]) -> Vec<(usize, Option<usize>)> {
+    ranks_part(rows, Part::Players)
+}
+
+/// W983: [`ranks`] of rows in [`rank_order_part`] of the part `part`.
+pub fn ranks_part(rows: &[Agg], part: Part) -> Vec<(usize, Option<usize>)> {
     let mut out = Vec::with_capacity(rows.len());
     // Per side: (rows so far, rank of the last row, its key).
     let mut side: [(usize, usize, Option<(i64, i64)>); 3] = [(0, 0, None); 3];
     let mut last: Option<((i64, i64), usize)> = None;
     for (i, a) in rows.iter().enumerate() {
-        let key = rank_key(a);
+        let key = rank_key(a, part);
         let rank = match last {
             Some((k, r)) if k == key => r,
             _ => i + 1,
@@ -1174,8 +1196,9 @@ pub fn ranks(rows: &[Agg]) -> Vec<(usize, Option<usize>)> {
 /// W983: [`rows_json`] for the part `part`; vs. bots without the award
 /// keys (the same keys otherwise; `wins` is the settlement's, see
 /// [`HOST_REPORTED`] for the keys as the pilot reported them).
+/// The ranks are those of the part ([`ranks_part`]).
 pub fn rows_json_part(rows: &[Agg], vt_names: &HashMap<i16, String>, places: bool, part: Part) -> Vec<Value> {
-    let mut out = rows_json(rows, vt_names, places && part == Part::Players);
+    let mut out = rows_json_ranked(rows, vt_names, places && part == Part::Players, part);
     if part == Part::Bots {
         for o in out.iter_mut().filter_map(Value::as_object_mut) {
             o.remove("awards");
@@ -1188,8 +1211,12 @@ pub fn rows_json_part(rows: &[Agg], vt_names: &HashMap<i16, String>, places: boo
 /// The ranked rows as JSON (`pilots[]` of a leaderboard file). `places`:
 /// add the award places of the turn (turn files).
 pub fn rows_json(rows: &[Agg], vt_names: &HashMap<i16, String>, places: bool) -> Vec<Value> {
+    rows_json_ranked(rows, vt_names, places, Part::Players)
+}
+
+fn rows_json_ranked(rows: &[Agg], vt_names: &HashMap<i16, String>, places: bool, part: Part) -> Vec<Value> {
     rows.iter()
-        .zip(ranks(rows))
+        .zip(ranks_part(rows, part))
         .map(|(a, (rank, sr))| {
             let s = &a.stats;
             let mut o = json!({

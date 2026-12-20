@@ -2454,9 +2454,11 @@ async fn bot_battle(
     }
 }
 
-/// A pilot's report of a battle against bots: `kills` kills, 1 death, 1 mission (won or not).
+/// A pilot's report of a battle against bots: `kills` kills, 1 death, the
+/// win flag, and 4 missions (a host's number: the server counts the battle
+/// as one, security review W983).
 fn bot_stats(kills: i64, won: bool) -> [i64; 10] {
-    [kills * 4, 40, kills, kills * 150, 1, i64::from(won), 1, 0, 1, 0]
+    [kills * 4, 40, kills, kills * 150, 1, i64::from(won), 4, 0, 1, 0]
 }
 
 fn find<'a>(doc: &'a Value, pilot: &str) -> Option<&'a Value> {
@@ -2519,6 +2521,9 @@ async fn db_w983_vs_bots_turn_round_war_live() {
     assert!(of(ace).iter().all(|b| b["vs_bots"] == true && b["unrated"] == true));
     assert!(of(duel).iter().all(|b| b.get("vs_bots").is_none() && b.get("unrated").is_none()));
     assert!(of(fall).iter().all(|b| b.get("vs_bots").is_none() && b["unrated"] == true), "rejected bot result: unpaired, not vs. bots");
+    // Security review W983 (2): the tag says what the battle was (against bots only), not whether it counts: a
+    // battle above the cap is marked too, though it is in no leaderboard.
+    assert!(!of(cap).is_empty() && of(cap).iter().all(|b| b["vs_bots"] == true));
     let has = |m: &Value, p: &str| m["sides"].as_array().unwrap().iter().any(|s| s["pilots"].as_array().unwrap().iter().any(|x| x["pilot"] == p));
     let ms = doc1["matches"].as_array().unwrap();
     assert!(ms.iter().filter(|m| has(m, ace)).all(|m| m["vs_bots"] == true) && ms.iter().any(|m| has(m, ace)));
@@ -2538,7 +2543,7 @@ async fn db_w983_vs_bots_turn_round_war_live() {
     assert_eq!(stored.iter().map(|r| r.0).collect::<Vec<_>>(), want, "rejected, over the cap, humans only: not stored");
     let sa = stored.iter().find(|r| r.0 == a.0).unwrap();
     assert_eq!(sa.1.as_deref(), Some("hsd"));
-    assert_eq!(sa.2, vec![24, 80, 6, 900, 2, 1, 2, 0, 2, 0], "reported sums, wins from the settlement");
+    assert_eq!(sa.2, vec![24, 80, 6, 900, 2, 1, 2, 0, 2, 0], "reported sums; wins and missions (= battles) the server's");
     assert_eq!((sa.3, sa.4, sa.5), (60, 2, 1));
     let vts: Vec<(i16, i32)> = sqlx::query_as("SELECT vt_type, battles FROM meta.turn_pilot_bots_vt WHERE player = $1")
         .bind(a.0)
@@ -2582,6 +2587,7 @@ async fn db_w983_vs_bots_turn_round_war_live() {
     // vs. bots: the counted battles, marked.
     assert_eq!(tb["versus"], "bots");
     assert_eq!(tb["host_reported"], json!(super::leaderboard::HOST_REPORTED));
+    assert!(!tb["host_reported"].as_array().unwrap().iter().any(|k| k == "sorties" || k == "wins"), "missions and wins are the server's");
     assert!(tb.get("awards").is_none());
     let ba = find(&tb, ace).unwrap();
     assert_eq!(
@@ -2741,4 +2747,49 @@ fn meta_export_example_leaderboard_vs_bots() {
     assert_eq!(pages[0].0, "vs-bots/rounds/season-1-round-3/turn-2.json");
     assert_keys(&pages[0].1);
     check_testdata("leaderboard-vs-bots-turn.json", &pages[0].1);
+}
+
+/// W983 (product decision 20.12.): the lists vs. bots are ranked by the
+/// server's numbers only: wins, then war points; equal values share the rank
+/// in the order of the player UUIDs (never the name); the reported kill
+/// points and kills never decide it. The lists vs. players keep kill points,
+/// then kills.
+#[test]
+fn w983_vs_bots_rank_by_wins_then_war_points() {
+    use super::leaderboard::{Named, Part, PilotTurn, Streak};
+    let (c, n, s, now) = header(Utc.with_ymd_and_hms(2030, 3, 4, 6, 0, 0).unwrap());
+    let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
+    // (name, uuid, side, wins, war points, kill points, kills)
+    let row = |name: &str, p: u128, side: usize, wins: i64, wp: i64, kp: i64, kills: i64| Named {
+        name: Some(name.to_owned()),
+        row: PilotTurn {
+            player: Uuid::from_u128(0x5342_4c01_0000_0000_0000_0000_0000_0000 | p),
+            turn: 1,
+            side: Some(side),
+            stats: [0, 0, kills, kp, 0, wins, 3, 0, 0, 0],
+            war_points: wp,
+            streak: Streak::of([true, false, true]),
+            vts: vec![],
+            war: None,
+        },
+    };
+    let turn = vec![Some(vec![
+        row("Zed Farmer", 1, HSD, 1, 60, 9000, 60),
+        row("Able", 2, PRF, 2, 0, 100, 1),
+        row("Baker", 3, HSD, 2, 60, 0, 0),
+        row("Aaron", 4, HSD, 1, 60, 0, 0),
+    ])];
+    let head = leaderboard_head(&h, "turn", json!({"war": 1, "week": 1, "season": 1, "round": 1, "turn": 1,
+        "operation": "Cobalt", "decided_at": "2030-03-04T06:00:00Z"}));
+    let stem = super::leaderboard::turn_stem(1, 1, 1);
+    let order = |part: Part| -> Vec<(String, i64, Option<i64>)> {
+        let pages = leaderboard_pages_part(&head, &stem, &turn, &mut names(), &Default::default(), false, part);
+        pages[0].1["pilots"].as_array().unwrap().iter().map(|r| (r["pilot"].as_str().unwrap().to_owned(), r["rank"].as_i64().unwrap(), r["side_rank"].as_i64())).collect()
+    };
+    let o = |v: &[(&str, i64, i64)]| v.iter().map(|&(n, r, s)| (n.to_owned(), r, Some(s))).collect::<Vec<_>>();
+    // vs. bots: Baker (2 wins, 60), Able (2, 0), then Zed and Aaron share 3 (1, 60) in UUID order (Zed's is
+    // lower), although Zed reported 9000 kill points and Aaron's name sorts first.
+    assert_eq!(order(Part::Bots), o(&[("Baker", 1, 1), ("Able", 2, 1), ("Zed Farmer", 3, 2), ("Aaron", 3, 2)]));
+    // vs. players: kill points, then kills, as before (Baker and Aaron share 3 in UUID order).
+    assert_eq!(order(Part::Players), o(&[("Zed Farmer", 1, 1), ("Able", 2, 1), ("Baker", 3, 2), ("Aaron", 3, 2)]));
 }

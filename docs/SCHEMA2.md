@@ -328,9 +328,9 @@ Differences to the list vs. players:
 
 | | |
 |---|---|
-| header | `versus: "bots"`; `host_reported`: the row keys that are the pilot's own report of his battles, not cross-checked by the server (no human opponent reports against it): `points`, `kills`, `deaths`, `sorties`, `hits`, `shots`, `base_captures`, `capture_count`, `tippings`. No `awards` |
-| checked by the server | `battles`, `wins` (the battles the settlement says the pilot's side won; not the reported mission victories), `best_streak` (from those wins), `top_vt`, `war_points` (booked, the fixed values of a battle against bots), `side` (the side of most of the pilot's battles against bots) |
-| `rank`, `side_rank` | as vs. players, by the reported `points`, then `kills` |
+| header | `versus: "bots"`; `host_reported`: the row keys that are the pilot's own report of his battles, not cross-checked by the server (no human opponent reports against it): `points`, `kills`, `deaths`, `hits`, `shots`, `base_captures`, `capture_count`, `tippings`. No `awards` |
+| checked by the server | `battles`, `wins` (the battles the settlement says the pilot's side won; not the reported mission victories), `sorties` (= `battles`, so win rate and the rates per mission rest on the server's count), `best_streak` (from those wins), `top_vt`, `war_points` (booked, the fixed values of a battle against bots), `side` (the side of most of the pilot's battles against bots) |
+| `rank`, `side_rank` | by the server's numbers only: `wins`, then `war_points` (both descending; equal values share the place, within it the server's player order, never the name). The reported kill points and kills never decide a place |
 | rows | the same keys without `awards`, `award_firsts`, `award_places` |
 
 The lists vs. players are not touched by it: no battle against bots is in
