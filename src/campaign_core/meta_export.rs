@@ -723,12 +723,15 @@ pub fn build_index(h: &Header, wars: &[(WarRow, Vec<DecidedTurn>)], ops: &Operat
 /// files that exist, `exists` gets the path relative to `war/`): per war
 /// `leaderboard`, and `rounds[]` (every round with a decided turn, oldest
 /// first) with its archive, its leaderboard and the leaderboard of every
-/// decided turn.
+/// decided turn. W983: next to every `leaderboard` link the link of the
+/// list vs. bots (`leaderboard_vs_bots`, `vs-bots/...`; null until it exists).
 pub fn add_leaderboard_links(doc: &mut Value, all: &[DecidedTurn], ops: &Operations, exists: &dyn Fn(&str) -> bool) {
     let link = |p: String| if exists(&p) { Value::from(p) } else { Value::Null };
+    let bots = |stem: String| link(lb::page_name(&lb::Part::Bots.stem(&stem), 1));
     for w in doc["wars"].as_array_mut().into_iter().flatten() {
         let n = w["war"].as_i64().unwrap_or(0);
         w["leaderboard"] = link(lb::page_name(&lb::war_stem(n as i32), 1));
+        w["leaderboard_vs_bots"] = bots(lb::war_stem(n as i32));
     }
     let mut keys: Vec<(i16, i16)> = all.iter().map(|t| (t.season, t.round)).collect();
     keys.dedup();
@@ -746,11 +749,13 @@ pub fn add_leaderboard_links(doc: &mut Value, all: &[DecidedTurn], ops: &Operati
                 "wars": wars,
                 "archive": link(format!("rounds/{}", round_file_name(season, round))),
                 "leaderboard": link(lb::page_name(&lb::round_stem(season, round), 1)),
+                "leaderboard_vs_bots": bots(lb::round_stem(season, round)),
                 "turns": turns.iter().map(|t| json!({
                     "turn": t.turn,
                     "week": t.week,
                     "war": t.war,
                     "leaderboard": link(lb::page_name(&lb::turn_stem(season, round, t.turn), 1)),
+                    "leaderboard_vs_bots": bots(lb::turn_stem(season, round, t.turn)),
                 })).collect::<Vec<_>>(),
             })
         })
@@ -786,6 +791,37 @@ pub fn leaderboard_pages(
     lb::page_docs(head, stem, lb::rows_json(&rows, vt_names, places), totals)
 }
 
+/// W983: [`leaderboard_pages`] for the part `part`. vs. bots: the header
+/// says so (`versus: "bots"`) and names the row keys that are the pilot's
+/// own report, not cross-checked (`host_reported`, [`lb::HOST_REPORTED`]);
+/// no awards (neither the header's `awards` nor the row keys).
+#[allow(clippy::too_many_arguments)]
+pub fn leaderboard_pages_part(
+    head: &Map<String, Value>,
+    stem: &str,
+    turns: &[Option<Vec<lb::Named>>],
+    names: &mut Placeholders,
+    vt_names: &std::collections::HashMap<i16, String>,
+    places: bool,
+    part: lb::Part,
+) -> Vec<(String, Value)> {
+    if part == lb::Part::Players {
+        return leaderboard_pages(head, stem, turns, names, vt_names, places);
+    }
+    let rows = lb::aggregate_part(turns, names, false, part);
+    let totals = lb::totals(&rows);
+    let mut head = head.clone();
+    head.insert("versus".into(), "bots".into());
+    head.insert("host_reported".into(), json!(lb::HOST_REPORTED));
+    let mut pages = lb::page_docs(&head, &part.stem(stem), lb::rows_json_part(&rows, vt_names, false, part), totals);
+    for (_, d) in &mut pages {
+        if let Some(m) = d.as_object_mut() {
+            m.remove("awards");
+        }
+    }
+    pages
+}
+
 /// The players of the turns `turns` (sorted, once each): the players of a
 /// leaderboard file (`meta.public_file`).
 pub fn players_of(turns: &[Option<Vec<lb::Named>>]) -> Vec<Uuid> {
@@ -815,8 +851,8 @@ pub fn write_pages(dir: &Path, pages: &[(String, Value)]) -> Result<bool, Box<dy
 /// Remove the live round and turn lists (no running turn, or writing them
 /// failed).
 fn remove_live(dir: &Path, stats: &mut ExportStats) {
-    for level in ["round", "turn"] {
-        if let Err(e) = remove_pages(dir, &lb::live_stem(level), 1) {
+    for (part, level) in lb::Part::ALL.into_iter().flat_map(|p| [(p, "round"), (p, "turn")]) {
+        if let Err(e) = remove_pages(dir, &part.stem(&lb::live_stem(level)), 1) {
             eprintln!("public export: live leaderboard {level} not removed: {e}");
             stats.leaderboard_errors += 1;
         }
@@ -846,7 +882,9 @@ pub fn remove_pages(dir: &Path, stem: &str, from: usize) -> std::io::Result<usiz
 pub struct Files {
     recs: HashMap<String, FileRec>,
     hidden: HashSet<Uuid>,
-    revs: HashMap<DateTime<Utc>, i32>,
+    /// Per turn: the revision of the part vs. players (`pilots_rev`) and,
+    /// W983, of the part vs. bots (`bots_rev`, the files below `vs-bots/`).
+    revs: HashMap<DateTime<Utc>, (i32, i32)>,
 }
 
 /// One row of `meta.public_file`.
@@ -867,13 +905,21 @@ impl Files {
         let hidden: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT h.xuid FROM {} AS h(xuid)", public::HIDDEN)))
             .fetch_all(pool)
             .await?;
-        let revs: Vec<(DateTime<Utc>, i32)> =
-            sqlx::query_as("SELECT turn_end, pilots_rev FROM meta.turn").fetch_all(pool).await?;
+        let revs: Vec<(DateTime<Utc>, i32, i32)> =
+            sqlx::query_as("SELECT turn_end, pilots_rev, bots_rev FROM meta.turn").fetch_all(pool).await?;
         Ok(Self {
             recs: rows.into_iter().map(|(p, players, turns, revs)| (p, FileRec { players, turns, revs })).collect(),
             hidden: hidden.into_iter().collect(),
-            revs: revs.into_iter().collect(),
+            revs: revs.into_iter().map(|(t, p, b)| (t, (p, b))).collect(),
         })
+    }
+
+    /// The revision of turn `t` that the file at `path` depends on (W983:
+    /// a file below `vs-bots/` on the part vs. bots, every other one on the
+    /// part vs. players).
+    fn rev(&self, path: &str, t: &DateTime<Utc>) -> i32 {
+        let (players, bots) = self.revs.get(t).copied().unwrap_or((0, 0));
+        if lb::Part::of_path(path) == lb::Part::Bots { bots } else { players }
     }
 
     pub fn get(&self, path: &str) -> Option<&FileRec> {
@@ -890,14 +936,13 @@ impl Files {
     /// turn with another revision.
     pub fn stale(&self, path: &str) -> bool {
         let Some(r) = self.recs.get(path) else { return true };
-        self.any_hidden(&r.players)
-            || r.turns.iter().zip(&r.revs).any(|(t, rev)| self.revs.get(t).copied().unwrap_or(0) != *rev)
+        self.any_hidden(&r.players) || r.turns.iter().zip(&r.revs).any(|(t, rev)| self.rev(path, t) != *rev)
     }
 
     /// Store that `path` was written now with `players`, covering `turns`
     /// (their revisions as loaded).
     pub async fn record(&mut self, pool: &PgPool, path: &str, players: Vec<Uuid>, turns: Vec<DateTime<Utc>>) -> Result<(), sqlx::Error> {
-        let revs: Vec<i32> = turns.iter().map(|t| self.revs.get(t).copied().unwrap_or(0)).collect();
+        let revs: Vec<i32> = turns.iter().map(|t| self.rev(path, t)).collect();
         sqlx::query(
             "INSERT INTO meta.public_file (path, players, turns, revs, written_at) VALUES ($1, $2, $3, $4, now())
              ON CONFLICT (path) DO UPDATE SET players = EXCLUDED.players, turns = EXCLUDED.turns, revs = EXCLUDED.revs,
@@ -1177,63 +1222,70 @@ pub async fn export(
     // stored, and of every finished round whose decided turns all have them;
     // written once (addendum 7: again when stale). A failure is logged and
     // counted, the rest goes on.
+    // W983: the same files of the part vs. bots below `vs-bots/` (turns with
+    // that part stored, `meta.turn.bots`).
     let stored = lb::stored_turns(pool).await?;
+    let stored_bots = lb::stored_turns_of(pool, lb::Part::Bots).await?;
+    let stored_of = |part: lb::Part| if part == lb::Part::Bots { &stored_bots } else { &stored };
     let ops_ref = &ops;
     let turn_scope = |t: &DecidedTurn| {
         json!({"war": t.war, "week": t.week, "season": t.season, "round": t.round, "turn": t.turn,
                "operation": operation(ops_ref, t.season, t.round), "decided_at": ts(t.decided_at)})
     };
-    for t in all.iter().filter(|t| stored.contains(&t.turn_end)) {
-        let stem = lb::turn_stem(t.season, t.round, t.turn);
-        let rel = lb::page_name(&stem, 1);
-        let exists = dir.join(&rel).try_exists()?;
-        if exists && !files.stale(&rel) {
-            continue;
-        }
-        let done: Result<bool, Box<dyn std::error::Error>> = async {
-            let rows: Vec<Option<Vec<lb::Named>>> = lb::stored(pool, &[t.turn_end]).await?.into_iter().map(Some).collect();
-            let head = leaderboard_head(&h, "turn", turn_scope(t));
-            let w = write_pages(&dir, &leaderboard_pages(&head, &stem, &rows, names, &vt_names, true))?;
-            files.record(pool, &rel, players_of(&rows), vec![t.turn_end]).await?;
-            Ok(w)
-        }
-        .await;
-        match done {
-            Ok(w) if exists => stats.rewritten += usize::from(w),
-            Ok(w) => stats.leaderboards_written += usize::from(w),
-            Err(e) => {
-                eprintln!("public export: leaderboard of round {} turn {} not written: {e}", t.round, t.turn);
-                stats.leaderboard_errors += 1;
+    for part in lb::Part::ALL {
+        for t in all.iter().filter(|t| stored_of(part).contains(&t.turn_end)) {
+            let stem = lb::turn_stem(t.season, t.round, t.turn);
+            let rel = lb::page_name(&part.stem(&stem), 1);
+            let exists = dir.join(&rel).try_exists()?;
+            if exists && !files.stale(&rel) {
+                continue;
+            }
+            let done: Result<bool, Box<dyn std::error::Error>> = async {
+                let rows: Vec<Option<Vec<lb::Named>>> =
+                    lb::stored_part(pool, part, &[t.turn_end]).await?.into_iter().map(Some).collect();
+                let head = leaderboard_head(&h, "turn", turn_scope(t));
+                let w = write_pages(&dir, &leaderboard_pages_part(&head, &stem, &rows, names, &vt_names, true, part))?;
+                files.record(pool, &rel, players_of(&rows), vec![t.turn_end]).await?;
+                Ok(w)
+            }
+            .await;
+            match done {
+                Ok(w) if exists => stats.rewritten += usize::from(w),
+                Ok(w) => stats.leaderboards_written += usize::from(w),
+                Err(e) => {
+                    eprintln!("public export: leaderboard {}of round {} turn {} not written: {e}", part.label(), t.round, t.turn);
+                    stats.leaderboard_errors += 1;
+                }
             }
         }
-    }
-    for (season, round) in finished_rounds(&all) {
-        let stem = lb::round_stem(season, round);
-        let rel = lb::page_name(&stem, 1);
-        let turns: Vec<&DecidedTurn> = all.iter().filter(|t| (t.season, t.round) == (season, round)).collect();
-        let exists = dir.join(&rel).try_exists()?;
-        if !turns.iter().all(|t| stored.contains(&t.turn_end)) || (exists && !files.stale(&rel)) {
-            continue;
-        }
-        let done: Result<bool, Box<dyn std::error::Error>> = async {
-            let ends: Vec<DateTime<Utc>> = turns.iter().map(|t| t.turn_end).collect();
-            let rows: Vec<Option<Vec<lb::Named>>> = lb::stored(pool, &ends).await?.into_iter().map(Some).collect();
-            let mut wars: Vec<i32> = turns.iter().map(|t| t.war).collect();
-            wars.dedup();
-            let scope = json!({"wars": wars, "season": season, "round": round, "operation": operation(&ops, season, round),
-                "number": ops.number(season, round), "turns": turns.iter().map(|t| t.turn).collect::<Vec<_>>()});
-            let head = leaderboard_head(&h, "round", scope);
-            let w = write_pages(&dir, &leaderboard_pages(&head, &stem, &rows, names, &vt_names, false))?;
-            files.record(pool, &rel, players_of(&rows), ends).await?;
-            Ok(w)
-        }
-        .await;
-        match done {
-            Ok(w) if exists => stats.rewritten += usize::from(w),
-            Ok(w) => stats.leaderboards_written += usize::from(w),
-            Err(e) => {
-                eprintln!("public export: leaderboard of season {season} round {round} not written: {e}");
-                stats.leaderboard_errors += 1;
+        for (season, round) in finished_rounds(&all) {
+            let stem = lb::round_stem(season, round);
+            let rel = lb::page_name(&part.stem(&stem), 1);
+            let turns: Vec<&DecidedTurn> = all.iter().filter(|t| (t.season, t.round) == (season, round)).collect();
+            let exists = dir.join(&rel).try_exists()?;
+            if !turns.iter().all(|t| stored_of(part).contains(&t.turn_end)) || (exists && !files.stale(&rel)) {
+                continue;
+            }
+            let done: Result<bool, Box<dyn std::error::Error>> = async {
+                let ends: Vec<DateTime<Utc>> = turns.iter().map(|t| t.turn_end).collect();
+                let rows: Vec<Option<Vec<lb::Named>>> = lb::stored_part(pool, part, &ends).await?.into_iter().map(Some).collect();
+                let mut wars: Vec<i32> = turns.iter().map(|t| t.war).collect();
+                wars.dedup();
+                let scope = json!({"wars": wars, "season": season, "round": round, "operation": operation(&ops, season, round),
+                    "number": ops.number(season, round), "turns": turns.iter().map(|t| t.turn).collect::<Vec<_>>()});
+                let head = leaderboard_head(&h, "round", scope);
+                let w = write_pages(&dir, &leaderboard_pages_part(&head, &stem, &rows, names, &vt_names, false, part))?;
+                files.record(pool, &rel, players_of(&rows), ends).await?;
+                Ok(w)
+            }
+            .await;
+            match done {
+                Ok(w) if exists => stats.rewritten += usize::from(w),
+                Ok(w) => stats.leaderboards_written += usize::from(w),
+                Err(e) => {
+                    eprintln!("public export: leaderboard {}of season {season} round {round} not written: {e}", part.label());
+                    stats.leaderboard_errors += 1;
+                }
             }
         }
     }
@@ -1256,20 +1308,26 @@ pub async fn export(
         let final_written = ended_written && !war_stale;
         // W880 addendum 6: the full war leaderboard, rewritten with `war.json`
         // (an ended war's once more when it has none yet or it is stale), before it.
-        let lb_stem = lb::war_stem(w.war);
-        let lb_rel = lb::page_name(&lb_stem, 1);
-        let lb_exists = dir.join(&lb_rel).try_exists()?;
-        if !final_written || !lb_exists || files.stale(&lb_rel) {
+        for part in lb::Part::ALL {
+            let lb_stem = lb::war_stem(w.war);
+            let lb_rel = lb::page_name(&part.stem(&lb_stem), 1);
+            let lb_exists = dir.join(&lb_rel).try_exists()?;
+            // vs. players: with `war.json`; vs. bots (W983): an ended war's list
+            // only when it is missing or stale itself (its pilots are its own).
+            let settled = if part == lb::Part::Players { final_written } else { ended_written };
+            if settled && lb_exists && !files.stale(&lb_rel) {
+                continue;
+            }
             let done: Result<bool, Box<dyn std::error::Error>> = async {
                 // Every turn of the war in order; one without stored pilots breaks the win streaks.
-                let have: Vec<DateTime<Utc>> = ends.iter().copied().filter(|e| stored.contains(e)).collect();
+                let have: Vec<DateTime<Utc>> = ends.iter().copied().filter(|e| stored_of(part).contains(e)).collect();
                 let mut by_end: HashMap<DateTime<Utc>, Vec<lb::Named>> =
-                    have.iter().copied().zip(lb::stored(pool, &have).await?).collect();
+                    have.iter().copied().zip(lb::stored_part(pool, part, &have).await?).collect();
                 let rows: Vec<Option<Vec<lb::Named>>> = ends.iter().map(|e| by_end.remove(e)).collect();
                 let scope = json!({"war": w.war, "status": if w.winner.is_some() { "ended" } else { "running" },
                     "weeks": turns.len(), "pilot_weeks": have.len()});
                 let head = leaderboard_head(&h, "war", scope);
-                let wr = write_pages(&dir, &leaderboard_pages(&head, &lb_stem, &rows, names, &vt_names, false))?;
+                let wr = write_pages(&dir, &leaderboard_pages_part(&head, &lb_stem, &rows, names, &vt_names, false, part))?;
                 files.record(pool, &lb_rel, players_of(&rows), ends.clone()).await?;
                 Ok(wr)
             }
@@ -1278,7 +1336,7 @@ pub async fn export(
                 Ok(true) if ended_written && lb_exists => stats.rewritten += 1,
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("public export: leaderboard of war {} not written: {e}", w.war);
+                    eprintln!("public export: leaderboard {}of war {} not written: {e}", part.label(), w.war);
                     stats.leaderboard_errors += 1;
                 }
             }
@@ -1320,17 +1378,21 @@ pub async fn export(
     match &live {
         Some(l) => {
             let done: Result<(), Box<dyn std::error::Error>> = async {
-                let turns: Vec<Option<Vec<lb::Named>>> = lb::live(pool, l.round, l.turn).await?.into_iter().map(Some).collect();
+                let (players, bots) = lb::live_parts(pool, l.round, l.turn).await?;
                 let round_scope = json!({"live": true, "wars": [l.war], "season": l.season, "round": l.round,
                     "operation": operation(&ops, l.season, l.round), "number": ops.number(l.season, l.round),
                     "turns": (1..=l.turn).collect::<Vec<_>>()});
-                let head = leaderboard_head(&h, "round", round_scope);
-                write_pages(&dir, &leaderboard_pages(&head, &lb::live_stem("round"), &turns, names, &vt_names, false))?;
                 let turn_scope = json!({"live": true, "war": l.war, "week": l.week, "season": l.season, "round": l.round,
                     "turn": l.turn, "operation": operation(&ops, l.season, l.round), "ends_at": ts(l.ends_at)});
-                let head = leaderboard_head(&h, "turn", turn_scope);
-                let last = turns.len().saturating_sub(1);
-                write_pages(&dir, &leaderboard_pages(&head, &lb::live_stem("turn"), &turns[last..], names, &vt_names, true))?;
+                // W983: both parts (vs. bots below `vs-bots/live/`).
+                for (part, lists) in [(lb::Part::Players, players), (lb::Part::Bots, bots)] {
+                    let turns: Vec<Option<Vec<lb::Named>>> = lists.into_iter().map(Some).collect();
+                    let head = leaderboard_head(&h, "round", round_scope.clone());
+                    write_pages(&dir, &leaderboard_pages_part(&head, &lb::live_stem("round"), &turns, names, &vt_names, false, part))?;
+                    let head = leaderboard_head(&h, "turn", turn_scope.clone());
+                    let last = turns.len().saturating_sub(1);
+                    write_pages(&dir, &leaderboard_pages_part(&head, &lb::live_stem("turn"), &turns[last..], names, &vt_names, true, part))?;
+                }
                 Ok(())
             }
             .await;
@@ -1351,7 +1413,13 @@ pub async fn export(
             let p = lb::page_name(&lb::live_stem(level), 1);
             if live.is_some() && dir.join(&p).is_file() { Value::from(p) } else { Value::Null }
         };
-        m.insert("live".into(), json!({"round": link("round"), "turn": link("turn")}));
+        let link_bots = |level: &str| {
+            let p = lb::page_name(&lb::Part::Bots.stem(&lb::live_stem(level)), 1);
+            if live.is_some() && dir.join(&p).is_file() { Value::from(p) } else { Value::Null }
+        };
+        // W983: the live lists vs. bots next to them (`round_vs_bots`, `turn_vs_bots`).
+        m.insert("live".into(), json!({"round": link("round"), "turn": link("turn"),
+            "round_vs_bots": link_bots("round"), "turn_vs_bots": link_bots("turn")}));
     }
     let bytes = render(&index)?;
     public::write_atomic(&dir.join("index.json"), &bytes)?;

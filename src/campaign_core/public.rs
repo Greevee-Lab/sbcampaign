@@ -150,6 +150,13 @@ fn unrated(e: &mut Value, b: &Battle) {
     {
         o.insert("unrated".into(), Value::Bool(true));
     }
+    // W983 (additive): a battle against bots only says so (`"vs_bots": true`,
+    // absent otherwise); its numbers count in the leaderboards vs. bots.
+    if b.vs_bots
+        && let Some(o) = e.as_object_mut()
+    {
+        o.insert("vs_bots".into(), Value::Bool(true));
+    }
 }
 
 /// `[a-z0-9-]{1,32}`: the same rule as the steelnet endpoint.
@@ -323,6 +330,9 @@ pub struct Battle {
     /// (after the farm brake); otherwise the report as sent (unpaired,
     /// annulled battle or a battle against bots only: nobody checked it).
     pub rated: bool,
+    /// W983: a battle against bots only (`battle.bot_only`: no human
+    /// opponent, the bots were a party).
+    pub vs_bots: bool,
 }
 
 /// Sums of one player in one turn of the round (pilot history, awards).
@@ -565,8 +575,9 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
         "g.annulled_at IS NULL AND g.round = $1 AND g.player_id NOT IN {HIDDEN}
          AND NOT EXISTS (SELECT 1 FROM core.identity i WHERE i.identity_id = g.identity_id AND i.suspended)"
     );
-    let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, d.name, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL
+    let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, d.name, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL,
+                coalesce((SELECT bt.bot_only FROM public.battle bt WHERE bt.battle_id = g.battle_id), false)
          FROM public.gateway_result g
          LEFT JOIN core.display_name d ON d.player_id = g.player_id
          LEFT JOIN public.battle_vt v ON v.result_id = g.result_id
@@ -579,7 +590,7 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
     .await?;
     let battles = rows
         .into_iter()
-        .map(|(at, turn, map, faction, player, name, points, vt, rated)| Battle { at, turn, map, faction, player, name, points, vt, rated })
+        .map(|(at, turn, map, faction, player, name, points, vt, rated, vs_bots)| Battle { at, turn, map, faction, player, name, points, vt, rated, vs_bots })
         .collect();
     let battles_round: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM public.gateway_result g WHERE g.kind = 'user_points' AND {open}"
@@ -652,8 +663,9 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
         .map(|(player, turn, faction, s)| TurnRow { player, turn, faction, stats: ten(s) })
         .filter(|r| r.stats.iter().any(|&v| v != 0))
         .collect();
-    let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, d.name, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL
+    let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, d.name, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL,
+                coalesce((SELECT bt.bot_only FROM public.battle bt WHERE bt.battle_id = g.battle_id), false)
          FROM (SELECT g.*, row_number() OVER (PARTITION BY g.player_id ORDER BY g.at DESC, g.result_id DESC) AS nth
                FROM public.gateway_result g
                WHERE g.kind = 'user_points' AND {open}) g
@@ -668,7 +680,7 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
     .await?;
     let pilot_battles = rows
         .into_iter()
-        .map(|(at, turn, map, faction, player, name, points, vt, rated)| Battle { at, turn, map, faction, player, name, points, vt, rated })
+        .map(|(at, turn, map, faction, player, name, points, vt, rated, vs_bots)| Battle { at, turn, map, faction, player, name, points, vt, rated, vs_bots })
         .collect();
     let sector_counts: Vec<(Uuid, i16, i16, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT g.player_id, g.turn, g.\"map\", count(*) FROM public.gateway_result g
@@ -689,8 +701,9 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
             .fetch_all(&mut *tx)
             .await?;
     // W529: the same results as `battles`, more of them, for grouping into matches.
-    let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, d.name, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL
+    let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, d.name, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL,
+                coalesce((SELECT bt.bot_only FROM public.battle bt WHERE bt.battle_id = g.battle_id), false)
          FROM public.gateway_result g
          LEFT JOIN core.display_name d ON d.player_id = g.player_id
          LEFT JOIN public.battle_vt v ON v.result_id = g.result_id
@@ -704,7 +717,7 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
     let match_rows_complete = rows.len() < MATCH_ROWS;
     let match_rows = rows
         .into_iter()
-        .map(|(at, turn, map, faction, player, name, points, vt, rated)| Battle { at, turn, map, faction, player, name, points, vt, rated })
+        .map(|(at, turn, map, faction, player, name, points, vt, rated, vs_bots)| Battle { at, turn, map, faction, player, name, points, vt, rated, vs_bots })
         .collect();
     // W531: VTs of the battles.
     let names: Vec<(i16, String)> = sqlx::query_as("SELECT \"type\", name FROM public.shop").fetch_all(&mut *tx).await?;
@@ -741,9 +754,10 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
     let (vt_rows, vt_rows_complete) = match vt_since {
         None => (Vec::new(), true),
         Some(since) => {
-            let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool)> =
+            let rows: Vec<(DateTime<Utc>, i16, i16, String, Uuid, Option<String>, Vec<i64>, Option<i16>, bool, bool)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, NULL::text, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL
+                    "SELECT g.at, g.turn, g.\"map\", g.faction::text, g.player_id, NULL::text, coalesce(g.applied_points, g.points), v.vt_type, g.applied_at IS NOT NULL,
+                coalesce((SELECT bt.bot_only FROM public.battle bt WHERE bt.battle_id = g.battle_id), false)
                      FROM public.gateway_result g
                      LEFT JOIN public.battle_vt v ON v.result_id = g.result_id
                      WHERE g.kind = 'user_points' AND {open} AND g.at >= $2
@@ -757,7 +771,7 @@ pub async fn collect(pool: &PgPool, cfg: &PublicConfig, round: Option<i16>) -> R
             let complete = rows.len() < VT_ROWS;
             let rows = rows
                 .into_iter()
-                .map(|(at, turn, map, faction, player, name, points, vt, rated)| Battle { at, turn, map, faction, player, name, points, vt, rated })
+                .map(|(at, turn, map, faction, player, name, points, vt, rated, vs_bots)| Battle { at, turn, map, faction, player, name, points, vt, rated, vs_bots })
                 .collect();
             (rows, complete)
         }
@@ -1583,14 +1597,20 @@ fn build_doc(
                 sides.sort_by_key(|(s, _)| (SIDES[*s] != w, *s));
             }
             let sides: Vec<Value> = sides.into_iter().map(|(_, v)| v).collect();
-            json!({
+            let mut m = json!({
                 "at": minute(end),
                 "turn": first.turn,
                 "sector": sector_of(first.turn, first.map, cfg.map_base),
                 "winner": winner,
                 "note": note,
                 "sides": sides,
-            })
+            });
+            // W983 (additive): a battle against bots only (`"vs_bots": true`,
+            // absent otherwise): every report of the group comes from one.
+            if rows.iter().all(|b| b.vs_bots) {
+                m["vs_bots"] = Value::Bool(true);
+            }
+            m
         })
         .collect();
 

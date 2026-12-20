@@ -677,6 +677,21 @@ migrations, are dropped by the first `once` file after it,
   directory per round with `leaderboard*.json` and `turn-<t>*.json`),
   `<n>/leaderboard*.json` and `live/`; whatever serves `war/` must serve
   these paths too (docs/SCHEMA2.md "Leaderboards", "Serving").
+- **Leaderboards vs. bots (W983, `sql/fork/w983_vs_bots.sql`, a `once`
+  migration):** `meta.turn_pilot_bots`, `meta.turn_pilot_bots_vt` and
+  `meta.turn.bots`, `meta.turn.bots_rev`. The export writes the same lists
+  below `war/vs-bots/`; whatever serves `war/` must serve them too (steelnet
+  `--public-api`: route and header keys `versus`, `host_reported`, see
+  docs/SCHEMA2.md "Leaderboards vs. bots"; deploy that first, otherwise the
+  links in `index.json` point to files the API does not hand out). The turns
+  of the running season stored before the migration are computed again
+  (both parts) at the next turn change; no step by hand. The migration waits
+  at most 5 s for its locks (`lock_timeout`; run it outside a turn change).
+  **Rollback:** the tables may stay (older code does not read them). A turn
+  computed again by the older code (annulment, end of the turn grace) keeps a
+  stale part vs. bots, so after a rollback and a new deploy of W983 run once
+  `UPDATE meta.turn SET bots = false WHERE season = <running season>;` (the
+  next turn change computes those turns again, both parts).
 - **Rewritten files (addendum 7):** `meta.public_file` (per written file
   below `war/`: its players, the turns it covers and their revision),
   `meta.turn.pilots_rev` and `meta.turn_annulled` (the annulled ledger rows
