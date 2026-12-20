@@ -63,9 +63,10 @@ pub struct Limits {
     pub identity_plan_rate: f64,
     pub identity_plan_burst: f64,
     /// W977b: the start quota. A plan request with the start flag (sent when
-    /// the game is on its start path and the lobby has no plan yet) takes a
-    /// token here first and only then one of `identity_plan_*`, so a lobby
-    /// that used up its plan tokens still gets its start plan. Small on
+    /// the game is on its start path and the lobby has no plan yet) that gets
+    /// a token here is a start request (may make a new plan, has priority),
+    /// so a lobby that used up its plan tokens still gets its start plan;
+    /// without one it counts as a lobby request against `identity_plan_*`. Small on
     /// purpose: honest use is at most one start request per mission (a retry
     /// of the same lobby shape gets the open plan again).
     pub identity_plan_start_rate: f64,

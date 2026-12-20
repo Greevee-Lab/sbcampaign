@@ -832,23 +832,33 @@ async fn compute_with_slot(
 /// so no late request supersedes a plan the host was given meanwhile.
 /// What the planning of one host remembers.
 #[derive(Default)]
-struct HostPlanning {
+pub(super) struct HostPlanning {
     /// When the host's last start request was served (W977b).
     last_start: Option<std::time::Instant>,
 }
 
+type HostLocks = HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<HostPlanning>>>;
+
 async fn host_planning(host: Uuid) -> tokio::sync::OwnedMutexGuard<HostPlanning> {
-    type Locks = std::sync::Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<HostPlanning>>>>;
-    static LOCKS: std::sync::LazyLock<Locks> = std::sync::LazyLock::new(Default::default);
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<HostLocks>> = std::sync::LazyLock::new(Default::default);
     let lock = {
         let mut m = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 1024 {
-            // keep hosts in a planning or with a recent start request
-            m.retain(|_, l| l.try_lock().map_or(true, |g| g.last_start.is_some_and(|t| t.elapsed().as_secs() < 600)));
+            prune_host_locks(&mut m);
         }
         m.entry(host).or_default().clone()
     };
     lock.lock_owned().await
+}
+
+/// Drop idle hosts: keep every host someone holds (a planning, or a lock
+/// cloned but not yet locked - delta review W977b SOLL 2: else a second lock
+/// for the same host) and hosts with a start request in the last 10 minutes.
+pub(super) fn prune_host_locks(m: &mut HostLocks) {
+    m.retain(|_, l| {
+        std::sync::Arc::strong_count(l) > 1
+            || l.try_lock().map_or(true, |g| g.last_start.is_some_and(|t| t.elapsed().as_secs() < 600))
+    });
 }
 
 pub fn plan_to_json(plan: &BotPlan) -> Value {

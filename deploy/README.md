@@ -475,7 +475,7 @@ cases (no key needed).
 | `ext_channel` | true | W824 extension channel (bot plan, bot result, side counts, lobby key, item roll); always on since W937, `false` stops the start (every result needs the lobby key, W911) |
 | `identity_ext_rate`, `identity_ext_burst` | 0.2/s, 12 | extension requests per identity except plan requests (answer: error `rate_limited`) |
 | `identity_plan_rate`, `identity_plan_burst` | 1/s, 10 | bot plan requests per identity (W977b, was 1/30 s, 3; cost and reasons: `FORK.md` "Bot plan limits (W977b)") |
-| `identity_plan_start_rate`, `identity_plan_start_burst` | 1/60 s, 3 | W977b start quota: a plan request with the start flag (at the start, when the lobby has no plan yet) takes a token here first, then one of `identity_plan_*`. Deploy the server before clients with W977b (an older server refuses the flag) |
+| `identity_plan_start_rate`, `identity_plan_start_burst` | 1/60 s, 3 | W977b start quota: a plan request with the start flag (at the start, when the lobby has no plan yet) is a start request only with a token here (else a lobby request against `identity_plan_*`). Deploy the server before clients with W977b (an older server refuses the flag) |
 | `identity_new_plan_rate`, `identity_new_plan_burst` | 1/6 s, 5 | W977b: NEW plans (a new lobby shape = a plan computation) per identity; the same shape again and start requests need no token. Check the TOML for old explicit `identity_plan_*` values: they override the new defaults |
 | `identity_key_rate`, `identity_key_burst` | 1/60 s, 4 | lobby keys and item rolls per identity (W920), in addition to `identity_ext_*` |
 | `max_ext_frames_per_connection` | 4 | extension frames per connection |

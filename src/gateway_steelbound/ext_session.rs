@@ -87,7 +87,7 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             break;
         }
         let write = write_name(frame.kind);
-        let (allowed, limit) = admit_frame(gw, &frame, ticket.account);
+        let Admit { allowed, limit, start } = admit_frame(gw, &frame, ticket.account);
         if !allowed {
             // W977: name the frame and the limit that refused it. W977b: at
             // most one line per minute per identity (burst 3), so a flood of
@@ -107,7 +107,7 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             }
             continue;
         }
-        let (answer, outcome) = request(gw, &mut client, ticket, &identity, &frame).await;
+        let (answer, outcome) = request(gw, &mut client, ticket, &identity, &frame, start).await;
         // W920 (review SOLL 3): a repeat of the same lobby key writes no row.
         if outcome != NO_AUDIT {
             audit(gw, &identity, write, outcome).await;
@@ -120,50 +120,60 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
     close(&mut client).await;
 }
 
-/// The limits of one request frame. Returns (allowed, the limit that refused
-/// it).
+/// The limits of one request frame.
+struct Admit {
+    allowed: bool,
+    /// The limit that refused it.
+    limit: &'static str,
+    /// W977b: a plan request with the start flag that got a token of the
+    /// start quota - only such a request is served as a start request.
+    start: bool,
+}
+
+/// The limits of one request frame.
 ///
 /// - W835 (review M2/M3): plan requests have their own limit; a throttled
 ///   frame writes no audit row (a flood would fill audit_log). W977b: only
 ///   that limit (1/s, burst 10); the general extension limit (0.2/s) would
-///   cap it at one request in 5 s. A start request (flag, once per mission)
-///   takes a token of the start quota first, then one of the plan limit.
+///   cap it at one request in 5 s. A request with the start flag takes a
+///   token of the start quota if one is left and is then a start request;
+///   without one it is a lobby request (plan limit, new-plan limit, no
+///   priority), whatever its flag says (delta review W977b, MUSS 1).
 /// - W920 (review SOLL 3): lobby keys as well (the client retries on
 ///   RateLimited with a backoff); W924 item rolls share that limit. These and
 ///   every other frame also count against the general extension limit. W920
 ///   addendum 1: a token of the own limit goes back if the general limit
 ///   refuses the frame (no token lost on a refusal).
-fn admit_frame<C>(gw: &Gateway<C>, frame: &Frame, account: u32) -> (bool, &'static str) {
+fn admit_frame<C>(gw: &Gateway<C>, frame: &Frame, account: u32) -> Admit {
+    let admit = |allowed: bool, limit: &'static str| Admit { allowed, limit, start: false };
     match frame.kind {
         FrameType::BotPlanReq => {
-            let start = ext::plan_req_is_start(&frame.payload);
-            if (start && gw.identity_plan_start.allow(&account)) || gw.identity_plan.allow(&account) {
-                (true, "")
+            if ext::plan_req_is_start(&frame.payload) && gw.identity_plan_start.allow(&account) {
+                Admit { allowed: true, limit: "", start: true }
             } else {
-                (false, if start { "start and own" } else { "own" })
+                admit(gw.identity_plan.allow(&account), "own")
             }
         }
         FrameType::LobbyKey | FrameType::ItemRoll => {
             if !gw.identity_key.allow(&account) {
-                return (false, "own");
+                return admit(false, "own");
             }
             if gw.identity_ext.allow(&account) {
-                (true, "")
+                admit(true, "")
             } else {
                 gw.identity_key.refund(&account);
-                (false, "ext")
+                admit(false, "ext")
             }
         }
-        _ => (gw.identity_ext.allow(&account), "ext"),
+        _ => admit(gw.identity_ext.allow(&account), "ext"),
     }
 }
 
-/// W977b (review): how a plan request may be served. A start request (flag,
-/// itself limited by the start quota) may always get a new plan; any other
-/// request only with a token of the identity's new-plan limit (taken here,
-/// given back when no new plan was made).
-fn plan_ask<C>(gw: &Gateway<C>, account: u32, payload: &[u8], asked_at: std::time::Instant) -> PlanAsk {
-    let start = ext::plan_req_is_start(payload);
+/// W977b (review): how a plan request may be served. A start request (one
+/// that got a start token, [`admit_frame`]) may always get a new plan; any
+/// other request only with a token of the identity's new-plan limit (taken
+/// here, given back when no new plan was made).
+fn plan_ask<C>(gw: &Gateway<C>, account: u32, start: bool, asked_at: std::time::Instant) -> PlanAsk {
     PlanAsk { new_ok: start || gw.identity_new_plan.allow(&account), start, asked_at }
 }
 
@@ -200,6 +210,7 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
     ticket: &Ticket,
     identity: &ResolvedIdentity,
     frame: &Frame,
+    start: bool,
 ) -> (Answer, &'static str) {
     let core = &*gw.core;
     let sid = client.session_id;
@@ -224,7 +235,7 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 });
                 return (Answer::Error(ErrorCode::Refused), note);
             }
-            let ask = plan_ask(gw, acc, &frame.payload, asked_at);
+            let ask = plan_ask(gw, acc, start, asked_at);
             let answer = core.bot_plan(identity, &req, ask).await;
             if ask.new_ok && !ask.start && !matches!(answer, Ok(PlanAnswer::Plan(_))) {
                 gw.identity_new_plan.refund(&acc); // no new plan made: the token goes back

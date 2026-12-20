@@ -710,6 +710,61 @@ fn db_w977b_new_plan_limit() {
     });
 }
 
+/// Delta review W977b: a request with the start flag is a start request only
+/// with a token of the start quota; without one it is a lobby request and
+/// needs a token of the new-plan limit for a new plan (MUSS 1). A request
+/// that made no new plan (again, fallback) gives its new-plan token back.
+#[test]
+fn db_w977b_start_flag_needs_a_start_token() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let limits = Limits {
+            identity_plan_start_rate: 0.001,
+            identity_plan_start_burst: 1.0,
+            identity_new_plan_rate: 0.001,
+            identity_new_plan_burst: 1.0,
+            ..generous_limits()
+        };
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), limits);
+        let host = synthetic_account(52);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17Sta", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let turn = current_turn(&pool).await;
+        let req = |map: u8, turn: u16, start: bool| {
+            let mut b = ext::encode_bot_plan_req(&BotPlanRequest { map, turn, ..lobby(host, turn) });
+            if start {
+                b[3] = ext::PLAN_FLAG_START;
+            }
+            b
+        };
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        // Fallback (the previous turn: the gateway takes it, the plan module does not) and the same shape again give the token back.
+        if turn > 1 {
+            for id in 1..=2 {
+                let f = ask(&mut c, FrameType::BotPlanReq, id, &req(1, turn - 1, false)).await.unwrap();
+                assert_eq!(error_of(&f), Some(ErrorCode::Unavailable as u8), "fallback {id}");
+            }
+        }
+        // Start token: a new plan without a new-plan token.
+        let f = ask(&mut c, FrameType::BotPlanReq, 3, &req(1, turn, true)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "start request with a start token");
+        for id in 4..=5 {
+            let f = ask(&mut c, FrameType::BotPlanReq, id, &req(1, turn, false)).await.unwrap();
+            assert_eq!(f.kind, FrameType::BotPlanResp, "the same shape again");
+        }
+        // The new-plan token is still there: fallback and again gave it back.
+        let f = ask(&mut c, FrameType::BotPlanReq, 6, &req(2, turn, false)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "a new plan with the one new-plan token");
+        // Start quota used up: the flag alone gets no new plan.
+        let f = ask(&mut c, FrameType::BotPlanReq, 7, &req(3, turn, true)).await.unwrap();
+        assert_eq!(error_of(&f), Some(ErrorCode::Unavailable as u8), "flag without start token = lobby request");
+        drop(c);
+        task.await.unwrap();
+    });
+}
+
 /// W920 (review SOLL 3): lobby keys have their own slow limit (burst 4,
 /// 1/min). Honest use passes: a mission's key with two client retries and
 /// the next mission's key. A repeat of the same key writes neither a claim

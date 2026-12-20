@@ -124,6 +124,21 @@ async fn db_w977b_new_plan_limit_and_start_plan_kept() {
     sqlx::query("DELETE FROM battle_plan WHERE host_player_id = $1").bind(host).execute(&pool).await.unwrap();
 }
 
+/// Delta review W977b SOLL 2: pruning keeps a host whose lock was cloned but
+/// not yet locked (a planning about to start) and drops idle ones.
+#[test]
+fn w977b_prune_keeps_held_hosts() {
+    let mut m: std::collections::HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<bot_plan::HostPlanning>>> = Default::default();
+    let (held, idle) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let pending = m.entry(held).or_default().clone();
+    m.entry(idle).or_default();
+    bot_plan::prune_host_locks(&mut m);
+    assert!(m.contains_key(&held) && !m.contains_key(&idle));
+    drop(pending);
+    bot_plan::prune_host_locks(&mut m);
+    assert!(m.is_empty());
+}
+
 /// W977b: a host's plan rows per turn stay bounded (superseded plans without
 /// result or battle beyond the newest 16 are deleted when a new one is
 /// made); open plans and plans with a result stay.
