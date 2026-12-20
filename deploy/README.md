@@ -388,6 +388,20 @@ connections are logged at most once a minute, with a count, so a loop cannot
 trip journald's rate limit for the unit. The units set `LimitNOFILE=4096` as
 headroom above the listeners' own limits.
 
+## Bot strength against players (W978)
+
+Since W978 the built-in strength table (version
+`w738-pw8-w828-w841-w853-w865-w978-2026-12-20`) sets
+`min_strength_vs_humans = 100`: bots whose opposing side has players are
+planned at veteran (100) or above; a player's own bots against a side of bots
+only still go down to 0. A new release is enough (no migration, no
+configuration change); battles already planned keep their plan. A server that
+loads its own table (`[bots] strength_table`) keeps the old rule until the
+file gets the field (missing = 0). Expect a higher share "at the limit" in
+the calibration report: a side at its floor (100 against players) now counts
+as at the limit, and some lobbies (a weak player with Gen-1 own bots in turn 1)
+can no longer be balanced to 50 %. See FORK.md, W978 row.
+
 ## Steelbound gateway
 
 Public TLS access for Steelbound players (`FORK.md`, "Steelbound gateway").

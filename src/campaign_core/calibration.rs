@@ -9,7 +9,9 @@
 //!   45-50 %, ...), over the plans of rated battles;
 //! - win rate of the players per Elo fifth (players of the window ordered by
 //!   their current Elo, weakest fifth first);
-//! - share of plans "at the limit" (a bot side at strength 0 or 300).
+//! - share of plans "at the limit" (a bot side at an end of its strength
+//!   grid: 300, or its floor, 0 or `min_strength_vs_humans` against players,
+//!   W978).
 //!
 //! Run: `sbcampaign <config> --calibration-report` (unit
 //! `steelcore-calibration`, weekly timer).
@@ -195,7 +197,7 @@ fn render_summary(out: &mut String, title: &str, s: &Summary) {
     use std::fmt::Write;
     let _ = writeln!(out, "## {title}\n");
     let limit = if s.plans > 0 { pct(f64::from(s.at_limit) / f64::from(s.plans)) } else { "-".into() };
-    let _ = writeln!(out, "Plans: {}, rated: {}, at the limit (bots at 0 or 300): {} ({limit})\n", s.plans, s.rated_plans, s.at_limit);
+    let _ = writeln!(out, "Plans: {}, rated: {}, at the limit (bots at their floor or 300): {} ({limit})\n", s.plans, s.rated_plans, s.at_limit);
     let _ = writeln!(out, "| Predicted win chance side 0 | Plans | Mean predicted | Real |\n|---|---|---|---|");
     for b in &s.bands {
         let _ = writeln!(out, "| {}-{} % | {} | {} | {} |", b.from_pct, b.from_pct + 5, b.plans, pct(b.predicted), pct(b.actual));

@@ -312,7 +312,11 @@ fn oracle(inp: &PlanInput, t: &StrengthTable) -> (i64, u32, i32) {
         per_side.push(seen);
     }
     let (ea, eb) = (elo(&req.sides[0]), elo(&req.sides[1]));
-    let grid = |n: u8| -> Vec<f64> { if n == 0 { vec![0.0] } else { StrengthTable::grid().map(|s| t.elo(s)).collect() } };
+    // W978: a bot side facing players starts at the table's minimum.
+    let grid = |i: usize| -> Vec<f64> {
+        let floor = if req.sides[1 - i].humans.is_empty() { 0 } else { t.min_strength_vs_humans };
+        if req.sides[i].bot_slots == 0 { vec![0.0] } else { StrengthTable::grid().filter(|&s| s >= floor).map(|s| t.elo(s)).collect() }
+    };
     let mut best = (i64::MAX, u32::MAX, i32::MAX);
     for a in &per_side[0] {
         for b in &per_side[1] {
@@ -321,8 +325,8 @@ fn oracle(inp: &PlanInput, t: &StrengthTable) -> (i64, u32, i32) {
                 None => rating::vt_term(t.vt_factor, t.vt_diff_cap, [a.2 as i32, b.2 as i32], size),
             };
             let mut off = i64::MAX;
-            for x0 in grid(req.sides[0].bot_slots) {
-                for x1 in grid(req.sides[1].bot_slots) {
+            for x0 in grid(0) {
+                for x1 in grid(1) {
                     let d = rating::team_strength(&ea, req.sides[0].bot_slots, x0) - rating::team_strength(&eb, req.sides[1].bot_slots, x1);
                     let p = win_chance(d + x);
                     off = off.min((((p - 0.5).abs() * 100.0 - t.plan_tolerance_pp).max(0.0) * 10.0).round() as i64);
