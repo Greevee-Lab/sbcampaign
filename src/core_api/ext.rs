@@ -99,8 +99,11 @@ pub struct PlanSide {
 /// W923: the answer of the core to a plan request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanAnswer {
-    /// The plan (`bot_plan_resp`).
+    /// The plan (`bot_plan_resp`), newly made.
     Plan(BotPlan),
+    /// W977b: the host's open plan of the same lobby shape, handed out again
+    /// (no new row; the gateway writes no audit row for it).
+    Again(BotPlan),
     /// No plan for this lobby: the host uses its fallback (error 4).
     Fallback,
     /// The campaign does not fill free places with bots (admin page): the
@@ -238,6 +241,27 @@ pub struct SideCounts {
     pub sides: [SideActivity; 3],
 }
 
+/// W977b: how the gateway lets a plan request be served.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanAsk {
+    /// A new plan may be computed (the identity's new-plan limit had a token,
+    /// or a start request). Without it only the open plan of the same lobby
+    /// shape is handed out again.
+    pub new_ok: bool,
+    /// The host's start request (flag): a lobby request of the host that
+    /// arrived before it never replaces the plan it got.
+    pub start: bool,
+    /// When the gateway took the request.
+    pub asked_at: std::time::Instant,
+}
+
+impl PlanAsk {
+    /// Any plan, asked now (tests, callers without limits).
+    pub fn any() -> Self {
+        PlanAsk { new_ok: true, start: false, asked_at: std::time::Instant::now() }
+    }
+}
+
 /// Logic behind the extension channel. `host` is the identity from the
 /// ticket of the connection.
 pub trait ExtCore: Send + Sync + 'static {
@@ -250,6 +274,7 @@ pub trait ExtCore: Send + Sync + 'static {
         &self,
         host: &ResolvedIdentity,
         request: &BotPlanRequest,
+        ask: PlanAsk,
     ) -> impl Future<Output = Result<PlanAnswer, StoreError>> + Send;
 
     /// Take the result of the bots of one battle.

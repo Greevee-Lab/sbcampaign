@@ -148,6 +148,11 @@ pub fn system_clock() -> Clock {
     })
 }
 
+/// W977b: journal lines about refused extension frames per identity: one
+/// per minute, burst 3.
+pub const EXT_REFUSAL_LOG_RATE: f64 = 1.0 / 60.0;
+pub const EXT_REFUSAL_LOG_BURST: f64 = 3.0;
+
 /// Shared state of one gateway listener.
 pub struct Gateway<C> {
     pub(crate) core: Arc<C>,
@@ -164,6 +169,14 @@ pub struct Gateway<C> {
     pub(crate) identity_plan: KeyedLimiter<u32>,
     /// W920 (review SOLL 3): lobby key frames per identity.
     pub(crate) identity_key: KeyedLimiter<u32>,
+    /// W977b: start quota of plan requests with the start flag.
+    pub(crate) identity_plan_start: KeyedLimiter<u32>,
+    /// W977b: new plans (computations) per identity.
+    pub(crate) identity_new_plan: KeyedLimiter<u32>,
+    /// W977b: journal lines of refused extension frames per identity (at 1
+    /// plan request per second a flood must not fill the journal; the
+    /// refusals in between are counted, not logged).
+    pub(crate) ext_refusal_log: KeyedLimiter<u32>,
     source_slots: Arc<SourceSlots>,
     connections: Arc<Semaphore>,
     session_ids: AtomicU32,
@@ -187,6 +200,9 @@ impl<C> Gateway<C> {
             identity_results: KeyedLimiter::new(l.identity_result_rate, l.identity_result_burst),
             identity_ext: KeyedLimiter::new(l.identity_ext_rate, l.identity_ext_burst),
             identity_plan: KeyedLimiter::new(l.identity_plan_rate, l.identity_plan_burst),
+            identity_plan_start: KeyedLimiter::new(l.identity_plan_start_rate, l.identity_plan_start_burst),
+            identity_new_plan: KeyedLimiter::new(l.identity_new_plan_rate, l.identity_new_plan_burst),
+            ext_refusal_log: KeyedLimiter::new(EXT_REFUSAL_LOG_RATE, EXT_REFUSAL_LOG_BURST),
             identity_key: KeyedLimiter::new(l.identity_key_rate, l.identity_key_burst),
             source_slots: Arc::new(SourceSlots::default()),
             connections: Arc::new(Semaphore::new(l.max_connections)),

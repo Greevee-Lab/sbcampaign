@@ -31,7 +31,7 @@ use crate::{
     core_api::{
         ResolvedIdentity,
         ext::{
-            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanAnswer, PlanSide,
+            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanAnswer, PlanAsk, PlanSide,
             SideActivity, SideCounts, SideFaction,
         },
         profile::StoreError,
@@ -113,17 +113,20 @@ pub fn plan_request(host: &ResolvedIdentity, req: &BotPlanRequest) -> Option<bot
 }
 
 /// Key of a lobby's shape for the reuse of plans (W835 review): the host,
-/// the map, and per side the faction, the number of humans and of bot slots,
-/// and the host's VT. Nothing a host can change freely without changing the
-/// battle (other accounts, their VTs) goes in, so the same shape always gets
-/// the same open plan (no re-rolling of bot VTs).
+/// the map, and per side the faction, the number of humans and of bot slots.
+/// Nothing a host can change freely without changing the battle (other
+/// accounts, VTs) goes in, so the same shape always gets the same open plan
+/// (no re-rolling of bot VTs). W977b (user decision): no VT either, not even
+/// the host's: a VT change in the lobby or after BEGIN keeps the plan of the
+/// lobby (the request still carries the VTs; the plan module may use them
+/// until W984 plans without them).
 ///
 /// W837: the map is part of the shape. The result must name the plan's map
 /// (`bot_result`, reason `map`), so a plan reused across a map change in the
 /// lobby could never be counted. Another map is another battle like another
-/// VT or slot count: a new plan that supersedes the open one, and asking for
+/// slot count: a new plan that supersedes the open one, and asking for
 /// the old map again reopens the old plan. The gateway bounds the map to the
-/// maps of the turn (`[public] map_base ..= +2`, W862), plans stay limited per identity (1/30 s) with one open
+/// maps of the turn (`[public] map_base ..= +2`, W862), plans stay limited per identity (W977b: 1/s, burst 10, start quota) with one open
 /// plan per host and turn, and every plan needs the minimum mission time.
 pub fn request_key(host: Uuid, map: u8, req: &bot_plan::BotPlanRequest) -> String {
     let mut h = Sha256::new();
@@ -132,11 +135,18 @@ pub fn request_key(host: Uuid, map: u8, req: &bot_plan::BotPlanRequest) -> Strin
     for s in &req.sides {
         h.update(s.side.as_str().as_bytes());
         h.update([s.humans.len() as u8, s.bot_slots]);
-        for p in s.humans.iter().filter(|p| p.player_id == host) {
-            h.update(p.vt_type.to_be_bytes());
-        }
     }
     h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// W977b (security review S3): the "no bot plan" journal line at most once a
+/// minute (a host may ask once per second).
+fn no_plan_log_due() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    now >= last + 60 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
 /// 16-bit tag of a strength table version for the wire (never 0, which
@@ -169,29 +179,37 @@ pub const SIDE_COUNTS_CACHE_SECS: u64 = 45;
 pub type SideCountsCache = std::sync::Arc<tokio::sync::Mutex<Option<(Instant, Option<SideCounts>)>>>;
 
 impl ExtCore for SbCampaignCore {
-    async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest) -> Result<PlanAnswer, StoreError> {
+    async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest, ask: PlanAsk) -> Result<PlanAnswer, StoreError> {
         if !self.checks().rules.enabled {
             return Ok(PlanAnswer::Fallback);
         }
         let Some(plan_req) = plan_request(host, req) else { return Ok(PlanAnswer::Fallback) };
         let link = bot_plan::PlanLink { request_key: request_key(host.player_id, req.map, &plan_req), map: i16::from(req.map) };
-        match bot_plan::bot_plan_linked(
+        match bot_plan::bot_plan_linked_again(
             self.pool(),
             self.core_pool(),
             super::bot_strength::table(),
             Some(host.player_id),
             &plan_req,
             Some(&link),
+            ask,
         )
         .await
         {
-            Ok(p) => Ok(wire_plan(&p).map_or(PlanAnswer::Fallback, PlanAnswer::Plan)),
+            // W977b: the open plan of the same shape again -> Again (no audit row).
+            Ok((p, again)) => Ok(wire_plan(&p).map_or(PlanAnswer::Fallback, if again { PlanAnswer::Again } else { PlanAnswer::Plan })),
             Err(bot_plan::BotPlanError::Db(e)) => Err(StoreError::Storage(e)),
             // W923: the campaign does not fill with bots (admin page).
             Err(bot_plan::BotPlanError::BotFillOff) => Ok(PlanAnswer::NoBots),
+            // W977b: another computation is running (not logged: at 1 request
+            // per second a line per refusal would fill the journal).
+            Err(bot_plan::BotPlanError::Busy | bot_plan::BotPlanError::Stale) => Ok(PlanAnswer::Fallback),
             Err(e) => {
-                // A lobby the plan module does not plan (size, turn): the host's fallback.
-                let _ = systemd_log!(6, "ext: no bot plan: {}", e);
+                // A lobby the plan module does not plan (size, turn): the host's
+                // fallback. W977b (review S3): at most one line a minute.
+                if no_plan_log_due() {
+                    let _ = systemd_log!(6, "ext: no bot plan: {} (further such lines within a minute are not logged)", e);
+                }
                 Ok(PlanAnswer::Fallback)
             }
         }

@@ -148,10 +148,17 @@ fn bot_plan_request_round_trip_and_rules() {
         "same account on both sides"
     );
     assert_eq!(bad(&|x| x.sides[0].humans.clear()), None, "no human at all");
-    // Reserved byte, faction bytes 0/4 (none/JAR), count above 5.
+    // Flag byte (W977b: bit 0 = start request, other bits refused), faction
+    // bytes 0/4 (none/JAR), count above 5.
+    assert!(!plan_req_is_start(&p) && !plan_req_is_start(&[]));
     let mut b = p.clone();
-    b[3] = 1;
-    assert_eq!(parse_bot_plan_req(&b), None);
+    b[3] = PLAN_FLAG_START;
+    assert_eq!(parse_bot_plan_req(&b), parse_bot_plan_req(&p), "the start flag reads the same lobby");
+    assert!(plan_req_is_start(&b));
+    for f in [2u8, 3, 0x80, 0xFF] {
+        b[3] = f;
+        assert_eq!(parse_bot_plan_req(&b), None, "flags {f:#x}");
+    }
     for f in [0u8, 4, 5, 255] {
         let mut b = p.clone();
         b[4] = f;
@@ -335,7 +342,10 @@ fn fuzz_frames_and_payloads() {
         }
         if let Some(r) = parse_bot_plan_req(&b) {
             parsed += 1;
-            assert_eq!(encode_bot_plan_req(&r), b);
+            // W977b: the start flag is not part of the lobby (encoded as 0).
+            let mut want = b.clone();
+            want[3] &= !PLAN_FLAG_START;
+            assert_eq!(encode_bot_plan_req(&r), want);
             assert!(r.sides.iter().all(|s| s.humans.len() + s.bot_slots as usize <= SIDE_CAP));
         }
         if let Some(r) = parse_bot_result(&b) {

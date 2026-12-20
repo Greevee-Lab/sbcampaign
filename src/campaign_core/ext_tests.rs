@@ -138,7 +138,7 @@ fn plan_request_only_the_host_is_real() {
     other.sides[0].humans[0].account = 13_500_003;
     assert!(plan_request(&host, &other).is_none());
     // Follow-up review 2: the key is the lobby's shape (host, sides, humans
-    // and slots per side, host's VT); free fields of the host do not change it.
+    // and slots per side; W977b: no VT); free fields of the host do not change it.
     let key = |r: &BotPlanRequest| request_key(host.player_id, r.map, &plan_request(&host, r).unwrap());
     let k = key(&req);
     assert_eq!(k.len(), 32);
@@ -154,9 +154,11 @@ fn plan_request_only_the_host_is_real() {
     assert_ne!(key(&map), k, "the map is part of the shape");
     map.map = req.map;
     assert_eq!(key(&map), k);
-    let mut shape = req.clone();
-    shape.sides[0].humans[0].vt_type = 1;
-    assert_ne!(key(&shape), k, "the host's VT is part of the shape");
+    // W977b (user decision): the host's VT is no part of the shape - a VT
+    // change keeps the lobby's plan.
+    let mut vt = req.clone();
+    vt.sides[0].humans[0].vt_type = 1;
+    assert_eq!(key(&vt), k, "the host's VT does not change the shape");
     let mut slots = req.clone();
     slots.sides[1].bot_slots = 3;
     assert_ne!(key(&slots), k, "the slots are part of the shape");
@@ -268,15 +270,17 @@ fn db_ext_channel_end_to_end() {
 
         let audit = audit_outcomes(&pool, player).await;
         let ext_rows: Vec<_> = audit.into_iter().filter(|(m, _)| m.starts_with("Ext")).collect();
+        // W977b (security review S3): no plan now (fallback without the
+        // campaign rules) writes no row; refused plan requests write theirs
+        // only as often as refused frames are logged (burst 3, the fourth
+        // one, the malformed frame, is not audited).
         assert_eq!(
             ext_rows,
             pairs(&[
-                ("ExtBotPlan", "ok"),
                 ("ExtBotPlan", "implausible"),
                 ("ExtBotPlan", "implausible"),
                 ("ExtBotPlan", "implausible"),
                 ("ExtBotResult", "ok"),
-                ("ExtBotPlan", "implausible"),
             ])
         );
     });
@@ -613,8 +617,10 @@ fn db_ext_plan_map_change_supersedes() {
 fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
     globals_runtime().block_on(async {
         let Some(pool) = global_pool().await else { return };
+        // W977b: with the campaign rules, so the requests get real plans (reuse, start quota).
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
         let limits = Limits { identity_plan_rate: 0.001, identity_plan_burst: 3.0, ..generous_limits() };
-        let gw = new_gateway(test_core(&pool).await, limits);
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), limits);
         let host = synthetic_account(47);
         let ticket = TicketSpec::valid(host).sign();
         let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17Lim", "x", HSD)).await;
@@ -623,9 +629,13 @@ fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
         let turn = current_turn(&pool).await;
         let (mut c, task) = ext_connect(&gw, &ticket).await;
         let req = ext::encode_bot_plan_req(&lobby(host, turn));
+        let mut first = None;
         for id in 1..=3 {
             let f = ask(&mut c, FrameType::BotPlanReq, id, &req).await.unwrap();
             assert_ne!(error_of(&f), Some(ErrorCode::RateLimited as u8), "request {id}");
+            assert_eq!(f.kind, FrameType::BotPlanResp, "request {id}: error {:?}", error_of(&f));
+            let plan = ext::parse_bot_plan_resp(&f.payload).unwrap().plan_id;
+            assert_eq!(*first.get_or_insert(plan), plan, "the same lobby shape gets the same open plan");
         }
         let f = ask(&mut c, FrameType::BotPlanReq, 4, &req).await.unwrap();
         assert_eq!(error_of(&f), Some(ErrorCode::RateLimited as u8));
@@ -633,13 +643,125 @@ fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
         assert_eq!(f.kind, FrameType::SideCountsResp, "side counts are not plan requests");
         drop(c);
         task.await.unwrap();
+        // W977b: the plan tokens are used up, the start request (flag) still
+        // gets its plan from the start quota (burst 3); a fourth start in a
+        // row falls back to the empty plan limit and is refused.
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let mut start = req.clone();
+        start[3] = ext::PLAN_FLAG_START;
+        for id in 11..=13 {
+            let f = ask(&mut c, FrameType::BotPlanReq, id, &start).await.unwrap();
+            assert_eq!(f.kind, FrameType::BotPlanResp, "start request {id} despite the empty plan limit: error {:?}", error_of(&f));
+            // The start request of the unchanged lobby: the open plan again (a
+            // retry after a lost answer cannot supersede the mission's plan).
+            assert_eq!(Some(ext::parse_bot_plan_resp(&f.payload).unwrap().plan_id), first, "start request {id}");
+        }
+        let f = ask(&mut c, FrameType::BotPlanReq, 14, &start).await.unwrap();
+        assert_eq!(error_of(&f), Some(ErrorCode::RateLimited as u8), "start quota and plan limit empty");
+        drop(c);
+        task.await.unwrap();
         let rows = audit_outcomes(&pool, player).await;
         assert!(!rows.iter().any(|(_, o)| o == "rate_limited"), "{rows:?}");
-        assert_eq!(rows.iter().filter(|(m, _)| m == "ExtBotPlan").count(), 3);
-        // The default limits of the review: 4 frames per connection, plans 1/30 s with burst 3.
+        // W977b: one row for the new plan; the same lobby shape again (repeats
+        // and the start requests of the unchanged lobby) writes none.
+        assert_eq!(rows.iter().filter(|(m, _)| m == "ExtBotPlan").count(), 1, "{rows:?}");
+        // The default limits (W977b): 4 frames per connection, plans 1/s with
+        // burst 10, start quota 1/min with burst 3.
         let d = Limits::default();
-        assert_eq!((d.max_ext_frames_per_connection, d.identity_plan_burst), (4, 3.0));
-        assert!((d.identity_plan_rate - 1.0 / 30.0).abs() < 1e-12);
+        assert_eq!((d.max_ext_frames_per_connection, d.identity_plan_burst, d.identity_plan_start_burst), (4, 10.0, 3.0));
+        assert!((d.identity_plan_rate - 1.0).abs() < 1e-12);
+        assert!((d.identity_plan_start_rate - 1.0 / 60.0).abs() < 1e-12);
+    });
+}
+
+/// W977b (review): new plans per identity have their own limit (default 1
+/// per 6 s, burst 5): the same shape again and the start request do not need
+/// a token, a new shape without one is answered "unavailable" (the host asks
+/// again later); a request that made no new plan gives its token back.
+#[test]
+fn db_w977b_new_plan_limit() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let d = Limits::default();
+        assert_eq!(d.identity_new_plan_burst, 5.0);
+        assert!((d.identity_new_plan_rate - 1.0 / 6.0).abs() < 1e-12);
+        let limits = Limits { identity_new_plan_rate: 0.001, identity_new_plan_burst: 1.0, ..generous_limits() };
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), limits);
+        let host = synthetic_account(51);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17New", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let turn = current_turn(&pool).await;
+        let on_map = |map: u8| ext::encode_bot_plan_req(&BotPlanRequest { map, ..lobby(host, turn) });
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotPlanReq, 1, &on_map(1)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "the first new plan");
+        let f = ask(&mut c, FrameType::BotPlanReq, 2, &on_map(2)).await.unwrap();
+        assert_eq!(error_of(&f), Some(ErrorCode::Unavailable as u8), "a second new plan without a token");
+        let f = ask(&mut c, FrameType::BotPlanReq, 3, &on_map(1)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "the same shape again needs no token");
+        let mut start = on_map(2);
+        start[3] = ext::PLAN_FLAG_START;
+        let f = ask(&mut c, FrameType::BotPlanReq, 4, &start).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "the start request may make a new plan");
+        drop(c);
+        task.await.unwrap();
+    });
+}
+
+/// Delta review W977b: a request with the start flag is a start request only
+/// with a token of the start quota; without one it is a lobby request and
+/// needs a token of the new-plan limit for a new plan (MUSS 1). A request
+/// that made no new plan (again, fallback) gives its new-plan token back.
+#[test]
+fn db_w977b_start_flag_needs_a_start_token() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let limits = Limits {
+            identity_plan_start_rate: 0.001,
+            identity_plan_start_burst: 1.0,
+            identity_new_plan_rate: 0.001,
+            identity_new_plan_burst: 1.0,
+            ..generous_limits()
+        };
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), limits);
+        let host = synthetic_account(52);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17Sta", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let turn = current_turn(&pool).await;
+        let req = |map: u8, turn: u16, start: bool| {
+            let mut b = ext::encode_bot_plan_req(&BotPlanRequest { map, turn, ..lobby(host, turn) });
+            if start {
+                b[3] = ext::PLAN_FLAG_START;
+            }
+            b
+        };
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        // Fallback (the previous turn: the gateway takes it, the plan module does not) and the same shape again give the token back.
+        if turn > 1 {
+            for id in 1..=2 {
+                let f = ask(&mut c, FrameType::BotPlanReq, id, &req(1, turn - 1, false)).await.unwrap();
+                assert_eq!(error_of(&f), Some(ErrorCode::Unavailable as u8), "fallback {id}");
+            }
+        }
+        // Start token: a new plan without a new-plan token.
+        let f = ask(&mut c, FrameType::BotPlanReq, 3, &req(1, turn, true)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "start request with a start token");
+        for id in 4..=5 {
+            let f = ask(&mut c, FrameType::BotPlanReq, id, &req(1, turn, false)).await.unwrap();
+            assert_eq!(f.kind, FrameType::BotPlanResp, "the same shape again");
+        }
+        // The new-plan token is still there: fallback and again gave it back.
+        let f = ask(&mut c, FrameType::BotPlanReq, 6, &req(2, turn, false)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "a new plan with the one new-plan token");
+        // Start quota used up: the flag alone gets no new plan.
+        let f = ask(&mut c, FrameType::BotPlanReq, 7, &req(3, turn, true)).await.unwrap();
+        assert_eq!(error_of(&f), Some(ErrorCode::Unavailable as u8), "flag without start token = lobby request");
+        drop(c);
+        task.await.unwrap();
     });
 }
 

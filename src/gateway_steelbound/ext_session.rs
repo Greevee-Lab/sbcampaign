@@ -17,7 +17,7 @@ use crate::{
     client::{Client, Faction},
     core_api::{
         CampaignCore, ResolvedIdentity, VerifiedBy,
-        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, PlanAnswer, SideFaction},
+        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, PlanAnswer, PlanAsk, SideFaction},
         gateway::GatewayCore,
         transport::BoxedTransport,
     },
@@ -87,31 +87,27 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             break;
         }
         let write = write_name(frame.kind);
-        // W835 (review M2/M3): plan requests have their own, slower limit; a
-        // throttled frame writes no audit row (a flood would fill audit_log).
-        // W920 (review SOLL 3): lobby keys as well (the client retries on
-        // RateLimited with a backoff).
-        // W920 addendum 1: a token of the own limit goes back if the general
-        // limit refuses the frame (no token lost on a refusal).
-        let own = match frame.kind {
-            FrameType::BotPlanReq => Some(&gw.identity_plan),
-            // W924: one roll per mission after the key, same limit.
-            FrameType::LobbyKey | FrameType::ItemRoll => Some(&gw.identity_key),
-            _ => None,
-        };
-        let own_ok = own.is_none_or(|l| l.allow(&ticket.account));
-        let ext_ok = own_ok && gw.identity_ext.allow(&ticket.account);
-        if own_ok && !ext_ok && let Some(l) = own {
-            l.refund(&ticket.account);
-        }
-        if !ext_ok {
-            let _ = systemd_log!(5, "gateway {:08x} account {}: ext rate limit", session_id, ticket.account);
+        let Admit { allowed, limit, start } = admit_frame(gw, &frame, ticket.account);
+        if !allowed {
+            // W977: name the frame and the limit that refused it. W977b: at
+            // most one line per minute per identity (burst 3), so a flood of
+            // refused frames cannot fill the journal.
+            if gw.ext_refusal_log.allow(&ticket.account) {
+                let _ = systemd_log!(
+                    5,
+                    "gateway {:08x} account {}: ext rate limit ({:?}, {} limit; further refusals of this account within a minute are not logged)",
+                    session_id,
+                    ticket.account,
+                    frame.kind,
+                    limit
+                );
+            }
             if send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;
             }
             continue;
         }
-        let (answer, outcome) = request(gw, &mut client, ticket, &identity, &frame).await;
+        let (answer, outcome) = request(gw, &mut client, ticket, &identity, &frame, start).await;
         // W920 (review SOLL 3): a repeat of the same lobby key writes no row.
         if outcome != NO_AUDIT {
             audit(gw, &identity, write, outcome).await;
@@ -122,6 +118,77 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         }
     }
     close(&mut client).await;
+}
+
+/// The limits of one request frame.
+struct Admit {
+    allowed: bool,
+    /// The limit that refused it.
+    limit: &'static str,
+    /// W977b: a plan request with the start flag that got a token of the
+    /// start quota - only such a request is served as a start request.
+    start: bool,
+}
+
+/// The limits of one request frame.
+///
+/// - W835 (review M2/M3): plan requests have their own limit; a throttled
+///   frame writes no audit row (a flood would fill audit_log). W977b: only
+///   that limit (1/s, burst 10); the general extension limit (0.2/s) would
+///   cap it at one request in 5 s. A request with the start flag takes a
+///   token of the start quota if one is left and is then a start request;
+///   without one it is a lobby request (plan limit, new-plan limit, no
+///   priority), whatever its flag says (delta review W977b, MUSS 1).
+/// - W920 (review SOLL 3): lobby keys as well (the client retries on
+///   RateLimited with a backoff); W924 item rolls share that limit. These and
+///   every other frame also count against the general extension limit. W920
+///   addendum 1: a token of the own limit goes back if the general limit
+///   refuses the frame (no token lost on a refusal).
+fn admit_frame<C>(gw: &Gateway<C>, frame: &Frame, account: u32) -> Admit {
+    let admit = |allowed: bool, limit: &'static str| Admit { allowed, limit, start: false };
+    match frame.kind {
+        FrameType::BotPlanReq => {
+            if ext::plan_req_is_start(&frame.payload) && gw.identity_plan_start.allow(&account) {
+                Admit { allowed: true, limit: "", start: true }
+            } else {
+                admit(gw.identity_plan.allow(&account), "own")
+            }
+        }
+        FrameType::LobbyKey | FrameType::ItemRoll => {
+            if !gw.identity_key.allow(&account) {
+                return admit(false, "own");
+            }
+            if gw.identity_ext.allow(&account) {
+                admit(true, "")
+            } else {
+                gw.identity_key.refund(&account);
+                admit(false, "ext")
+            }
+        }
+        _ => admit(gw.identity_ext.allow(&account), "ext"),
+    }
+}
+
+/// W977b (review): how a plan request may be served. A start request (one
+/// that got a start token, [`admit_frame`]) may always get a new plan; any
+/// other request only with a token of the identity's new-plan limit (taken
+/// here, given back when no new plan was made).
+fn plan_ask<C>(gw: &Gateway<C>, account: u32, start: bool, asked_at: std::time::Instant) -> PlanAsk {
+    PlanAsk { new_ok: start || gw.identity_new_plan.allow(&account), start, asked_at }
+}
+
+/// W977b (security review S3): a plan request that gets no new plan writes
+/// its journal line and audit row only as often as refused frames are logged
+/// (`ext_refusal_log`, once a minute per identity, burst 3): at one request
+/// per second audit_log and the journal must not grow with the request rate.
+/// Returns the audit outcome, or [`NO_AUDIT`] when throttled.
+fn plan_note<C>(gw: &Gateway<C>, account: u32, outcome: &'static str, line: impl FnOnce()) -> &'static str {
+    if gw.ext_refusal_log.allow(&account) {
+        line();
+        outcome
+    } else {
+        NO_AUDIT
+    }
 }
 
 /// Audit name of a request that changes campaign data (None = read only).
@@ -143,38 +210,62 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
     ticket: &Ticket,
     identity: &ResolvedIdentity,
     frame: &Frame,
+    start: bool,
 ) -> (Answer, &'static str) {
     let core = &*gw.core;
     let sid = client.session_id;
     match frame.kind {
         FrameType::BotPlanReq => {
+            let acc = ticket.account;
+            let asked_at = std::time::Instant::now();
             // W937: the plan only in version 2 (with the factions); version 1
             // was the layout of clients before W863.
             if frame.version != ext::VERSION_2 {
-                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused (version {})", sid, ticket.account, frame.version);
-                return (Answer::Error(ErrorCode::Refused), "implausible");
+                let note = plan_note(gw, acc, "implausible", || {
+                    let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused (version {})", sid, acc, frame.version);
+                });
+                return (Answer::Error(ErrorCode::Refused), note);
             }
             let Some(req) = ext::parse_bot_plan_req(&frame.payload) else {
-                return (Answer::Error(ErrorCode::Malformed), "implausible");
+                return (Answer::Error(ErrorCode::Malformed), plan_note(gw, acc, "implausible", || {}));
             };
-            if let Err(reason) = check_plan_request(gw, client, ticket.account, &req).await {
-                let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused ({})", sid, ticket.account, reason);
-                return (Answer::Error(ErrorCode::Refused), "implausible");
+            if let Err(reason) = check_plan_request(gw, client, acc, &req).await {
+                let note = plan_note(gw, acc, "implausible", || {
+                    let _ = systemd_log!(5, "gateway {:08x} account {}: ext: bot plan refused ({})", sid, acc, reason);
+                });
+                return (Answer::Error(ErrorCode::Refused), note);
             }
-            match core.bot_plan(identity, &req).await {
+            let ask = plan_ask(gw, acc, start, asked_at);
+            let answer = core.bot_plan(identity, &req, ask).await;
+            if ask.new_ok && !ask.start && !matches!(answer, Ok(PlanAnswer::Plan(_))) {
+                gw.identity_new_plan.refund(&acc); // no new plan made: the token goes back
+            }
+            match answer {
                 Ok(PlanAnswer::Plan(plan)) if ext::plan_matches(&plan, &req) => {
                     (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), "ok")
                 }
-                Ok(PlanAnswer::Plan(_)) => {
-                    let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
-                    (Answer::Error(ErrorCode::Unavailable), "error")
+                // W977b: the open plan of the same lobby shape again (a repeat
+                // or the start request of an unchanged lobby): no new row, so
+                // no audit row either.
+                Ok(PlanAnswer::Again(plan)) if ext::plan_matches(&plan, &req) => {
+                    (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), NO_AUDIT)
                 }
-                Ok(PlanAnswer::Fallback) => (Answer::Error(ErrorCode::Unavailable), "ok"),
+                Ok(PlanAnswer::Plan(_) | PlanAnswer::Again(_)) => {
+                    let note = plan_note(gw, acc, "error", || {
+                        let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
+                    });
+                    (Answer::Error(ErrorCode::Unavailable), note)
+                }
+                // W977b (review S3): no plan now (busy, a lobby the plan module
+                // does not plan): nothing written, the host asks again.
+                Ok(PlanAnswer::Fallback) => (Answer::Error(ErrorCode::Unavailable), NO_AUDIT),
                 // W923: the campaign does not fill with bots; the host starts without them.
-                Ok(PlanAnswer::NoBots) => (Answer::Error(ErrorCode::NoBots), "no_bots"),
+                Ok(PlanAnswer::NoBots) => (Answer::Error(ErrorCode::NoBots), plan_note(gw, acc, "no_bots", || {})),
                 Err(e) => {
-                    let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan: {}", sid, e);
-                    (Answer::Error(ErrorCode::Unavailable), "error")
+                    let note = plan_note(gw, acc, "error", || {
+                        let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan: {}", sid, e);
+                    });
+                    (Answer::Error(ErrorCode::Unavailable), note)
                 }
             }
         }

@@ -55,9 +55,29 @@ pub struct Limits {
     /// sends at most side counts + plan request, or one result).
     pub max_ext_frames_per_connection: u32,
     /// W835 (review M2): bot plan requests per identity (each computes a plan
-    /// and may write a row): sustained per second, burst.
+    /// and may write a row): sustained per second, burst. W977b: 1/s, burst
+    /// 10 (the host asks again after every lobby change that held for 1 s;
+    /// measured cost in `FORK.md` "Bot plan limits (W977b)"). Plan requests
+    /// count only against this limit (and the start quota), not against
+    /// `identity_ext_*`.
     pub identity_plan_rate: f64,
     pub identity_plan_burst: f64,
+    /// W977b: the start quota. A plan request with the start flag (sent when
+    /// the game is on its start path and the lobby has no plan yet) that gets
+    /// a token here is a start request (may make a new plan, has priority),
+    /// so a lobby that used up its plan tokens still gets its start plan;
+    /// without one it counts as a lobby request against `identity_plan_*`. Small on
+    /// purpose: honest use is at most one start request per mission (a retry
+    /// of the same lobby shape gets the open plan again).
+    pub identity_plan_start_rate: f64,
+    pub identity_plan_start_burst: f64,
+    /// W977b (review): NEW plans per identity (a new lobby shape costs a plan
+    /// computation, up to ~100 ms on a desktop core, two to three times that
+    /// on a small server): 1 per 6 s, burst 5. The same shape again (a lookup)
+    /// and start requests do not use it; a request that made no new plan gets
+    /// its token back.
+    pub identity_new_plan_rate: f64,
+    pub identity_new_plan_burst: f64,
     /// W920 (review SOLL 3): lobby key frames per identity (each may write a
     /// claim row and an audit row): sustained per second, burst. Honest use is
     /// one to three per mission (retries of the client included).
@@ -88,8 +108,12 @@ impl Default for Limits {
             identity_ext_rate: 0.2,
             identity_ext_burst: 12.0,
             max_ext_frames_per_connection: 4,
-            identity_plan_rate: 1.0 / 30.0,
-            identity_plan_burst: 3.0,
+            identity_plan_rate: 1.0,
+            identity_plan_burst: 10.0,
+            identity_plan_start_rate: 1.0 / 60.0,
+            identity_plan_start_burst: 3.0,
+            identity_new_plan_rate: 1.0 / 6.0,
+            identity_new_plan_burst: 5.0,
             identity_key_rate: 1.0 / 60.0,
             identity_key_burst: 4.0,
         }
@@ -150,6 +174,8 @@ impl Limits {
             ("identity_result_burst", self.identity_result_burst),
             ("identity_ext_burst", self.identity_ext_burst),
             ("identity_plan_burst", self.identity_plan_burst),
+            ("identity_plan_start_burst", self.identity_plan_start_burst),
+            ("identity_new_plan_burst", self.identity_new_plan_burst),
             ("identity_key_burst", self.identity_key_burst),
         ] {
             if !(v >= 1.0) {
@@ -241,6 +267,10 @@ impl Limits {
         float("identity_ext_burst", &mut l.identity_ext_burst)?;
         float("identity_plan_rate", &mut l.identity_plan_rate)?;
         float("identity_plan_burst", &mut l.identity_plan_burst)?;
+        float("identity_plan_start_rate", &mut l.identity_plan_start_rate)?;
+        float("identity_plan_start_burst", &mut l.identity_plan_start_burst)?;
+        float("identity_new_plan_rate", &mut l.identity_new_plan_rate)?;
+        float("identity_new_plan_burst", &mut l.identity_new_plan_burst)?;
         float("identity_key_rate", &mut l.identity_key_rate)?;
         float("identity_key_burst", &mut l.identity_key_burst)?;
         if let Some(v) = int("max_ext_frames_per_connection")? {
