@@ -31,7 +31,7 @@ use crate::{
     core_api::{
         ResolvedIdentity,
         ext::{
-            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanAnswer, PlanSide,
+            BotPlan, BotPlanRequest, BotResultOutcome, BotResultReport, ExtCore, ItemRollOutcome, LobbyKeyClaim, LobbyKeyOutcome, PlanAnswer, PlanAsk, PlanSide,
             SideActivity, SideCounts, SideFaction,
         },
         profile::StoreError,
@@ -179,7 +179,7 @@ pub const SIDE_COUNTS_CACHE_SECS: u64 = 45;
 pub type SideCountsCache = std::sync::Arc<tokio::sync::Mutex<Option<(Instant, Option<SideCounts>)>>>;
 
 impl ExtCore for SbCampaignCore {
-    async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest) -> Result<PlanAnswer, StoreError> {
+    async fn bot_plan(&self, host: &ResolvedIdentity, req: &BotPlanRequest, ask: PlanAsk) -> Result<PlanAnswer, StoreError> {
         if !self.checks().rules.enabled {
             return Ok(PlanAnswer::Fallback);
         }
@@ -192,6 +192,7 @@ impl ExtCore for SbCampaignCore {
             Some(host.player_id),
             &plan_req,
             Some(&link),
+            ask,
         )
         .await
         {
@@ -202,7 +203,7 @@ impl ExtCore for SbCampaignCore {
             Err(bot_plan::BotPlanError::BotFillOff) => Ok(PlanAnswer::NoBots),
             // W977b: another computation is running (not logged: at 1 request
             // per second a line per refusal would fill the journal).
-            Err(bot_plan::BotPlanError::Busy) => Ok(PlanAnswer::Fallback),
+            Err(bot_plan::BotPlanError::Busy | bot_plan::BotPlanError::Stale) => Ok(PlanAnswer::Fallback),
             Err(e) => {
                 // A lobby the plan module does not plan (size, turn): the host's
                 // fallback. W977b (review S3): at most one line a minute.

@@ -17,7 +17,7 @@ use crate::{
     client::{Client, Faction},
     core_api::{
         CampaignCore, ResolvedIdentity, VerifiedBy,
-        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, PlanAnswer, SideFaction},
+        ext::{BotPlanRequest, BotResultReport, ExtCore, LobbyKeyOutcome, PlanAnswer, PlanAsk, SideFaction},
         gateway::GatewayCore,
         transport::BoxedTransport,
     },
@@ -158,6 +158,15 @@ fn admit_frame<C>(gw: &Gateway<C>, frame: &Frame, account: u32) -> (bool, &'stat
     }
 }
 
+/// W977b (review): how a plan request may be served. A start request (flag,
+/// itself limited by the start quota) may always get a new plan; any other
+/// request only with a token of the identity's new-plan limit (taken here,
+/// given back when no new plan was made).
+fn plan_ask<C>(gw: &Gateway<C>, account: u32, payload: &[u8], asked_at: std::time::Instant) -> PlanAsk {
+    let start = ext::plan_req_is_start(payload);
+    PlanAsk { new_ok: start || gw.identity_new_plan.allow(&account), start, asked_at }
+}
+
 /// W977b (security review S3): a plan request that gets no new plan writes
 /// its journal line and audit row only as often as refused frames are logged
 /// (`ext_refusal_log`, once a minute per identity, burst 3): at one request
@@ -197,6 +206,7 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
     match frame.kind {
         FrameType::BotPlanReq => {
             let acc = ticket.account;
+            let asked_at = std::time::Instant::now();
             // W937: the plan only in version 2 (with the factions); version 1
             // was the layout of clients before W863.
             if frame.version != ext::VERSION_2 {
@@ -214,7 +224,12 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 });
                 return (Answer::Error(ErrorCode::Refused), note);
             }
-            match core.bot_plan(identity, &req).await {
+            let ask = plan_ask(gw, acc, &frame.payload, asked_at);
+            let answer = core.bot_plan(identity, &req, ask).await;
+            if ask.new_ok && !ask.start && !matches!(answer, Ok(PlanAnswer::Plan(_))) {
+                gw.identity_new_plan.refund(&acc); // no new plan made: the token goes back
+            }
+            match answer {
                 Ok(PlanAnswer::Plan(plan)) if ext::plan_matches(&plan, &req) => {
                     (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), "ok")
                 }

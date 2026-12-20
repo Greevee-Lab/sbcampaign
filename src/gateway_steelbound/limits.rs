@@ -70,6 +70,13 @@ pub struct Limits {
     /// of the same lobby shape gets the open plan again).
     pub identity_plan_start_rate: f64,
     pub identity_plan_start_burst: f64,
+    /// W977b (review): NEW plans per identity (a new lobby shape costs a plan
+    /// computation, up to ~100 ms on a desktop core, two to three times that
+    /// on a small server): 1 per 6 s, burst 5. The same shape again (a lookup)
+    /// and start requests do not use it; a request that made no new plan gets
+    /// its token back.
+    pub identity_new_plan_rate: f64,
+    pub identity_new_plan_burst: f64,
     /// W920 (review SOLL 3): lobby key frames per identity (each may write a
     /// claim row and an audit row): sustained per second, burst. Honest use is
     /// one to three per mission (retries of the client included).
@@ -104,6 +111,8 @@ impl Default for Limits {
             identity_plan_burst: 10.0,
             identity_plan_start_rate: 1.0 / 60.0,
             identity_plan_start_burst: 3.0,
+            identity_new_plan_rate: 1.0 / 6.0,
+            identity_new_plan_burst: 5.0,
             identity_key_rate: 1.0 / 60.0,
             identity_key_burst: 4.0,
         }
@@ -165,6 +174,7 @@ impl Limits {
             ("identity_ext_burst", self.identity_ext_burst),
             ("identity_plan_burst", self.identity_plan_burst),
             ("identity_plan_start_burst", self.identity_plan_start_burst),
+            ("identity_new_plan_burst", self.identity_new_plan_burst),
             ("identity_key_burst", self.identity_key_burst),
         ] {
             if !(v >= 1.0) {
@@ -258,6 +268,8 @@ impl Limits {
         float("identity_plan_burst", &mut l.identity_plan_burst)?;
         float("identity_plan_start_rate", &mut l.identity_plan_start_rate)?;
         float("identity_plan_start_burst", &mut l.identity_plan_start_burst)?;
+        float("identity_new_plan_rate", &mut l.identity_new_plan_rate)?;
+        float("identity_new_plan_burst", &mut l.identity_new_plan_burst)?;
         float("identity_key_rate", &mut l.identity_key_rate)?;
         float("identity_key_burst", &mut l.identity_key_burst)?;
         if let Some(v) = int("max_ext_frames_per_connection")? {

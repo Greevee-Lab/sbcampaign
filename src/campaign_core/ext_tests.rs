@@ -674,6 +674,42 @@ fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
     });
 }
 
+/// W977b (review): new plans per identity have their own limit (default 1
+/// per 6 s, burst 5): the same shape again and the start request do not need
+/// a token, a new shape without one is answered "unavailable" (the host asks
+/// again later); a request that made no new plan gives its token back.
+#[test]
+fn db_w977b_new_plan_limit() {
+    globals_runtime().block_on(async {
+        let Some(pool) = global_pool().await else { return };
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
+        let d = Limits::default();
+        assert_eq!(d.identity_new_plan_burst, 5.0);
+        assert!((d.identity_new_plan_rate - 1.0 / 6.0).abs() < 1e-12);
+        let limits = Limits { identity_new_plan_rate: 0.001, identity_new_plan_burst: 1.0, ..generous_limits() };
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), limits);
+        let host = synthetic_account(51);
+        let ticket = TicketSpec::valid(host).sign();
+        let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17New", "x", HSD)).await;
+        assert_eq!(p[0], 0);
+        let turn = current_turn(&pool).await;
+        let on_map = |map: u8| ext::encode_bot_plan_req(&BotPlanRequest { map, ..lobby(host, turn) });
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let f = ask(&mut c, FrameType::BotPlanReq, 1, &on_map(1)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "the first new plan");
+        let f = ask(&mut c, FrameType::BotPlanReq, 2, &on_map(2)).await.unwrap();
+        assert_eq!(error_of(&f), Some(ErrorCode::Unavailable as u8), "a second new plan without a token");
+        let f = ask(&mut c, FrameType::BotPlanReq, 3, &on_map(1)).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "the same shape again needs no token");
+        let mut start = on_map(2);
+        start[3] = ext::PLAN_FLAG_START;
+        let f = ask(&mut c, FrameType::BotPlanReq, 4, &start).await.unwrap();
+        assert_eq!(f.kind, FrameType::BotPlanResp, "the start request may make a new plan");
+        drop(c);
+        task.await.unwrap();
+    });
+}
+
 /// W920 (review SOLL 3): lobby keys have their own slow limit (burst 4,
 /// 1/min). Honest use passes: a mission's key with two client retries and
 /// the next mission's key. A repeat of the same key writes neither a claim

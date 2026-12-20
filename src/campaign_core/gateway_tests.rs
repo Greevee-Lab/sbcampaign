@@ -43,6 +43,9 @@ pub(super) fn generous_limits() -> Limits {
         max_ext_frames_per_connection: 64,
         identity_plan_rate: 1000.0,
         identity_plan_burst: 1000.0,
+        // W977b: new plans have their own limit (tested apart).
+        identity_new_plan_rate: 1000.0,
+        identity_new_plan_burst: 1000.0,
         // W920: lobby keys have their own limit as well (tested apart).
         identity_key_rate: 1000.0,
         identity_key_burst: 1000.0,

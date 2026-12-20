@@ -12,7 +12,7 @@ use super::bot_result_tests::{bot_report, identity, store_plan, uid};
 use super::ext::request_key;
 use super::takt_tests::utc;
 use super::tests::{core_pool, test_pool};
-use crate::core_api::ext::Winner;
+use crate::core_api::ext::{PlanAsk, Winner};
 use chrono::Duration;
 use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
@@ -67,8 +67,8 @@ async fn db_w977b_one_planning_per_host() {
     assert_eq!(link.request_key, link2.request_key, "the host's VT is no part of the shape");
     let table = super::bot_strength::table();
     let (a, b) = tokio::join!(
-        bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), &req, Some(&link)),
-        bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), &req2, Some(&link2)),
+        bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), &req, Some(&link), PlanAsk::any()),
+        bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), &req2, Some(&link2), PlanAsk::any()),
     );
     let ((pa, again_a), (pb, again_b)) = (a.unwrap(), b.unwrap());
     assert_eq!(pa.plan_id, pb.plan_id, "the same plan for both");
@@ -79,6 +79,48 @@ async fn db_w977b_one_planning_per_host() {
         .await
         .unwrap();
     assert_eq!(rows, vec![(pa.plan_id, false)], "one row, open");
+    sqlx::query("DELETE FROM battle_plan WHERE host_player_id = $1").bind(host).execute(&pool).await.unwrap();
+}
+
+/// W977b (review): without a token of the new-plan limit only the open plan
+/// of the same shape is handed out (a lookup); a new shape is refused (busy).
+/// A lobby request that arrived before the host's start request was served
+/// never replaces the start plan (stale); one that arrived later may.
+#[tokio::test]
+async fn db_w977b_new_plan_limit_and_start_plan_kept() {
+    let Some(pool) = test_pool().await else { return };
+    let _p = PLAN_DB.lock().await;
+    let core = core_pool(&pool).await;
+    let (_, turn, _) = bot_plan::current_turn(&pool).await.unwrap();
+    let turn = u16::try_from(turn).unwrap();
+    let table = super::bot_strength::table();
+    let host = uid();
+    let (a, link_a) = host_lobby(host, turn, vt("Vitzh"));
+    let mut b = a.clone();
+    b.sides[1].bot_slots = 4; // another lobby shape (one more bot slot)
+    let link_b = PlanLink { request_key: request_key(host, 1, &b), map: 1 };
+    let no_new = PlanAsk { new_ok: false, ..PlanAsk::any() };
+    let plan = |r, l, k| bot_plan::bot_plan_linked_again(&pool, &core, table, Some(host), r, Some(l), k);
+    assert_eq!(plan(&a, &link_a, no_new).await.err(), Some(bot_plan::BotPlanError::Busy), "a new plan needs a token");
+    let (pa, again) = plan(&a, &link_a, PlanAsk::any()).await.unwrap();
+    assert!(!again);
+    let (pa2, again) = plan(&a, &link_a, no_new).await.unwrap();
+    assert!(again && pa2.plan_id == pa.plan_id, "the same shape again without a token");
+    // A lobby request taken before the start request (shape b), served after it.
+    let early = PlanAsk::any();
+    let start = PlanAsk { start: true, ..PlanAsk::any() };
+    let (ps, _) = plan(&a, &link_a, start).await.unwrap();
+    assert_eq!(ps.plan_id, pa.plan_id);
+    assert_eq!(plan(&b, &link_b, early).await.err(), Some(bot_plan::BotPlanError::Stale), "older than the start request");
+    let open: Vec<Uuid> = sqlx::query_scalar("SELECT plan_id FROM battle_plan WHERE host_player_id = $1 AND superseded_at IS NULL")
+        .bind(host)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(open, vec![ps.plan_id], "the start plan stays the host's open plan");
+    // A request taken after the start request (the next lobby) is served as usual.
+    let (pb, again) = plan(&b, &link_b, PlanAsk::any()).await.unwrap();
+    assert!(!again && pb.plan_id != ps.plan_id);
     sqlx::query("DELETE FROM battle_plan WHERE host_player_id = $1").bind(host).execute(&pool).await.unwrap();
 }
 

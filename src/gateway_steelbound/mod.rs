@@ -171,6 +171,8 @@ pub struct Gateway<C> {
     pub(crate) identity_key: KeyedLimiter<u32>,
     /// W977b: start quota of plan requests with the start flag.
     pub(crate) identity_plan_start: KeyedLimiter<u32>,
+    /// W977b: new plans (computations) per identity.
+    pub(crate) identity_new_plan: KeyedLimiter<u32>,
     /// W977b: journal lines of refused extension frames per identity (at 1
     /// plan request per second a flood must not fill the journal; the
     /// refusals in between are counted, not logged).
@@ -199,6 +201,7 @@ impl<C> Gateway<C> {
             identity_ext: KeyedLimiter::new(l.identity_ext_rate, l.identity_ext_burst),
             identity_plan: KeyedLimiter::new(l.identity_plan_rate, l.identity_plan_burst),
             identity_plan_start: KeyedLimiter::new(l.identity_plan_start_rate, l.identity_plan_start_burst),
+            identity_new_plan: KeyedLimiter::new(l.identity_new_plan_rate, l.identity_new_plan_burst),
             ext_refusal_log: KeyedLimiter::new(EXT_REFUSAL_LOG_RATE, EXT_REFUSAL_LOG_BURST),
             identity_key: KeyedLimiter::new(l.identity_key_rate, l.identity_key_burst),
             source_slots: Arc::new(SourceSlots::default()),

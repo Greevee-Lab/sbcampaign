@@ -272,6 +272,10 @@ pub enum BotPlanError {
     /// [`COMPUTE_WAIT`] for its turn (the host asks again).
     #[error("bot plan: busy")]
     Busy,
+    /// W977b: a lobby request of the host that arrived before his start
+    /// request was served: it does not replace the start plan.
+    #[error("bot plan: older than the host's start request")]
+    Stale,
     #[error("bot plan: database: {0}")]
     Db(String),
 }
@@ -826,13 +830,21 @@ async fn compute_with_slot(
 /// still runs to its end on the server; serialized, the next request of the
 /// host finds its plan (same shape: handed out again) instead of racing it,
 /// so no late request supersedes a plan the host was given meanwhile.
-async fn host_planning(host: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
-    type Locks = std::sync::Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>;
+/// What the planning of one host remembers.
+#[derive(Default)]
+struct HostPlanning {
+    /// When the host's last start request was served (W977b).
+    last_start: Option<std::time::Instant>,
+}
+
+async fn host_planning(host: Uuid) -> tokio::sync::OwnedMutexGuard<HostPlanning> {
+    type Locks = std::sync::Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<HostPlanning>>>>;
     static LOCKS: std::sync::LazyLock<Locks> = std::sync::LazyLock::new(Default::default);
     let lock = {
         let mut m = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 1024 {
-            m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+            // keep hosts in a planning or with a recent start request
+            m.retain(|_, l| l.try_lock().map_or(true, |g| g.last_start.is_some_and(|t| t.elapsed().as_secs() < 600)));
         }
         m.entry(host).or_default().clone()
     };
@@ -961,7 +973,9 @@ pub struct PlanLink {
 /// its result, `bot_result::RESULT_WINDOW_SECS`); the same lobby shape of the
 /// same host in the same turn gets the stored plan again instead of a new
 /// draw.
-pub const REUSE_SECS: i64 = 3 * 3600;
+/// W977b: 2 h (was 3 h, the result window): a plan handed out again near
+/// the end of its reuse window still has an hour for its mission's result.
+pub const REUSE_SECS: i64 = 2 * 3600;
 
 /// The wire id of a plan id: its low 64 bits (random in a v4 uuid).
 pub fn wire_id_of(plan_id: Uuid) -> u64 {
@@ -988,7 +1002,7 @@ pub async fn bot_plan_linked(
     req: &BotPlanRequest,
     link: Option<&PlanLink>,
 ) -> Result<BotPlan, BotPlanError> {
-    bot_plan_linked_again(campaign, core, table, host, req, link).await.map(|(p, _)| p)
+    bot_plan_linked_again(campaign, core, table, host, req, link, crate::core_api::ext::PlanAsk::any()).await.map(|(p, _)| p)
 }
 
 /// W977b: plan rows kept per host and turn. A new plan of a new lobby shape
@@ -1008,6 +1022,7 @@ pub async fn bot_plan_linked_again(
     host: Option<Uuid>,
     req: &BotPlanRequest,
     link: Option<&PlanLink>,
+    ask: crate::core_api::ext::PlanAsk,
 ) -> Result<(BotPlan, bool), BotPlanError> {
     check_request(req)?;
     // W923: the campaign's bot fill switch (admin page), before anything is
@@ -1019,14 +1034,44 @@ pub async fn bot_plan_linked_again(
     if i32::from(req.turn) != i32::from(turn) {
         return Err(BotPlanError::TurnMismatch(req.turn, u16::try_from(turn).unwrap_or(0)));
     }
-    let _planning = match host {
+    let mut planning = match host {
         Some(h) => Some(host_planning(h).await),
         None => None,
     };
+    // W977b: the plan of the host's start request is never replaced by a lobby
+    // request that arrived before it (and was served after it).
+    if !ask.start && planning.as_ref().and_then(|p| p.last_start).is_some_and(|t| t > ask.asked_at) {
+        return Err(BotPlanError::Stale);
+    }
+    let made = plan_or_again(campaign, core, table, host, req, link, (round, turn, turn_start), ask.new_ok).await;
+    if ask.start && made.is_ok()
+        && let Some(p) = planning.as_mut()
+    {
+        p.last_start = Some(std::time::Instant::now());
+    }
+    made
+}
+
+/// The open plan of the same shape again, else (`new_ok`, the gateway's
+/// new-plan limit) a new plan.
+#[allow(clippy::too_many_arguments)]
+async fn plan_or_again(
+    campaign: &PgPool,
+    core: &PgPool,
+    table: &StrengthTable,
+    host: Option<Uuid>,
+    req: &BotPlanRequest,
+    link: Option<&PlanLink>,
+    (round, turn, turn_start): (i16, i16, Option<DateTime<Utc>>),
+    new_ok: bool,
+) -> Result<(BotPlan, bool), BotPlanError> {
     if let (Some(h), Some(l)) = (host, link)
         && let Some(plan) = open_plan_again(campaign, table, h, (round, turn), l).await?
     {
         return Ok((plan, true));
+    }
+    if !new_ok {
+        return Err(BotPlanError::Busy);
     }
     let slot = new_plan_slot().await?;
     let input = plan_input(campaign, core, table, req, turn_start).await?;
