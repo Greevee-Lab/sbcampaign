@@ -105,7 +105,16 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             l.refund(&ticket.account);
         }
         if !ext_ok {
-            let _ = systemd_log!(5, "gateway {:08x} account {}: ext rate limit", session_id, ticket.account);
+            // W977: name the frame and the limit that refused it (own limit of the
+            // frame type or the general extension limit).
+            let _ = systemd_log!(
+                5,
+                "gateway {:08x} account {}: ext rate limit ({:?}, {} limit)",
+                session_id,
+                ticket.account,
+                frame.kind,
+                if own_ok { "ext" } else { "own" }
+            );
             if send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;
             }
