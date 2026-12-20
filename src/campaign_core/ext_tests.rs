@@ -613,8 +613,10 @@ fn db_ext_plan_map_change_supersedes() {
 fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
     globals_runtime().block_on(async {
         let Some(pool) = global_pool().await else { return };
+        // W977b: with the campaign rules, so the requests get real plans (reuse, start quota).
+        let _p = super::bot_plan_tests::PLAN_DB.lock().await;
         let limits = Limits { identity_plan_rate: 0.001, identity_plan_burst: 3.0, ..generous_limits() };
-        let gw = new_gateway(test_core(&pool).await, limits);
+        let gw = new_gateway(test_core(&pool).await.with_checks(rules_on()), limits);
         let host = synthetic_account(47);
         let ticket = TicketSpec::valid(host).sign();
         let (_, p) = transact(&gw, &ticket, 0, 0x5022, &new_user_info("K17Lim", "x", HSD)).await;
@@ -623,9 +625,13 @@ fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
         let turn = current_turn(&pool).await;
         let (mut c, task) = ext_connect(&gw, &ticket).await;
         let req = ext::encode_bot_plan_req(&lobby(host, turn));
+        let mut first = None;
         for id in 1..=3 {
             let f = ask(&mut c, FrameType::BotPlanReq, id, &req).await.unwrap();
             assert_ne!(error_of(&f), Some(ErrorCode::RateLimited as u8), "request {id}");
+            assert_eq!(f.kind, FrameType::BotPlanResp, "request {id}: error {:?}", error_of(&f));
+            let plan = ext::parse_bot_plan_resp(&f.payload).unwrap().plan_id;
+            assert_eq!(*first.get_or_insert(plan), plan, "the same lobby shape gets the same open plan");
         }
         let f = ask(&mut c, FrameType::BotPlanReq, 4, &req).await.unwrap();
         assert_eq!(error_of(&f), Some(ErrorCode::RateLimited as u8));
@@ -633,13 +639,34 @@ fn db_ext_plan_limit_and_no_audit_for_throttled_frames() {
         assert_eq!(f.kind, FrameType::SideCountsResp, "side counts are not plan requests");
         drop(c);
         task.await.unwrap();
+        // W977b: the plan tokens are used up, the start request (flag) still
+        // gets its plan from the start quota (burst 3); a fourth start in a
+        // row falls back to the empty plan limit and is refused.
+        let (mut c, task) = ext_connect(&gw, &ticket).await;
+        let mut start = req.clone();
+        start[3] = ext::PLAN_FLAG_START;
+        for id in 11..=13 {
+            let f = ask(&mut c, FrameType::BotPlanReq, id, &start).await.unwrap();
+            assert_eq!(f.kind, FrameType::BotPlanResp, "start request {id} despite the empty plan limit: error {:?}", error_of(&f));
+            // The start request of the unchanged lobby: the open plan again (a
+            // retry after a lost answer cannot supersede the mission's plan).
+            assert_eq!(Some(ext::parse_bot_plan_resp(&f.payload).unwrap().plan_id), first, "start request {id}");
+        }
+        let f = ask(&mut c, FrameType::BotPlanReq, 14, &start).await.unwrap();
+        assert_eq!(error_of(&f), Some(ErrorCode::RateLimited as u8), "start quota and plan limit empty");
+        drop(c);
+        task.await.unwrap();
         let rows = audit_outcomes(&pool, player).await;
         assert!(!rows.iter().any(|(_, o)| o == "rate_limited"), "{rows:?}");
-        assert_eq!(rows.iter().filter(|(m, _)| m == "ExtBotPlan").count(), 3);
-        // The default limits of the review: 4 frames per connection, plans 1/30 s with burst 3.
+        // W977b: one row for the new plan; the same lobby shape again (repeats
+        // and the start requests of the unchanged lobby) writes none.
+        assert_eq!(rows.iter().filter(|(m, _)| m == "ExtBotPlan").count(), 1, "{rows:?}");
+        // The default limits (W977b): 4 frames per connection, plans 1/s with
+        // burst 10, start quota 1/min with burst 3.
         let d = Limits::default();
-        assert_eq!((d.max_ext_frames_per_connection, d.identity_plan_burst), (4, 3.0));
-        assert!((d.identity_plan_rate - 1.0 / 30.0).abs() < 1e-12);
+        assert_eq!((d.max_ext_frames_per_connection, d.identity_plan_burst, d.identity_plan_start_burst), (4, 10.0, 3.0));
+        assert!((d.identity_plan_rate - 1.0).abs() < 1e-12);
+        assert!((d.identity_plan_start_rate - 1.0 / 60.0).abs() < 1e-12);
     });
 }
 

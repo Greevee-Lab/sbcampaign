@@ -99,8 +99,11 @@ pub struct PlanSide {
 /// W923: the answer of the core to a plan request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanAnswer {
-    /// The plan (`bot_plan_resp`).
+    /// The plan (`bot_plan_resp`), newly made.
     Plan(BotPlan),
+    /// W977b: the host's open plan of the same lobby shape, handed out again
+    /// (no new row; the gateway writes no audit row for it).
+    Again(BotPlan),
     /// No plan for this lobby: the host uses its fallback (error 4).
     Fallback,
     /// The campaign does not fill free places with bots (admin page): the

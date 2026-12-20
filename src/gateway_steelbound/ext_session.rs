@@ -87,34 +87,21 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
             break;
         }
         let write = write_name(frame.kind);
-        // W835 (review M2/M3): plan requests have their own, slower limit; a
-        // throttled frame writes no audit row (a flood would fill audit_log).
-        // W920 (review SOLL 3): lobby keys as well (the client retries on
-        // RateLimited with a backoff).
-        // W920 addendum 1: a token of the own limit goes back if the general
-        // limit refuses the frame (no token lost on a refusal).
-        let own = match frame.kind {
-            FrameType::BotPlanReq => Some(&gw.identity_plan),
-            // W924: one roll per mission after the key, same limit.
-            FrameType::LobbyKey | FrameType::ItemRoll => Some(&gw.identity_key),
-            _ => None,
-        };
-        let own_ok = own.is_none_or(|l| l.allow(&ticket.account));
-        let ext_ok = own_ok && gw.identity_ext.allow(&ticket.account);
-        if own_ok && !ext_ok && let Some(l) = own {
-            l.refund(&ticket.account);
-        }
-        if !ext_ok {
-            // W977: name the frame and the limit that refused it (own limit of the
-            // frame type or the general extension limit).
-            let _ = systemd_log!(
-                5,
-                "gateway {:08x} account {}: ext rate limit ({:?}, {} limit)",
-                session_id,
-                ticket.account,
-                frame.kind,
-                if own_ok { "ext" } else { "own" }
-            );
+        let (allowed, limit) = admit_frame(gw, &frame, ticket.account);
+        if !allowed {
+            // W977: name the frame and the limit that refused it. W977b: at
+            // most one line per minute per identity (burst 3), so a flood of
+            // refused frames cannot fill the journal.
+            if gw.ext_refusal_log.allow(&ticket.account) {
+                let _ = systemd_log!(
+                    5,
+                    "gateway {:08x} account {}: ext rate limit ({:?}, {} limit; further refusals of this account within a minute are not logged)",
+                    session_id,
+                    ticket.account,
+                    frame.kind,
+                    limit
+                );
+            }
             if send(&mut client, frame.version, frame.request_id, Answer::Error(ErrorCode::RateLimited)).await.is_err() {
                 break;
             }
@@ -131,6 +118,44 @@ pub(super) async fn run<C: CampaignCore + GatewayCore + ExtCore>(
         }
     }
     close(&mut client).await;
+}
+
+/// The limits of one request frame. Returns (allowed, the limit that refused
+/// it).
+///
+/// - W835 (review M2/M3): plan requests have their own limit; a throttled
+///   frame writes no audit row (a flood would fill audit_log). W977b: only
+///   that limit (1/s, burst 10); the general extension limit (0.2/s) would
+///   cap it at one request in 5 s. A start request (flag, once per mission)
+///   takes a token of the start quota first, then one of the plan limit.
+/// - W920 (review SOLL 3): lobby keys as well (the client retries on
+///   RateLimited with a backoff); W924 item rolls share that limit. These and
+///   every other frame also count against the general extension limit. W920
+///   addendum 1: a token of the own limit goes back if the general limit
+///   refuses the frame (no token lost on a refusal).
+fn admit_frame<C>(gw: &Gateway<C>, frame: &Frame, account: u32) -> (bool, &'static str) {
+    match frame.kind {
+        FrameType::BotPlanReq => {
+            let start = ext::plan_req_is_start(&frame.payload);
+            if (start && gw.identity_plan_start.allow(&account)) || gw.identity_plan.allow(&account) {
+                (true, "")
+            } else {
+                (false, if start { "start and own" } else { "own" })
+            }
+        }
+        FrameType::LobbyKey | FrameType::ItemRoll => {
+            if !gw.identity_key.allow(&account) {
+                return (false, "own");
+            }
+            if gw.identity_ext.allow(&account) {
+                (true, "")
+            } else {
+                gw.identity_key.refund(&account);
+                (false, "ext")
+            }
+        }
+        _ => (gw.identity_ext.allow(&account), "ext"),
+    }
 }
 
 /// Audit name of a request that changes campaign data (None = read only).
@@ -174,7 +199,14 @@ async fn request<C: CampaignCore + GatewayCore + ExtCore>(
                 Ok(PlanAnswer::Plan(plan)) if ext::plan_matches(&plan, &req) => {
                     (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), "ok")
                 }
-                Ok(PlanAnswer::Plan(_)) => {
+                // W977b: the open plan of the same lobby shape again (a repeat
+                // or the start request of an unchanged lobby): no new row, so
+                // no audit row either (1 request per second must not fill
+                // audit_log).
+                Ok(PlanAnswer::Again(plan)) if ext::plan_matches(&plan, &req) => {
+                    (Answer::Frame(FrameType::BotPlanResp, ext::encode_bot_plan_resp(&plan)), NO_AUDIT)
+                }
+                Ok(PlanAnswer::Plan(_) | PlanAnswer::Again(_)) => {
                     let _ = systemd_log!(3, "gateway {:08x}: ext: bot plan does not match the request", sid);
                     (Answer::Error(ErrorCode::Unavailable), "error")
                 }

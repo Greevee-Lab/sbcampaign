@@ -120,6 +120,7 @@ files of `sql/fork/` named there (`base_schema.sql`, `identity.sql`,
 | W959 (19.12.2026, player report of 0.10.0, deploy with 0.10.1): **bot VTs cannot be captured.** In a campaign bot battle a pilot captured a bot's VT: `capture = "observe"` only audited (`capture_refused`) and the upstream capture created the VT in her garage. A **hard capture rule** now holds in every mode but `off` (`checks::capture_hard`): a VT is captured only when it has a row in `garage`, belongs to another pilot of another side and is `sortied` (the game keeps a destroyed VT sortied: no VtReturn, no VtDel after the mission, LOC_CAMPAIGN.md "VT je Gefecht"). Refused: bot VTs and made-up VTs (`no_garage`), the captor's own VTs (`own_vt`), the own side's (`own_side`) and VTs in a hangar (`not_sortied`; before, a bot VT with the (type, serial) of a human's hangar VT would have moved it through `ON CONFLICT ... DO UPDATE`). A refused VT is not in the answer (status 0; the game writes the answer's list into the pilot's VT slots, static RE W943 Nachtrag 3: `FUN_001207B0`, probably VtCapture, then `FUN_000E5840`, Steelbound LOC_CAMPAIGN.md; the Steelbound client notes a shorter answer, W845; whether the game shows the requested VT for a moment before is not RE-checked, the next VtOwned lists the server's garage); audit `capture_refused_hard` with the reason, outcome `enforce` in both modes, at most one row per pilot, reason and turn (`audit_once`, K2). The battle window (W820) is unchanged and follows `modes.capture` for the VTs that pass the rule; `capture_refused` counts only those. Check and capture run in **one transaction** (`SbCampaignCore::capture_vts`: `checks::check_capture_in`, then `command::vt_capture_in`, with and without the campaign rules); the rows checked are locked (`FOR UPDATE`) until the capture moved them. The original-protocol listener (`client.rs`, no server checks, loopback only when the gateway runs) is not changed. No migration, no configuration change: a new release is enough. The VT already captured stays (PO decision) | `src/campaign_core/checks.rs` (`CaptureRefusal`, `capture_hard`, `check_capture_in`), `src/campaign_core/mod.rs` (`capture_vts`), `src/command.rs` (`vt_capture_in`), `tools/timelapse.py` (cheater's hangar captures refused in every mode, honest pilots without `capture_refused_hard`), tests (`w959_tests`: table, rules and upstream path in observe and enforce, `off`, row lock; `checks_tests::db_capture_checks`, `db_capture_once_through_the_hangar` adjusted) | no |
 | W959 Nachtrag 2 (19.12.2026, admin page in a real browser): **sign-in no longer refused as cross-site.** Every answer had `Referrer-Policy: no-referrer`; under it a browser sends `Origin: null` with the page's own POSTs (Fetch, "append a request Origin header"), and `cross_site()` took `Origin: null` as another site: sign-in, sign-out and bot fill all answered 403 "Cross-site request.". Now `Referrer-Policy: same-origin` (other sites still get no referrer), and `cross_site()` reads `Sec-Fetch-Site` first: only `same-origin` and `none` are the page, `same-site`, `cross-site` and any other value are refused; `Origin: null` counts only without `Sec-Fetch-Site`. Still checked as before: the session cookie (`__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`), the session's CSRF token for sign-out and bot fill, the admin token at sign-in. Nothing compares `Origin` or `Host` with the listener, so the HTTPS proxy in front of the loopback listener changes nothing | `src/admin_http/mod.rs` (`cross_site`, `security_headers`), `src/admin_http/tests.rs` (`browser_posts_with_fetch_metadata`, header test), `deploy/README.md` | no |
 | W959 Nachtrag 3 (19.12.2026, security review of W959 and Nachtrag 2): **capture check hardened.** S2: the list is sorted by (type, serial) and each VT counted once; all garage rows are locked in one query in that order (`... IN (SELECT * FROM unnest(...)) ORDER BY 1, 2 FOR UPDATE`), so two captures lock in the same order; `command::vt_capture_in` answers each VT once in both paths (with and without the campaign rules, also with `capture = "off"`). S3: a captor with side `none` is refused (`no_side`); JAR stays a known limit (side `jar` in the sortie, see "Missing before capture goes to enforce"), the hard rule never refuses a JAR capture for the side. S1: the captor needs a sortie of his own in the sortie window (`no_sortie`; the owner's sortie in the same battle stays with `modes.capture`). Hint 2: a type that is no playable VT (`core_api::ext::vt_playable`, also above `i16`) is refused (`bad_type`) instead of cast. Hint 4: `capture_refused` goes through `audit_once` (reason `outside_window`). Admin: tests for `Sec-Fetch-Site: none` and for a foreign `Origin` without `Sec-Fetch-Site` and without a token. No migration | `src/campaign_core/checks.rs` (`capture_captor`, `capture_keys`, `check_capture_in`), `src/command.rs` (`vt_capture_in`), `tools/timelapse.py`, tests (`w959_tests`: duplicates and order, bad types, no side, no sortie, JAR, rollback after an error, `off` answer once; `admin_http::tests::browser_posts_with_fetch_metadata`) | no |
+| W977 + W977b (20.12.2026, hotfix 0.10.2, security review W977): **the plan of a mission fits the VT the host flies, start request, host VT checked at the settlement.** (1) Limits: plan requests 1/s, burst 10 (was 1/30 s, 3; user: about one request per lobby change), counted only against their own limit (the general extension limit 0.2/s would cap them); new start quota `identity_plan_start_rate`/`_burst` (1/min, 3): a `bot_plan_req` with the **start flag** (byte 3 of the payload, before reserved 0; other bits refused) takes a start token first, then a plan token, so the host's final request at the mission start is not refused for the lobby's earlier requests. (2) Cost bounded: the open plan of the same lobby shape comes back from its stored row (`plan_from_json`, no recomputation; `PlanAnswer::Again`, no audit row), new plans are computed one at a time on the blocking pool (`compute_plan_bounded`, waits at most 3 s, else unavailable; measured up to ~100 ms per plan), at most 16 plan rows per host and turn (older superseded ones without result or battle are deleted, `drop_old_plans`), refused extension frames logged at most once a minute per identity (W977: the line names frame type and limit). (3) Settlement: the VT of the host's own sortie (`battle_vt`, VtSortie of the game) against the plan's host VT, measured like the plan (combat values of the table, else the VT value): stronger -> audit `server_checks/bot_host_vt_above_plan`, and per `[campaign] bot_host_vt_above_plan` (`win_void` default: a win of the host's side is rejected, draw and loss count; `reject`; `observe`). Same, weaker or unknown VT: as before. See "Bot plan limits (W977b)" | `src/gateway_steelbound/limits.rs`, `mod.rs`, `ext.rs` (`PLAN_FLAG_START`, `plan_req_is_start`), `ext_session.rs` (`admit_frame`), `ext_tests.rs`, `tests.rs`, `src/core_api/ext.rs` (`PlanAnswer::Again`), `src/campaign_core/bot_plan.rs` (`bot_plan_linked_again`, `plan_from_json`, `compute_plan_bounded`, `drop_old_plans`, `PLANS_KEPT_PER_TURN`), `ext.rs`, `bot_result.rs` (`HostVtRule`, `host_vt_check`, `host_vt_gate`, `vt_measure`), `battle.rs` (`settle_one`), `w977b_tests.rs`, `ext_tests.rs`, `deploy/README.md`, `deploy/config/steelbound-rules.toml.example` | no (Steelbound rules; the start flag is a Steelbound frame) |
 | W978 (20.12.2026, user decision on the W973 finding): **bots against players at least veteran.** New table field `min_strength_vs_humans` (u16, a multiple of `STRENGTH_STEP` up to `STRENGTH_MAX`; missing = 0, the rule before W978), built-in table 100, table version `w738-pw8-w828-w841-w853-w865-w978-2026-12-20` (same curve, other plans). Reason: below veteran the bots lack the defender and escort roles (W973), and PRF hosts often got opposing bots at strength 10. The grid of a bot side starts at the minimum when the **opposing** side has players; a player's own bots against a side of bots only keep the grid from 0 (they may go down to balance a strong player). One helper `side_grids` gives the grids to the VT choice (`strength_differences`) and to `choose_strength`, so both see the same pairs; expectation, team strengths and tolerance follow the chosen strength. `at_limit`: a bot side at 0 or 300, or at the minimum against players while the plan stays beyond the plan tolerance (security review W978: a fair plan at 100 is the usual choice against unrated players, not a limit); the calibration report says "bots at 0 or 300, or held at their floor". Lobbies the minimum cannot balance (e.g. a weak player with Gen-1 own bots in turn 1, or players on both sides where the stronger side's bots already sit at 100) now end at the limit and further from 50 % than before. The concept's §12.2 table is tested with a c = 0 copy with minimum 0 (unchanged) and minimum 100 (never below 100 against players); the W865 §2.1 rows keep their numbers with minimum 0. No migration, no configuration change | `data/bot_strength_table.toml`, `src/campaign_core/bot_strength.rs` (`min_strength_vs_humans`, `grid_from`, `floor`), `src/campaign_core/bot_plan.rs` (`side_floor`, `side_grids`, `strength_differences`, `choose_strength`, `compute_plan`), `src/campaign_core/calibration.rs`, `deploy/README.md`, tests (`bot_plan_tests`: `w978_min_strength_vs_humans_parses`, `w978_concept_table_never_below_the_minimum_against_players`, `w978_prf_player_against_bots_no_longer_gets_strength_10`, `w978_own_bots_against_a_bot_side_may_stay_below_the_minimum`, `w978_at_limit_at_the_floor_of_the_side`; adjusted `strength_table_is_the_w738_curve`, `db_bot_plan_is_stored_and_recomputed`, `w865_tests::bot_vt_table_of_the_concept_w865`, the oracles of `w852_tests` and `w865_tests`) | no (Steelbound rules) |
 
 ## Base schema (W937)
@@ -544,10 +545,13 @@ the current turn and `turn_grace`, or a map that is not one of the turn's
 (`[public] map_base ..= map_base + 2`, W862). Malformed
 payloads, unknown or server-only types end the connection after the error
 frame. Limits: `identity_ext_rate`/`identity_ext_burst` (0.2/s, 12) per
-identity, plan requests in addition `identity_plan_rate`/`identity_plan_burst`
-(1/30 s, 3; W835), lobby keys in addition `identity_key_rate`/`identity_key_burst`
-(1/min, 4; W920), `max_ext_frames_per_connection` (4; W835, was 16), the
-connection lifetime as for the original protocol. Audit rows
+identity for every frame but plan requests; plan requests only
+`identity_plan_rate`/`identity_plan_burst` (W977b: 1/s, 10; W835: 1/30 s, 3),
+a start request (flag `0x01` in byte 3, W977b) first the start quota
+`identity_plan_start_rate`/`_burst` (1/min, 3); lobby keys in addition
+`identity_key_rate`/`identity_key_burst` (1/min, 4; W920),
+`max_ext_frames_per_connection` (4; W835, was 16), the connection lifetime as
+for the original protocol. Audit rows
 `ExtBotPlan`/`ExtBotResult` with the usual outcomes; a throttled frame writes
 no audit row (W835) and costs no token of the other limit (W920), nor does a
 repeat of the pilot's newest lobby key (W920; a switch back to an older key is
@@ -2014,3 +2018,58 @@ with inventory), `ext_tests::db_w923_bot_fill_off_answers_no_bots` (error 6
 through the gateway, nothing stored, audit `no_bots`, a plan made before the
 switch still counts), `reset_tests::db_core_survives_season_reset` (Nachtrag 1:
 bot fill off, season reset, on again).
+
+## Bot plan limits (W977b)
+
+The host asks for a bot plan after every lobby change that held for 1 s
+(users change a lobby a lot: joins, leaves, side and VT changes) and once more
+at the mission start with the VT he really flies (start flag). Limits per
+identity: `identity_plan_rate` 1/s, `identity_plan_burst` 10; start quota
+`identity_plan_start_rate` 1/min, `identity_plan_start_burst` 3 (a start
+request takes a start token, else a plan token). The Steelbound client mirrors
+the plan limit below it (8 at once, then one per 1.1 s; after `rate_limited`
+1.1 s, doubled up to 32 s, so an older server with 1/30 s is not asked every
+second).
+
+**Measured cost** (`cargo test --release --no-default-features
+w977b_compute_plan_cost -- --ignored --nocapture`, desktop CPU, full shop
+catalog of a late turn, combat values of the built-in table): host + 4 bots
+against 5 bots about 100 ms per plan, 1 + 4 against 1 + 4 about 30 ms,
+1 + 2 against 3 bots about 1 ms. On a single slower core assume two to three
+times that.
+
+**Why that is safe:**
+- the same lobby shape gets its open plan from the stored row (a lookup, no
+  computation, no new row, no audit row); a repeated start request of an
+  unchanged lobby is such a lookup;
+- new plans are computed one at a time on the blocking pool, never on the
+  gateway's async workers; a computation waits at most 3 s for its turn, then
+  the host gets `unavailable` and asks again (it backs off); so plan
+  computations use at most one core, whatever the number of hosts;
+- at most 16 plan rows per host and turn (older superseded rows without a
+  result or battle are deleted when a new plan is stored), so the table grows
+  with hosts and turns, not with the request rate;
+- a refused frame writes no audit row and at most one journal line per
+  identity and minute (`ext rate limit (<frame>, <limit> limit; ...)`);
+- `max_ext_frames_per_connection` stays 4 (the host sends one plan request per
+  connection) and `identity_ext_*` stays 0.2/s, 12 for results, keys, rolls
+  and side counts; `identity_connect_*` (2/s, 30) covers one connection per
+  second.
+
+**Host VT at the settlement:** the plan stores the host's VT (request, part of
+the plan key). The server knows the VT the host flew from his own sortie
+(`battle_vt`, VtSortie of the game, linked to his AddUserPoint), not from the
+host's report. Stronger than planned (measure of the plan: combat values of
+the strength table, else the VT value): audit row `server_checks`
+`bot_host_vt_above_plan` (`plan`, `vt`, `flown`, `winner`, `rule`, result) and
+`[campaign] bot_host_vt_above_plan`:
+- `win_void` (default): a win of the host's side does not count (the bot
+  result is rejected, the battle is settled as without it); a draw or a loss
+  counts (the Elo takes the flown VT anyway). Nothing counts in the host's
+  favour, and a stronger VT is no insurance against a loss;
+- `reject`: the bot result is rejected whatever the result;
+- `observe`: audit only.
+Same or weaker VT, or no sortie row: counted as before. An honest Steelbound
+host never trips it: his start request carries the VT he flies, and without a
+plan for that VT the client sends no bot result.
+

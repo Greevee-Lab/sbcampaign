@@ -272,8 +272,23 @@ fn faction_byte(f: SideFaction) -> u8 {
     f as u8
 }
 
+/// W977b: flag of `bot_plan_req` (the byte after the map, before W977b
+/// "reserved = 0"): the host's start request, sent once when the mission
+/// starts, with the VT he flies (the game's VT block after the VT choice).
+/// It takes a token of the start quota first (`identity_plan_start_*`), so it
+/// is not refused for the lobby's earlier requests. Other bits stay 0; a
+/// server before W977b refuses the flag as malformed, the client then asks
+/// once more without it.
+pub const PLAN_FLAG_START: u8 = 0x01;
+
+/// W977b: the start flag of a `bot_plan_req` payload, read before the limit
+/// check (the full parse follows and refuses unknown bits).
+pub fn plan_req_is_start(p: &[u8]) -> bool {
+    p.get(3).is_some_and(|f| f & PLAN_FLAG_START != 0)
+}
+
 /// `bot_plan_req` payload:
-/// `u16 turn, u8 map, u8 reserved = 0`, then two sides, each
+/// `u16 turn, u8 map, u8 flags` (W977b, [`PLAN_FLAG_START`]; before: reserved = 0), then two sides, each
 /// `u8 faction (1..3), u8 bot_slots, u8 n_humans, n_humans x (u32 account, u16 vt_type)`.
 /// Rules: different factions, humans + bots <= 5 per side, at least one
 /// human in the lobby, playable VT types (0..31 without 4), known accounts unique. Account 0 =
@@ -283,7 +298,7 @@ pub fn parse_bot_plan_req(p: &[u8]) -> Option<BotPlanRequest> {
     let mut c = Cursor { b: p };
     let turn = c.u16()?;
     let map = c.u8()?;
-    if c.u8()? != 0 {
+    if c.u8()? & !PLAN_FLAG_START != 0 {
         return None;
     }
     let mut side = || -> Option<PlanSideRequest> {

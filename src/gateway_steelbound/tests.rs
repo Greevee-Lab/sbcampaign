@@ -267,6 +267,7 @@ fn limits_refuse_a_burst_below_one() {
         "identity_result_burst",
         "identity_ext_burst",
         "identity_plan_burst",
+        "identity_plan_start_burst",
         "identity_key_burst",
     ] {
         let t: toml::Table = format!("{name} = 0.5").parse().unwrap();

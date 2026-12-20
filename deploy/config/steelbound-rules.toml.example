@@ -23,6 +23,11 @@ steelbound_rules = true
 #bot_win_war_points = 60
 #bot_min_battle_secs = 300   # at least 250 (W862)
 #bot_only_battles_per_turn = 6
+# W977b: the host flew a stronger VT than his bot plan was made for (his own
+# sortie against the plan): "win_void" (a win of his side does not count, a
+# draw or loss does), "reject" (the bot result never counts) or "observe"
+# (audit row only). Audit: server_checks / bot_host_vt_above_plan.
+#bot_host_vt_above_plan = "win_void"
 
 [server_checks]
 # Results are paired into battles (#205); war points only for scored battles.

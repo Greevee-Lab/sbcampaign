@@ -732,7 +732,17 @@ async fn settle_one(conn: &mut PgConnection, c: &ServerChecks, battle_id: i64, n
                     super::bot_result::HumanFacts { player_id: u.player_id, won: r.won, kills, losses }
                 })
                 .collect();
-            match super::bot_result::settle_decision(&b, &reports, &humans) {
+            // W977b: the host flew a stronger VT than his plan was made for
+            // (his own sortie, battle_vt): audit, and per
+            // `bot_host_vt_above_plan` the result is rejected.
+            let decision = match super::bot_result::settle_decision(&b, &reports, &humans) {
+                Ok(bd) => {
+                    let flown = users.iter().find(|u| u.player_id == b.host).and_then(|u| u.vt_type);
+                    super::bot_result::host_vt_gate(&mut tx, &b, flown, c.bots.host_vt_above_plan).await?.map(|()| bd)
+                }
+                Err(why) => Err(why),
+            };
+            match decision {
                 Ok(bd) => {
                     bot_only = !bd.bot_parties.is_empty();
                     if bot_only {
