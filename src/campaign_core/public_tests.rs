@@ -52,6 +52,8 @@ pub(super) const KEYS: &[&str] = &[
     "vt", "top_vts", "vts_since",
     // W835: a battle whose stats were not booked (unpaired, annulled, bots only).
     "unrated",
+    // W983: a battle against bots only.
+    "vs_bots",
     // W875: profiles outside the full ranking list (name and slug only).
     "profiles",
     // W880: operation name of the round; island memory (KRIEG_UND_KAMPAGNE.md 8.5/8.7).
@@ -67,8 +69,8 @@ const PILOT_KEYS: &[&str] = &[
     "battles", "at", "result", "awards", "category", "rank",
     // W531: VTs per pilot.
     "vt", "vts", "driven", "lost", "favorite_vt", "killed_by_type",
-    // W835.
-    "unrated",
+    // W835, W983.
+    "unrated", "vs_bots",
 ];
 
 fn keys(v: &Value, out: &mut BTreeSet<String>) {
@@ -116,6 +118,7 @@ pub(super) fn snapshot() -> Snapshot {
         points: vec![5, 9, 2, 150, 0, if win { 1 } else { 0 }, 1, 0, 0, 0],
         vt: None,
         rated: true,
+        vs_bots: false,
     };
     let mut sides = HashMap::new();
     sides.insert("hsd".to_owned(), SideCounts { enlisted: 4, active: 2, last_24h: 300, prev_24h: 100 });
@@ -522,6 +525,7 @@ fn worst_case() -> (PublicConfig, Snapshot) {
             points: vec![9_999_999; 10],
             vt: Some((n % 40) as i16),
             rated: true,
+            vs_bots: false,
         })
         .collect();
     // W527: turn 8 (seven closed turns), every listed pilot holds all four award
@@ -549,6 +553,7 @@ fn worst_case() -> (PublicConfig, Snapshot) {
                 points: vec![9_999_999; 10],
                 vt: Some((n % 40) as i16),
                 rated: true,
+                vs_bots: false,
             })
         })
         .collect();
@@ -567,6 +572,7 @@ fn worst_case() -> (PublicConfig, Snapshot) {
             points: vec![9_999_999; 10],
             vt: Some((n % 40) as i16),
             rated: true,
+            vs_bots: false,
         })
         .collect();
     // W531: every battle with a VT, 40 types with names beyond the character
@@ -588,6 +594,7 @@ fn worst_case() -> (PublicConfig, Snapshot) {
             points: vec![9_999_999; 10],
             vt: Some(((k / 2) % 40) as i16),
             rated: true,
+            vs_bots: false,
         })
         .collect();
     (max, snap)
@@ -678,6 +685,7 @@ fn mrow(n: u128, name: Option<&str>, secs: i64, map: i16, f: &str, win: Option<b
         },
         vt: None,
         rated: true,
+        vs_bots: false,
     }
 }
 
@@ -925,6 +933,7 @@ pub(super) fn snapshot_with_turns() -> Snapshot {
             points: vec![1, 2, 1, 10 + k, 0, 1, 1, 0, 0, 0],
             vt: None,
         rated: true,
+        vs_bots: false,
         })
         .collect();
     snap.sector_counts = vec![(uid(1), 1, 0, 3), (uid(1), 1, 1, 9), (uid(1), 3, 0, 9), (uid(1), 9, 0, 99)];
@@ -1815,7 +1824,7 @@ async fn db_public_profiles_after_the_round_change() {
     let Some(pool) = test_pool().await else { return };
     // Schema meta is global: hold the lock of the meta tests and empty it.
     let _m = super::meta_export_tests::META_DB.lock().await;
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_pilot_bots, meta.turn_pilot_bots_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
     let round = 2000 + (fresh() % 28000) as i16;
     let tag = fresh() % 100_000;
     let ace = format!("Prof Ace {tag}");
@@ -1881,7 +1890,7 @@ async fn db_public_profiles_after_the_round_change() {
     let mut want = vec![ace.clone(), wolf.clone()];
     want.sort();
     assert_eq!(on_board, want);
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_pilot_bots, meta.turn_pilot_bots_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }
 
 // ---- Security review W875 ------------------------------------------------
@@ -2012,7 +2021,7 @@ fn secrev_publish_removes_old_pilot_files_last() {
 async fn db_secrev_war_rows_names_held_and_board_places() {
     let Some(pool) = test_pool().await else { return };
     let _m = super::meta_export_tests::META_DB.lock().await;
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_pilot_bots, meta.turn_pilot_bots_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
     let tag = fresh() % 100_000;
     let named = |s: &str| format!("Sr {s} {tag}");
     let old = player(&pool, "hsd", Some(&named("Old")), false, false).await;
@@ -2088,5 +2097,5 @@ async fn db_secrev_war_rows_names_held_and_board_places() {
     let on_board: HashSet<Uuid> =
         super::meta_export::board_players(&all, &names, c.leaderboard_size).into_iter().map(|(p, _)| p).collect();
     assert!(on_board.is_subset(&war2), "the prefilter keeps every pilot of the leaderboards");
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_pilot_bots, meta.turn_pilot_bots_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(&pool).await.unwrap();
 }

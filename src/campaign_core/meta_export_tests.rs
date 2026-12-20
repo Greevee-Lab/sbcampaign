@@ -39,7 +39,7 @@ pub(super) static META_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// W835: empty schema meta inside the caller's transaction (rolled back with
 /// it); hold [`META_DB`].
 pub(super) async fn isolate_meta(c: &mut sqlx::PgConnection) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_pilot_bots, meta.turn_pilot_bots_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(c).await.unwrap();
 }
 
 /// The operations of decided turns and a live turn (as `export` builds them).
@@ -185,6 +185,8 @@ const KEYS2: &[&str] = &[
     "leaderboard", "scope", "page", "pages", "next", "pilots_total", "page_size", "side_rank", "hits", "shots",
     "base_captures", "capture_count", "tippings", "best_streak", "top_vt", "awards", "award_firsts", "award_places",
     "categories", "per_turn", "pilot_weeks",
+    // W983: the links and the header of the leaderboards vs. bots.
+    "leaderboard_vs_bots", "round_vs_bots", "turn_vs_bots", "versus", "host_reported",
 ];
 
 fn assert_keys(doc: &Value) {
@@ -726,7 +728,7 @@ fn meta_export_size_limit_and_write_once() {
 
 /// Empty schema meta (the database tests own it while they hold [`META_DB`]).
 async fn reset_meta(pool: &sqlx::PgPool) {
-    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
+    sqlx::query("TRUNCATE meta.war, meta.region, meta.turn, meta.turn_take, meta.turn_sector, meta.turn_pilot, meta.turn_pilot_vt, meta.turn_pilot_bots, meta.turn_pilot_bots_vt, meta.turn_annulled, meta.public_file, meta.war_pilot, meta.war_vt").execute(pool).await.unwrap();
 }
 
 /// Sector `sector` (0..24) of `round` goes to `winner` with 100 points.
@@ -1334,7 +1336,8 @@ async fn db_leaderboards_turn_round_war() {
     assert_eq!(row_of(&live_round, &bee)["best_streak"], 4);
     assert_eq!(live_turn["pilots_total"], 3, "the hidden pilot played turn 1 only, the others are listed");
     let idx = read_json(&dir.join("index.json"));
-    assert_eq!(idx["live"], json!({"round": "live/round.json", "turn": "live/turn.json"}));
+    assert_eq!(idx["live"], json!({"round": "live/round.json", "turn": "live/turn.json",
+        "round_vs_bots": "vs-bots/live/round.json", "turn_vs_bots": "vs-bots/live/turn.json"}));
     meta_store::turn_end(&mut *conn(&pool).await, base, 2, at(t, 2), 0).await.unwrap();
 
     // Stored per turn: every pilot with a value, hidden ones too (left out when reading).
@@ -1361,7 +1364,7 @@ async fn db_leaderboards_turn_round_war() {
         meta_store::turn_end(&mut *conn(&pool).await, base, turn, at(t, turn.into()), 0).await.unwrap();
     }
     let st = export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 9))).await.unwrap();
-    assert_eq!((st.leaderboards_written, st.leaderboard_errors), (8, 0), "turns 2..8 and the round (turn 1 during turn 2)");
+    assert_eq!((st.leaderboards_written, st.leaderboard_errors), (16, 0), "turns 2..8 and the round (turn 1 during turn 2), each vs. players and vs. bots (W983)");
     // The decided turn keeps the list the live turn showed (nothing changed since).
     let t2 = read_json(&dir.join("rounds").join(format!("season-1-round-{base}")).join("turn-2.json"));
     assert_eq!(t2["pilots"], live_turn["pilots"]);
@@ -1415,7 +1418,8 @@ async fn db_leaderboards_turn_round_war() {
     assert_eq!((r0["season"].as_i64(), r0["round"].as_i64(), r0["operation"].as_str()), (Some(1), Some(base.into()), Some("Ashfall")));
     assert_eq!(r0["leaderboard"], format!("rounds/season-1-round-{base}/leaderboard.json"));
     assert_eq!(r0["archive"], format!("rounds/season-1-round-{base}.json"));
-    assert_eq!(r0["turns"][0], json!({"turn": 1, "week": 1, "war": 1, "leaderboard": format!("rounds/season-1-round-{base}/turn-1.json")}));
+    assert_eq!(r0["turns"][0], json!({"turn": 1, "week": 1, "war": 1, "leaderboard": format!("rounds/season-1-round-{base}/turn-1.json"),
+        "leaderboard_vs_bots": format!("vs-bots/rounds/season-1-round-{base}/turn-1.json")}));
 
     // Immutable: a new name changes the war leaderboard, not the turn file.
     let before = std::fs::read(&t1_path).unwrap();
@@ -1573,7 +1577,9 @@ async fn db_hidden_pilot_and_annulment_rewrite_files() {
     let round_lb = format!("{r1}/leaderboard.json");
     let low_t1 = format!("rounds/season-2-round-{low}/turn-1.json");
     // Rewritten on every export anyway (running war, index, live).
-    let always = ["index.json", "2/war.json", "2/leaderboard.json", "live/round.json", "live/turn.json"];
+    let always = ["index.json", "2/war.json", "2/leaderboard.json", "live/round.json", "live/turn.json",
+        // W983: the lists vs. bots of the running war and turn, rewritten with them.
+        "vs-bots/2/leaderboard.json", "vs-bots/live/round.json", "vs-bots/live/turn.json"];
     let before = files_below(&dir);
     for f in [&archive, &turn5, &round_lb, &"1/leaderboard.json".to_owned(), &"1/war.json".to_owned()] {
         assert!(String::from_utf8_lossy(&before[f.as_str()]).contains(&ban), "{f} names the pilot before");
@@ -1666,7 +1672,8 @@ async fn db_hidden_pilot_and_annulment_rewrite_files() {
     assert!(dir.join("live").join("turn.json").exists());
     export(&pool, &c, &mut names, Utc::now(), (low, 2, at(t, 6))).await.unwrap();
     assert!(!dir.join("live").join("turn.json").exists() && !dir.join("live").join("round.json").exists());
-    assert_eq!(read_json(&dir.join("index.json"))["live"], json!({"round": null, "turn": null}));
+    assert!(!dir.join("vs-bots").join("live").join("turn.json").exists(), "W983: the live lists vs. bots go too");
+    assert_eq!(read_json(&dir.join("index.json"))["live"], json!({"round": null, "turn": null, "round_vs_bots": null, "turn_vs_bots": null}));
     std::fs::remove_dir_all(&out).unwrap();
 }
 
@@ -2306,4 +2313,432 @@ fn meta_store_turn_grace_longer_than_a_round_warns() {
             assert!(w.contains(&format!("turn_grace = {grace}")) && w.contains("8 turns"), "{w}");
         }
     }
+}
+
+// ---- W983: leaderboards vs. bots ------------------------------------------------
+
+/// How a synthetic battle with a bot result was settled.
+#[derive(Clone, Copy, PartialEq)]
+enum BotSettled {
+    /// Scored bot-only battle, counted bot result, within the cap.
+    Counted,
+    /// Bot-only, counted, above the cap of the host's turn (`ranked = false`).
+    OverCap,
+    /// The bot result was rejected: settled as without it, unpaired.
+    Rejected,
+}
+
+/// W983: one settled battle of `who` against bots, written as the
+/// settlement leaves it (battle_plan, battle, the pilot's user and mission
+/// reports, the bot result; `battle.rs`): a bot-only battle books nothing in
+/// the leaderboard (W835), the war points only when counted within the cap
+/// (fixed, applied). `stats`: the pilot's own report; `win`: the pilot's
+/// side won.
+#[allow(clippy::too_many_arguments)]
+async fn bot_battle(
+    pool: &sqlx::PgPool,
+    who: (Uuid, Uuid),
+    round: i16,
+    turn: i16,
+    map: i16,
+    side: &str,
+    stats: [i64; 10],
+    win: bool,
+    how: BotSettled,
+    vt: Option<i16>,
+) {
+    let other = if side == "prf" { "hsd" } else { "prf" };
+    let plan = Uuid::from_u64_pair(fresh(), fresh());
+    sqlx::query(
+        "INSERT INTO battle_plan (plan_id, host_player_id, round, turn, table_version, win_chance, at_limit, input, plan)
+         VALUES ($1, $2, $3, $4, 'w983-test', 0.5, false, '{}', '{}')",
+    )
+    .bind(plan)
+    .bind(who.0)
+    .bind(round)
+    .bind(turn)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (outcome, winner, bot_only, ranked) = match how {
+        BotSettled::Counted => ("scored", Some(if win { side } else { other }), true, true),
+        BotSettled::OverCap => ("scored", Some(if win { side } else { other }), true, false),
+        BotSettled::Rejected => ("unpaired", None, false, true),
+    };
+    let battle: i64 = sqlx::query_scalar(
+        "INSERT INTO battle (round, turn, \"map\", opened_at, settled_at, outcome, winner, lobby_key, ranked, bot_only, plan_id)
+         VALUES ($1, $2, $3, now(), now(), $4, $5::faction, decode(repeat('6b', 16), 'hex'), $6, $7, $8) RETURNING battle_id",
+    )
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(outcome)
+    .bind(winner)
+    .bind(ranked)
+    .bind(bot_only)
+    .bind(plan)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let user: i64 = sqlx::query_scalar(
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, side, lobby_key)
+         VALUES ($1, $2, 'user_points', $3, $4, $5, $6::faction, $7, $8, $9::faction, decode(repeat('6b', 16), 'hex')) RETURNING result_id",
+    )
+    .bind(who.1)
+    .bind(who.0)
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(side)
+    .bind(stats.to_vec())
+    .bind(battle)
+    .bind((how != BotSettled::Rejected).then_some(side))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    // The war points: fixed 60 for a win, applied only when counted within the cap.
+    let applied = how == BotSettled::Counted && win;
+    sqlx::query(
+        "INSERT INTO gateway_result (identity_id, player_id, kind, round, turn, \"map\", faction, points, battle_id, lobby_key,
+                                     applied_at, applied_points)
+         VALUES ($1, $2, 'mission_points', $3, $4, $5, $6::faction, ARRAY[777]::bigint[], $7, decode(repeat('6b', 16), 'hex'),
+                 CASE WHEN $8 THEN now() END, CASE WHEN $8 THEN ARRAY[60]::bigint[] END)",
+    )
+    .bind(who.1)
+    .bind(who.0)
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(side)
+    .bind(battle)
+    .bind(applied)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, bot_only_result) = match how {
+        BotSettled::Rejected => ("rejected", false),
+        _ => ("counted", true),
+    };
+    sqlx::query(
+        "INSERT INTO bot_result (plan_id, host_player_id, identity_id, received_at, round, turn, \"map\", side0, side1,
+                                 humans0, humans1, winner, bot_only, status, battle_id, settled_at)
+         VALUES ($1, $2, $3, now(), $4, $5, $6, $7::faction, $8::faction, 1, 0, $9, $10, $11, $12, now())",
+    )
+    .bind(plan)
+    .bind(who.0)
+    .bind(who.1)
+    .bind(round)
+    .bind(turn)
+    .bind(map)
+    .bind(side)
+    .bind(other)
+    .bind(if win { 1i16 } else { 2 })
+    .bind(bot_only_result)
+    .bind(status)
+    .bind(battle)
+    .execute(pool)
+    .await
+    .unwrap();
+    if let Some(vt) = vt {
+        sqlx::query(
+            "INSERT INTO battle_vt (identity_id, player_id, faction, vt_type, vt_types, result_id) VALUES ($1, $2, $3::faction, $4, ARRAY[$4], $5)",
+        )
+        .bind(who.1)
+        .bind(who.0)
+        .bind(side)
+        .bind(vt)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A pilot's report of a battle against bots: `kills` kills, 1 death, 1 mission (won or not).
+fn bot_stats(kills: i64, won: bool) -> [i64; 10] {
+    [kills * 4, 40, kills, kills * 150, 1, i64::from(won), 1, 0, 1, 0]
+}
+
+fn find<'a>(doc: &'a Value, pilot: &str) -> Option<&'a Value> {
+    doc["pilots"].as_array().unwrap().iter().find(|r| r["pilot"] == pilot)
+}
+
+/// W983 (#284): the part vs. bots of the leaderboards. A counted bot-only
+/// battle shows only there (with the settlement's wins, the fixed war points,
+/// the reported kills marked as such); a battle whose bot result was
+/// rejected (the fallback: settled without the bots, unpaired) and one above
+/// the cap of the turn show nowhere; a battle between humans only vs.
+/// players. The part vs. players gets the side of a pilot who fought bots
+/// only, never his numbers against bots. A hidden pilot is in no file.
+#[tokio::test]
+async fn db_w983_vs_bots_turn_round_war_live() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    let out = std::env::temp_dir().join(format!("w983-vb-{tag}"));
+    let c = PublicConfig { out_dir: out.clone(), leaderboard_size: 10, battles: 20, ..cfg() };
+    let dir = war_dir(&c);
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    let names_of = ["Ace", "Duel", "Hid", "Fall", "Cap", "Mix"].map(|n| format!("VB {n} {tag}"));
+    let [ace, duel, hid, fall, cap, mix] = &names_of;
+    let a = player(&pool, "hsd", Some(ace), false, false).await;
+    let d = player(&pool, "prf", Some(duel), false, false).await;
+    let h = player(&pool, "hsd", Some(hid), true, false).await;
+    let f = player(&pool, "rb", Some(fall), false, false).await;
+    let k = player(&pool, "prf", Some(cap), false, false).await;
+    let m = player(&pool, "rb", Some(mix), false, false).await;
+    // Turn 1. Ace: two counted battles against bots (W with VT 7, L with VT 7), the war points of the win.
+    bot_battle(&pool, a, base, 1, 0, "hsd", bot_stats(4, true), true, BotSettled::Counted, Some(7)).await;
+    bot_battle(&pool, a, base, 1, 1, "hsd", bot_stats(2, false), false, BotSettled::Counted, Some(7)).await;
+    // Duelist: a battle between humans (booked as the pairing books it).
+    result(&pool, d, base, 1, 2, "prf", [10, 20, 2, 300, 1, 1, 1, 0, 0, 0], 50, false).await;
+    // The hidden pilot, the rejected bot result, the battle above the cap.
+    bot_battle(&pool, h, base, 1, 0, "hsd", bot_stats(9, true), true, BotSettled::Counted, None).await;
+    bot_battle(&pool, f, base, 1, 2, "rb", bot_stats(5, true), true, BotSettled::Rejected, None).await;
+    bot_battle(&pool, k, base, 1, 2, "prf", bot_stats(6, true), true, BotSettled::OverCap, None).await;
+    // Mixed: a battle between humans and one against bots. (Ace alone on maps 0 and 1:
+    // the battle lists of schema 1 group the reports of a map by time.)
+    result(&pool, m, base, 1, 2, "rb", [5, 20, 1, 50, 1, 0, 1, 0, 0, 0], 0, false).await;
+    bot_battle(&pool, m, base, 1, 2, "rb", bot_stats(3, true), true, BotSettled::Counted, None).await;
+
+    // Live: both parts from the results.
+    let mut names = Placeholders::new(&[9u8; 32], "w983");
+    export(&pool, &c, &mut names, Utc::now(), (base, 1, at(t, 1))).await.unwrap();
+    let live_bots = read_json(&dir.join("vs-bots").join("live").join("turn.json"));
+    assert_eq!((live_bots["versus"].as_str(), live_bots["live"].as_bool()), (Some("bots"), Some(true)));
+    let live_players = read_json(&dir.join("live").join("turn.json"));
+    assert!(live_players.get("versus").is_none() && live_players.get("host_reported").is_none());
+    // Schema 1: the battle lists say which battles were against bots only.
+    let snap = super::public::collect(&pool, &c, Some(base)).await.unwrap();
+    let (doc1, _) = super::public::build_all(&c, &snap, &mut names);
+    let of = |p: &str| doc1["battles"].as_array().unwrap().iter().filter(|b| b["pilot"] == p).cloned().collect::<Vec<_>>();
+    assert_eq!(of(ace).len(), 2);
+    assert!(of(ace).iter().all(|b| b["vs_bots"] == true && b["unrated"] == true));
+    assert!(of(duel).iter().all(|b| b.get("vs_bots").is_none() && b.get("unrated").is_none()));
+    assert!(of(fall).iter().all(|b| b.get("vs_bots").is_none() && b["unrated"] == true), "rejected bot result: unpaired, not vs. bots");
+    let has = |m: &Value, p: &str| m["sides"].as_array().unwrap().iter().any(|s| s["pilots"].as_array().unwrap().iter().any(|x| x["pilot"] == p));
+    let ms = doc1["matches"].as_array().unwrap();
+    assert!(ms.iter().filter(|m| has(m, ace)).all(|m| m["vs_bots"] == true) && ms.iter().any(|m| has(m, ace)));
+    assert!(ms.iter().filter(|m| has(m, duel)).all(|m| m.get("vs_bots").is_none()));
+    meta_store::turn_end(&mut *conn(&pool).await, base, 1, at(t, 1), 0).await.unwrap();
+
+    // Stored with the turn: the counted battles only, the hidden pilot too.
+    let stored: Vec<(Uuid, Option<String>, Vec<i64>, i64, i32, i32)> = sqlx::query_as(
+        "SELECT player, side, stats, war_points, battles, streak_best FROM meta.turn_pilot_bots WHERE turn_end = $1 ORDER BY player",
+    )
+    .bind(at(t, 1))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut want = vec![a.0, h.0, m.0];
+    want.sort();
+    assert_eq!(stored.iter().map(|r| r.0).collect::<Vec<_>>(), want, "rejected, over the cap, humans only: not stored");
+    let sa = stored.iter().find(|r| r.0 == a.0).unwrap();
+    assert_eq!(sa.1.as_deref(), Some("hsd"));
+    assert_eq!(sa.2, vec![24, 80, 6, 900, 2, 1, 2, 0, 2, 0], "reported sums, wins from the settlement");
+    assert_eq!((sa.3, sa.4, sa.5), (60, 2, 1));
+    let vts: Vec<(i16, i32)> = sqlx::query_as("SELECT vt_type, battles FROM meta.turn_pilot_bots_vt WHERE player = $1")
+        .bind(a.0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(vts, vec![(7, 2)]);
+    // The part vs. players stays the verified results: no bot battle in it, only the side.
+    let p: Vec<(Uuid, Option<String>, Vec<i64>, i64, i32)> = sqlx::query_as(
+        "SELECT player, side, stats, war_points, battles FROM meta.turn_pilot WHERE turn_end = $1 ORDER BY player",
+    )
+    .bind(at(t, 1))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let pa = p.iter().find(|r| r.0 == a.0).expect("Ace has booked war points");
+    assert_eq!((pa.1.as_deref(), pa.2.clone(), pa.3, pa.4), (Some("hsd"), vec![0; 10], 60, 0), "side from the bot battles, nothing else");
+    assert!(p.iter().all(|r| r.0 != f.0 && r.0 != k.0), "no booked result: not listed");
+    let pm = p.iter().find(|r| r.0 == m.0).unwrap();
+    assert_eq!((pm.2[2], pm.4), (1, 1), "the human battle only (1 kill, 1 battle)");
+
+    // The files of the decided turn.
+    for turn in 2..=8 {
+        meta_store::turn_end(&mut *conn(&pool).await, base, turn, at(t, turn.into()), 0).await.unwrap();
+    }
+    export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 9))).await.unwrap();
+    let rd = dir.join("rounds").join(format!("season-1-round-{base}"));
+    let bd = dir.join("vs-bots").join("rounds").join(format!("season-1-round-{base}"));
+    let tp = read_json(&rd.join("turn-1.json"));
+    let tb = read_json(&bd.join("turn-1.json"));
+    for doc in [&tp, &tb] {
+        assert_keys(doc);
+        assert!(find(doc, hid).is_none() && find(doc, fall).is_none() && find(doc, cap).is_none());
+    }
+    // vs. players: the duel and the mixed pilot's human battle; Ace only with his side and war points.
+    let ra = find(&tp, ace).unwrap();
+    assert_eq!((ra["side"].as_str(), ra["battles"].as_i64(), ra["kills"].as_i64(), ra["war_points"].as_i64()), (Some("hsd"), Some(0), Some(0), Some(60)));
+    assert!(ra["side_rank"].is_i64(), "a side, so a side rank");
+    assert_eq!(find(&tp, duel).unwrap()["battles"], 1);
+    assert!(tp.get("versus").is_none() && tp["awards"].is_object());
+    // vs. bots: the counted battles, marked.
+    assert_eq!(tb["versus"], "bots");
+    assert_eq!(tb["host_reported"], json!(super::leaderboard::HOST_REPORTED));
+    assert!(tb.get("awards").is_none());
+    let ba = find(&tb, ace).unwrap();
+    assert_eq!(
+        (ba["side"].as_str(), ba["battles"].as_i64(), ba["wins"].as_i64(), ba["best_streak"].as_i64(), ba["war_points"].as_i64(), ba["kills"].as_i64(), ba["sorties"].as_i64()),
+        (Some("hsd"), Some(1 + 1), Some(1), Some(1), Some(60), Some(6), Some(2))
+    );
+    assert!(ba.get("awards").is_none() && ba.get("award_places").is_none());
+    assert_eq!(ba["top_vt"], super::public::vt_display_name(&meta_store::vt_names(&pool).await.unwrap(), 7));
+    let bm = find(&tb, mix).unwrap();
+    assert_eq!((bm["battles"].as_i64(), bm["kills"].as_i64(), bm["side"].as_str()), (Some(1), Some(3), Some("rb")));
+    assert!(find(&tb, duel).is_none(), "humans only: not vs. bots");
+    assert_eq!(tb["totals"], json!({"pilots": 2, "battles": 3, "war_points": 120}));
+    let text = std::fs::read_to_string(bd.join("turn-1.json")).unwrap();
+    assert_no_ids(&text, &[a.0, d.0, h.0, f.0, k.0, m.0]);
+    // Round and war vs. bots, the links of the index.
+    let round_bots = read_json(&bd.join("leaderboard.json"));
+    assert_eq!((round_bots["scope"].as_str(), round_bots["pilots_total"].as_i64()), (Some("round"), Some(2)));
+    let war_bots = read_json(&dir.join("vs-bots").join("1").join("leaderboard.json"));
+    assert_eq!((war_bots["scope"].as_str(), war_bots["pilot_weeks"].as_i64()), (Some("war"), Some(8)));
+    assert_eq!(war_bots["pilots"], round_bots["pilots"]);
+    let idx = read_json(&dir.join("index.json"));
+    assert_eq!(idx["wars"][0]["leaderboard_vs_bots"], "vs-bots/1/leaderboard.json");
+    assert_eq!(idx["rounds"][0]["leaderboard_vs_bots"], format!("vs-bots/rounds/season-1-round-{base}/leaderboard.json"));
+    assert_eq!(idx["rounds"][0]["turns"][0]["leaderboard_vs_bots"], format!("vs-bots/rounds/season-1-round-{base}/turn-1.json"));
+    assert_eq!(idx["live"]["turn_vs_bots"], "vs-bots/live/turn.json");
+
+    // Annulled after the turn change: the part vs. bots is computed again
+    // (its own revision), the files below vs-bots/ are written again.
+    sqlx::query("UPDATE gateway_result SET annulled_at = now() WHERE player_id = $1").bind(m.0).execute(&pool).await.unwrap();
+    super::leaderboard::refresh_annulled(&mut *conn(&pool).await, base + 1, 1).await.unwrap();
+    let (prev, bots_rev): (i32, i32) = sqlx::query_as("SELECT pilots_rev, bots_rev FROM meta.turn WHERE turn_end = $1")
+        .bind(at(t, 1))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((prev, bots_rev), (1, 1), "both parts of the turn changed");
+    export(&pool, &c, &mut names, Utc::now(), (base + 1, 1, at(t, 9))).await.unwrap();
+    let tb = read_json(&bd.join("turn-1.json"));
+    assert!(find(&tb, mix).is_none());
+    assert_eq!(tb["totals"], json!({"pilots": 1, "battles": 2, "war_points": 60}));
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+/// W983: a turn stored before the part vs. bots existed (`meta.turn.bots`
+/// false after the migration) is computed again at the next turn change of
+/// the running season: its list vs. bots is filled in, the side of a pilot
+/// who fought bots only is set in the part vs. players (a new revision, so
+/// its files are written again).
+#[tokio::test]
+async fn db_w983_turns_before_the_migration_get_both_parts() {
+    let Some(pool) = test_pool().await else { return };
+    let _g = META_DB.lock().await;
+    reset_meta(&pool).await;
+    let base = fresh_rounds();
+    let t = t0();
+    let tag = fresh() % 100_000;
+    meta_store::open_war(&mut *conn(&pool).await, t).await.unwrap();
+    let a = player(&pool, "prf", Some(&format!("VB Early {tag}")), false, false).await;
+    bot_battle(&pool, a, base, 1, 0, "prf", bot_stats(3, true), true, BotSettled::Counted, None).await;
+    meta_store::turn_end(&mut *conn(&pool).await, base, 1, at(t, 1), 0).await.unwrap();
+    // As a turn stored before W983: the side unknown, no part vs. bots.
+    sqlx::query("UPDATE meta.turn_pilot SET side = NULL WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM meta.turn_pilot_bots WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE meta.turn SET bots = false WHERE turn_end = $1").bind(at(t, 1)).execute(&pool).await.unwrap();
+    assert!(!super::leaderboard::stored_turns_of(&pool, super::leaderboard::Part::Bots).await.unwrap().contains(&at(t, 1)));
+    meta_store::turn_end(&mut *conn(&pool).await, base, 2, at(t, 2), 0).await.unwrap();
+    let (side, rev, bots): (Option<String>, i32, bool) = sqlx::query_as(
+        "SELECT p.side, t.pilots_rev, t.bots FROM meta.turn_pilot p JOIN meta.turn t USING (turn_end) WHERE p.turn_end = $1 AND p.player = $2",
+    )
+    .bind(at(t, 1))
+    .bind(a.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((side.as_deref(), rev, bots), (Some("prf"), 1, true));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM meta.turn_pilot_bots WHERE turn_end = $1 AND player = $2")
+        .bind(at(t, 1))
+        .bind(a.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// W983: the size limit holds for the lists vs. bots too (300 pilots per
+/// page, below the file limit with long names and large sums), the pages
+/// lie below `vs-bots/` and link each other; the keys of the rows are a
+/// subset of the rows vs. players (an old page reads the same keys).
+#[test]
+fn w983_vs_bots_pages_stay_under_the_limit() {
+    use super::leaderboard::{Named, Part, PilotTurn, Streak};
+    let (c, n, s, now) = header(Utc.with_ymd_and_hms(2030, 3, 4, 6, 0, 0).unwrap());
+    let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
+    let rows: Vec<Named> = (0..301u128)
+        .map(|i| Named {
+            name: Some(format!("{:W<16}", i)),
+            row: PilotTurn {
+                player: Uuid::from_u128(0x5342_4c01_0000_0000_0000_0000_0000_0000 | i),
+                turn: 1,
+                side: Some((i % 3) as usize),
+                stats: [999_999_999_999; 10],
+                war_points: 999_999_999_999,
+                streak: Streak::of([true, true, false, true]),
+                vts: vec![(3, 2), (8, 2)],
+                war: None,
+            },
+        })
+        .collect();
+    let vt_names: std::collections::HashMap<i16, String> = [(3, "Vitzh Long Name X"), (8, "Prominence M3 Long")].map(|(t, n)| (t, n.to_owned())).into();
+    let head = leaderboard_head(&h, "turn", json!({"war": 1, "week": 1, "season": 1, "round": 1, "turn": 1,
+        "operation": "Cobalt", "decided_at": "2030-03-04T06:00:00Z"}));
+    let turns = vec![Some(rows)];
+    let pages = leaderboard_pages_part(&head, &super::leaderboard::turn_stem(1, 1, 1), &turns, &mut names(), &vt_names, true, Part::Bots);
+    assert_eq!(pages.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["vs-bots/rounds/season-1-round-1/turn-1.json", "vs-bots/rounds/season-1-round-1/turn-1-2.json"]);
+    assert_eq!(pages[0].1["next"], "vs-bots/rounds/season-1-round-1/turn-1-2.json");
+    assert_eq!((pages[0].1["pilots_total"].as_i64(), pages[1].1["pilots"].as_array().map(Vec::len)), (Some(301), Some(1)));
+    let players = leaderboard_pages(&head, &super::leaderboard::turn_stem(1, 1, 1), &turns, &mut names(), &vt_names, true);
+    let player_keys: HashSet<String> = players[0].1["pilots"][0].as_object().unwrap().keys().cloned().collect();
+    for (_, d) in &pages {
+        let bytes = render(d).expect("below the file limit");
+        assert!(bytes.len() < MAX_BYTES * 3 / 4, "{} bytes", bytes.len());
+        for r in d["pilots"].as_array().unwrap() {
+            assert!(r.as_object().unwrap().keys().all(|k| player_keys.contains(k)), "{r}");
+        }
+    }
+}
+
+/// W983: example files of the part vs. bots for the website
+/// (`testdata/schema2/leaderboard-vs-bots-turn.json`), synthetic pilots.
+#[test]
+fn meta_export_example_leaderboard_vs_bots() {
+    use super::leaderboard::{Named, Part, PilotTurn, Streak};
+    let (c, n, s, now) = header(Utc.with_ymd_and_hms(2030, 3, 4, 6, 0, 0).unwrap());
+    let h = Header { campaign: &c, name: &n, side_names: &s, now, turn_secs: Some(7 * 86_400) };
+    let row = |name: Option<&str>, p: u128, side: usize, st: [i64; 10], wp: i64, wins: &[bool], vts: &[(i16, i64)]| Named {
+        name: name.map(str::to_owned),
+        row: PilotTurn {
+            player: Uuid::from_u128(0x5342_4c01_0000_0000_0000_0000_0000_0000 | p),
+            turn: 2,
+            side: Some(side),
+            stats: st,
+            war_points: wp,
+            streak: Streak::of(wins.iter().copied()),
+            vts: vts.to_vec(),
+            war: None,
+        },
+    };
+    let turn = vec![Some(vec![
+        row(Some("Ash Wolf"), 1, HSD, [30, 120, 9, 1350, 3, 2, 3, 0, 1, 0], 120, &[true, false, true], &[(3, 3)]),
+        row(Some("Kite"), 2, PRF, [12, 60, 4, 600, 1, 1, 1, 0, 0, 0], 60, &[true], &[(12, 1)]),
+        row(None, 3, RB, [8, 70, 2, 300, 2, 0, 2, 0, 0, 1], 0, &[false, false], &[]),
+    ])];
+    let vt_names: std::collections::HashMap<i16, String> = [(3, "Vitzh"), (12, "Jaralaccs")].map(|(t, n)| (t, n.to_owned())).into();
+    let head = leaderboard_head(&h, "turn", json!({"war": 2, "week": 18, "season": 1, "round": 3, "turn": 2,
+        "operation": "Cobalt", "decided_at": "2030-03-04T06:00:00Z"}));
+    let pages = leaderboard_pages_part(&head, &super::leaderboard::turn_stem(1, 3, 2), &turn, &mut names(), &vt_names, true, Part::Bots);
+    assert_eq!(pages[0].0, "vs-bots/rounds/season-1-round-3/turn-2.json");
+    assert_keys(&pages[0].1);
+    check_testdata("leaderboard-vs-bots-turn.json", &pages[0].1);
 }

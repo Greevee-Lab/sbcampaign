@@ -132,6 +132,11 @@ is `null` until its file exists):
 round with its decided turns); `turns[]` its decided turns. `live`: `null`
 links when no turn runs.
 
+W983: next to every `leaderboard` link the link of the same list vs. bots,
+`leaderboard_vs_bots` (in `wars[]`, `rounds[]` and `rounds[].turns[]`), and
+`live.round_vs_bots`, `live.turn_vs_bots`; see "Leaderboards vs. bots". An
+export before W983 has none of these keys.
+
 `current` is the running war (the newest one if none runs). `path` is
 relative to `war/`. `started_at` is the end of the turn before the war's
 first turn (for war 1 the start of the campaign).
@@ -303,6 +308,46 @@ after the deploy.
 Sizes: a row is about 330 bytes (at most ~530), a page of 300 stays below
 the 256 KiB limit.
 
+### Leaderboards vs. bots (W983)
+
+Battles against bots count separately. Every level above has a second
+list of **the same format** below `vs-bots/` (`vs-bots/rounds/season-<s>-round-<r>/turn-<t>[-<k>].json`,
+`vs-bots/rounds/season-<s>-round-<r>/leaderboard[-<k>].json`,
+`vs-bots/<n>/leaderboard[-<k>].json`, `vs-bots/live/round[-<k>].json`,
+`vs-bots/live/turn[-<k>].json`; `next` relative to `war/` as above),
+written and rewritten by the same rules (its own revision of a turn).
+
+Which battles: scored battles **without a human opponent** (the bots were a
+party) whose bot result the server counted, within the cap of bot-only
+battles per host and turn. Not counted: a result the server rejected or
+could not match (the battle is then settled without the bots), an unpaired
+or annulled battle, a battle above the cap. A battle with humans on both
+sides (with or without bots) counts vs. players only.
+
+Differences to the list vs. players:
+
+| | |
+|---|---|
+| header | `versus: "bots"`; `host_reported`: the row keys that are the pilot's own report of his battles, not cross-checked by the server (no human opponent reports against it): `points`, `kills`, `deaths`, `sorties`, `hits`, `shots`, `base_captures`, `capture_count`, `tippings`. No `awards` |
+| checked by the server | `battles`, `wins` (the battles the settlement says the pilot's side won; not the reported mission victories), `best_streak` (from those wins), `top_vt`, `war_points` (booked, the fixed values of a battle against bots), `side` (the side of most of the pilot's battles against bots) |
+| `rank`, `side_rank` | as vs. players, by the reported `points`, then `kills` |
+| rows | the same keys without `awards`, `award_firsts`, `award_places` |
+
+The lists vs. players are not touched by it: no battle against bots is in
+their numbers. Only their `side` (W983): a pilot whose own leaderboard rows
+have no side (he fought bots only) gets the side of his battles against bots
+there, so he is not listed without a side. Their `war_points` are, as
+before, every booked war point of the pilot, battles against bots included
+(they count for the war).
+
+Stored with the turn (`meta.turn_pilot_bots`), so the lists survive the
+season reset. Turns stored before W983 get their list at the next turn
+change of the same season (earlier seasons: none; the war list counts its
+known weeks in `pilot_weeks`).
+
+Example: `testdata/schema2/leaderboard-vs-bots-turn.json` (test
+`meta_export_example_leaderboard_vs_bots`).
+
 ### Rewritten files (W880 addenda 7 and 9)
 
 The turn and round leaderboards, the round archives and the leaderboard and
@@ -362,7 +407,7 @@ files today. The war files need a route of their own
 `/v1/campaigns/<id>/war/rounds/season-<s>-round-<r>.json`; W880 addendum 6
 also `<n>/leaderboard[-<k>].json`, `rounds/season-<s>-round-<r>/leaderboard[-<k>].json`,
 `rounds/season-<s>-round-<r>/turn-<t>[-<k>].json`, `live/round[-<k>].json`,
-`live/turn[-<k>].json`) with the same rules
+`live/turn[-<k>].json`; W983 the same paths below `vs-bots/`) with the same rules
 (names from the server's own listing, no path from the request).
 
 ## Schema 1 (W880)
